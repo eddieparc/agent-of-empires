@@ -55,16 +55,26 @@ export function TopBar({
   sidebarColumnVisible,
   rightColumnVisible,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const overflowItems = useMemo<OverflowItem[]>(() => {
     const items: OverflowItem[] = [
       { label: t("topBar.help", "Help"), onClick: onOpenHelp },
       { label: t("topBar.showTutorial", "Show tutorial"), onClick: onStartTutorial },
       { label: t("topBar.about", "About"), onClick: onOpenAbout },
+      // Language toggle: label shows the OTHER language (native script);
+      // click flips i18n.language, triggering the listener in src/i18n/index.ts
+      // which persists to localStorage and updates <html lang>. React re-renders
+      // every component using useTranslation via the languageChanged event.
+      {
+        label: i18n.language === "ko" ? "English" : "한국어",
+        onClick: () => {
+          void i18n.changeLanguage(i18n.language === "ko" ? "en" : "ko");
+        },
+      },
     ];
     if (loginRequired) items.push({ label: t("topBar.signOut", "Sign out"), onClick: onLogout });
     return items;
-  }, [t, onOpenHelp, onStartTutorial, onOpenAbout, onLogout, loginRequired]);
+  }, [t, i18n, onOpenHelp, onStartTutorial, onOpenAbout, onLogout, loginRequired]);
 
   return (
     <header {...tourAnchor(TOUR_ANCHORS.topbar)} className="h-12 bg-surface-850 flex items-stretch shrink-0">
