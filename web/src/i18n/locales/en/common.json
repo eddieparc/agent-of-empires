@@ -26,5 +26,17 @@
   },
   "toasts": {
     "dismiss": "Dismiss"
+  },
+  "topBar": {
+    "help": "Help",
+    "showTutorial": "Show tutorial",
+    "about": "About",
+    "signOut": "Sign out",
+    "toggleSidebar": "Toggle sidebar",
+    "goToDashboard": "Go to dashboard",
+    "debugBuild": "Debug build",
+    "offline": "offline",
+    "disconnectedTitle": "Disconnected from backend",
+    "toggleDiffPanel": "Toggle diff panel"
   }
 }

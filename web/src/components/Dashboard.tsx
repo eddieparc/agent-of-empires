@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useTranslation, Trans } from "react-i18next";
 import type { SessionResponse } from "../lib/types";
 import { isSessionActive } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
@@ -15,6 +16,7 @@ interface Props {
 }
 
 export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSidebar, readOnly }: Props) {
+  const { t } = useTranslation("dashboard");
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const stats = useMemo(() => {
     const projects = new Set<string>();
@@ -91,16 +93,36 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
       {/* Session summary for returning users */}
       {sessions.length > 0 && (
         <div className="flex items-center gap-2 text-xs font-mono text-text-muted mb-6">
-          {stats.active > 0 && <span className="text-status-running">{stats.active} running</span>}
-          {stats.waiting > 0 && <span className="text-status-waiting">{stats.waiting} waiting</span>}
+          {stats.active > 0 && (
+            <span className="text-status-running">
+              {t("dashboard.statRunning", "{{count}} running", { count: stats.active })}
+            </span>
+          )}
+          {stats.waiting > 0 && (
+            <span className="text-status-waiting">
+              {t("dashboard.statWaiting", "{{count}} waiting", { count: stats.waiting })}
+            </span>
+          )}
           {stats.errors > 0 && (
             <span className="text-status-error">
-              {stats.errors} error{stats.errors !== 1 ? "s" : ""}
+              {t(
+                stats.errors === 1 ? "dashboard.statError" : "dashboard.statErrorPlural",
+                `${stats.errors} error${stats.errors === 1 ? "" : "s"}`,
+                {
+                  count: stats.errors,
+                },
+              )}
             </span>
           )}
           <span>
-            {sessions.length} session{sessions.length !== 1 ? "s" : ""} across {stats.projects} project
-            {stats.projects !== 1 ? "s" : ""}
+            {t(
+              sessions.length === 1 ? "dashboard.statSessions" : "dashboard.statSessionsMulti",
+              `${sessions.length} session${sessions.length === 1 ? "" : "s"} across ${stats.projects} project${stats.projects === 1 ? "" : "s"}`,
+              {
+                count: sessions.length,
+                projects: stats.projects,
+              },
+            )}
           </span>
         </div>
       )}
@@ -124,16 +146,18 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
           <rect x="3" y="3" width="18" height="18" rx="2" />
           <line x1="9" y1="3" x2="9" y2="21" />
         </svg>
-        Show sessions
+        {t("dashboard.showSessions", "Show sessions")}
       </button>
 
       {/* Action panes */}
       {readOnly ? (
         <div className="max-w-sm w-full">
-          <p className="text-xs text-text-dim text-center mb-3">This dashboard is in read-only mode.</p>
+          <p className="text-xs text-text-dim text-center mb-3">
+            {t("dashboard.readOnly", "This dashboard is in read-only mode.")}
+          </p>
           <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
+            title={t("dashboard.docs", "Docs")}
+            subtitle={t("dashboard.docsSubtitle", "Guides and reference")}
             href="https://www.agent-of-empires.com/docs"
             icon="book"
           />
@@ -141,17 +165,22 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full">
           <ActionPane
-            title="New session"
-            subtitle="Pick a project, then launch a new session"
+            title={t("dashboard.newSession", "New session")}
+            subtitle={t("dashboard.newSessionSubtitle", "Pick a project, then launch a new session")}
             onClick={onNewSession}
             icon="folder"
             featured
             dataTour={TOUR_ANCHORS.dashboardNewSession}
           />
-          <ActionPane title="Clone URL" subtitle="Clone a repo from a URL" onClick={onCloneFromUrl} icon="git" />
           <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
+            title={t("dashboard.cloneUrl", "Clone URL")}
+            subtitle={t("dashboard.cloneUrlSubtitle", "Clone a repo from a URL")}
+            onClick={onCloneFromUrl}
+            icon="git"
+          />
+          <ActionPane
+            title={t("dashboard.docs", "Docs")}
+            subtitle={t("dashboard.docsSubtitle", "Guides and reference")}
             href="https://www.agent-of-empires.com/docs"
             icon="book"
           />
@@ -161,8 +190,10 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
       {/* Keyboard hint (desktop only) */}
       {!readOnly && (
         <p className="mt-4 text-[11px] font-mono text-text-dim hidden md:block">
-          press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
-          session
+          <Trans i18nKey="dashboard.pressNHint" ns="dashboard">
+            press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
+            session
+          </Trans>
         </p>
       )}
     </div>

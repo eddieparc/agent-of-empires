@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import type { SessionResponse, Workspace } from "../lib/types";
 import { PaletteTriggerPill } from "./PaletteTriggerPill";
 import { OverflowMenu, type OverflowItem } from "./OverflowMenu";
@@ -54,15 +55,16 @@ export function TopBar({
   sidebarColumnVisible,
   rightColumnVisible,
 }: Props) {
+  const { t } = useTranslation();
   const overflowItems = useMemo<OverflowItem[]>(() => {
     const items: OverflowItem[] = [
-      { label: "Help", onClick: onOpenHelp },
-      { label: "Show tutorial", onClick: onStartTutorial },
-      { label: "About", onClick: onOpenAbout },
+      { label: t("topBar.help", "Help"), onClick: onOpenHelp },
+      { label: t("topBar.showTutorial", "Show tutorial"), onClick: onStartTutorial },
+      { label: t("topBar.about", "About"), onClick: onOpenAbout },
     ];
-    if (loginRequired) items.push({ label: "Sign out", onClick: onLogout });
+    if (loginRequired) items.push({ label: t("topBar.signOut", "Sign out"), onClick: onLogout });
     return items;
-  }, [onOpenHelp, onStartTutorial, onOpenAbout, onLogout, loginRequired]);
+  }, [t, onOpenHelp, onStartTutorial, onOpenAbout, onLogout, loginRequired]);
 
   return (
     <header {...tourAnchor(TOUR_ANCHORS.topbar)} className="h-12 bg-surface-850 flex items-stretch shrink-0">
@@ -77,8 +79,8 @@ export function TopBar({
         <button
           onClick={onToggleSidebar}
           className="w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors text-text-dim hover:text-text-secondary hover:bg-surface-700/50"
-          title="Toggle sidebar"
-          aria-label="Toggle sidebar"
+          title={t("topBar.toggleSidebar", "Toggle sidebar")}
+          aria-label={t("topBar.toggleSidebar", "Toggle sidebar")}
         >
           <svg
             width="16"
@@ -98,7 +100,7 @@ export function TopBar({
         <button
           onClick={onGoDashboard}
           className="flex items-center gap-1.5 text-text-muted hover:text-text-secondary transition-colors cursor-pointer"
-          aria-label="Go to dashboard"
+          aria-label={t("topBar.goToDashboard", "Go to dashboard")}
         >
           <img src="/icon-192.png" alt="" width="18" height="18" className="rounded-sm" />
           <span className="font-mono text-xs leading-none">aoe</span>
@@ -125,7 +127,7 @@ export function TopBar({
           <span
             className="font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30"
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."
-            aria-label="Debug build"
+            aria-label={t("topBar.debugBuild", "Debug build")}
           >
             DEV
           </span>
@@ -133,10 +135,10 @@ export function TopBar({
         {isOffline && (
           <span
             className="font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-status-error/10 text-status-error flex items-center gap-1.5"
-            title="Disconnected from backend"
+            title={t("topBar.disconnectedTitle", "Disconnected from backend")}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse" />
-            offline
+            {t("topBar.offline", "offline")}
           </span>
         )}
 
@@ -146,8 +148,8 @@ export function TopBar({
             className={`w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors hover:bg-surface-700/50 ${
               diffCollapsed ? "text-text-dim hover:text-text-secondary" : "text-text-secondary hover:text-text-primary"
             }`}
-            title="Toggle diff panel"
-            aria-label="Toggle diff panel"
+            title={t("topBar.toggleDiffPanel", "Toggle diff panel")}
+            aria-label={t("topBar.toggleDiffPanel", "Toggle diff panel")}
           >
             <svg
               width="16"

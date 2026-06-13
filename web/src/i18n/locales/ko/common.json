@@ -26,5 +26,17 @@
   },
   "toasts": {
     "dismiss": "닫기"
+  },
+  "topBar": {
+    "help": "도움말",
+    "showTutorial": "튜토리얼 보기",
+    "about": "정보",
+    "signOut": "로그아웃",
+    "toggleSidebar": "사이드바 전환",
+    "goToDashboard": "대시보드로 이동",
+    "debugBuild": "디버그 빌드",
+    "offline": "오프라인",
+    "disconnectedTitle": "백엔드와 연결이 끊어졌습니다",
+    "toggleDiffPanel": "diff 패널 전환"
   }
 }

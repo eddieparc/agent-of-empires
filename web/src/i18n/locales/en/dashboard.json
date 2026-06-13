@@ -3,5 +3,22 @@
     "ariaLabel": "Dashboard update available",
     "body": "Dashboard updated.",
     "reload": "Reload now"
+  },
+  "dashboard": {
+    "statRunning": "{{count}} running",
+    "statWaiting": "{{count}} waiting",
+    "statError": "{{count}} error",
+    "statErrorPlural": "{{count}} errors",
+    "statSessions": "{{count}} session across {{projects}} project",
+    "statSessionsMulti": "{{count}} sessions across {{projects}} projects",
+    "showSessions": "Show sessions",
+    "readOnly": "This dashboard is in read-only mode.",
+    "docs": "Docs",
+    "docsSubtitle": "Guides and reference",
+    "newSession": "New session",
+    "newSessionSubtitle": "Pick a project, then launch a new session",
+    "cloneUrl": "Clone URL",
+    "cloneUrlSubtitle": "Clone a repo from a URL",
+    "pressNHint": "press <1>n</1> to create a session"
   }
 }

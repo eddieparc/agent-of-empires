@@ -3,5 +3,22 @@
     "ariaLabel": "대시보드 업데이트 가능",
     "body": "대시보드가 업데이트되었습니다.",
     "reload": "지금 새로 고침"
+  },
+  "dashboard": {
+    "statRunning": "실행 중 {{count}}개",
+    "statWaiting": "대기 중 {{count}}개",
+    "statError": "오류 {{count}}개",
+    "statErrorPlural": "오류 {{count}}개",
+    "statSessions": "세션 {{count}}개 / 프로젝트 {{projects}}개",
+    "statSessionsMulti": "세션 {{count}}개 / 프로젝트 {{projects}}개",
+    "showSessions": "세션 보기",
+    "readOnly": "이 대시보드는 읽기 전용 모드입니다.",
+    "docs": "문서",
+    "docsSubtitle": "가이드 및 레퍼런스",
+    "newSession": "새 세션",
+    "newSessionSubtitle": "프로젝트를 고른 뒤 새 세션을 시작합니다",
+    "cloneUrl": "URL에서 클론",
+    "cloneUrlSubtitle": "URL에서 저장소를 클론합니다",
+    "pressNHint": "<1>n</1> 키를 눌러 세션을 만드세요"
   }
 }
