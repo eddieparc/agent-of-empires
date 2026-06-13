@@ -714,7 +714,9 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
       if (!activeSession) return;
       const resolved = resolveToRepoRelative(ref.path, activeSession);
       if (!resolved) {
-        toastBus.handler?.error(t("app.fileRefOutside", "Could not open {{path}}: not inside this session's repo", { path: ref.path }));
+        toastBus.handler?.error(
+          t("app.fileRefOutside", "Could not open {{path}}: not inside this session's repo", { path: ref.path }),
+        );
         return;
       }
       handleSelectFile(resolved.relativePath, resolved.repoName);
