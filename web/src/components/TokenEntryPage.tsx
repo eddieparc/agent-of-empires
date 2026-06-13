@@ -57,7 +57,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
       // The interceptor already cleared localStorage on 401. Reset the
       // dedup flags so the next submission attempt can be detected too.
       resetTokenExpired();
-      setError(t("tokenEntry.invalid"));
+      setError(t("tokenEntry.invalid", "Invalid token. Copy the token from your `aoe serve` output and try again."));
       setLoading(false);
       inputRef.current?.focus();
     }
@@ -84,7 +84,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
           {/* Token input */}
           <div className="mb-4">
             <label htmlFor="token" className="block text-xs text-text-muted mb-2 font-medium">
-              {t("tokenEntry.tokenOrUrl")}
+              {t("tokenEntry.tokenOrUrl", "Token or URL")}
             </label>
             <input
               ref={inputRef}
@@ -96,7 +96,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
               autoComplete="off"
               spellCheck={false}
               className="w-full px-3 py-2.5 bg-surface-900 border border-surface-700/60 rounded-lg text-text-primary text-sm font-mono placeholder:text-text-dim focus:outline-none focus:ring-2 focus:ring-brand-600 focus:border-transparent disabled:opacity-50 transition-colors"
-              placeholder={t("tokenEntry.placeholder")}
+              placeholder={t("tokenEntry.placeholder", "Paste token or URL")}
             />
           </div>
 
@@ -119,10 +119,10 @@ export function TokenEntryPage({ onSuccess }: Props) {
                     d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
                   />
                 </svg>
-                {t("tokenEntry.connecting")}
+                {t("tokenEntry.connecting", "Connecting...")}
               </>
             ) : (
-              t("tokenEntry.connect")
+              t("tokenEntry.connect", "Connect")
             )}
           </button>
         </form>

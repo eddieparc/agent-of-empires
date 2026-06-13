@@ -30,7 +30,7 @@ export function LoginPage({ onSuccess }: Props) {
     if (result.ok) {
       onSuccess();
     } else {
-      setError(result.error ?? t("login.failed"));
+      setError(result.error ?? t("login.failed", "Login failed"));
       setLoading(false);
       inputRef.current?.focus();
     }
@@ -49,7 +49,7 @@ export function LoginPage({ onSuccess }: Props) {
           {/* Passphrase input */}
           <div className="mb-4">
             <label htmlFor="passphrase" className="block text-xs text-text-muted mb-2 font-medium">
-              {t("login.passphrase")}
+              {t("login.passphrase", "Passphrase")}
             </label>
             <div className="relative">
               <input
@@ -61,14 +61,18 @@ export function LoginPage({ onSuccess }: Props) {
                 disabled={loading}
                 autoComplete="current-password"
                 className="w-full px-3 py-2.5 pr-10 bg-surface-900 border border-surface-700/60 rounded-lg text-text-primary text-sm placeholder:text-text-dim focus:outline-none focus:ring-2 focus:ring-brand-600 focus:border-transparent disabled:opacity-50 transition-colors"
-                placeholder={t("login.enterPassphrase")}
+                placeholder={t("login.enterPassphrase", "Enter passphrase")}
               />
               <button
                 type="button"
                 onClick={() => setShowPassphrase((s) => !s)}
                 className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center text-text-dim hover:text-text-secondary transition-colors cursor-pointer rounded"
                 tabIndex={-1}
-                aria-label={showPassphrase ? t("login.hidePassphrase") : t("login.showPassphrase")}
+                aria-label={
+                  showPassphrase
+                    ? t("login.hidePassphrase", "Hide passphrase")
+                    : t("login.showPassphrase", "Show passphrase")
+                }
               >
                 {showPassphrase ? (
                   <svg
@@ -124,10 +128,10 @@ export function LoginPage({ onSuccess }: Props) {
                     d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
                   />
                 </svg>
-                {t("login.signingIn")}
+                {t("login.signingIn", "Signing in...")}
               </>
             ) : (
-              t("login.signIn")
+              t("login.signIn", "Sign in")
             )}
           </button>
         </form>

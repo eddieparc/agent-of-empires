@@ -34,8 +34,8 @@ export class ErrorBoundary extends Component<Props, State> {
       return (
         this.props.fallback ?? (
           <div style={{ padding: 24 }}>
-            <h2>{i18n.t("errorBoundary.title")}</h2>
-            <p>{i18n.t("errorBoundary.body")}</p>
+            <h2>{i18n.t("errorBoundary.title", "Something went wrong")}</h2>
+            <p>{i18n.t("errorBoundary.body", "The error has been reported. Reload the page to retry.")}</p>
           </div>
         )
       );

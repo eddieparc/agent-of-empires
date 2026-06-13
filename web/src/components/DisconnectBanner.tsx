@@ -44,7 +44,7 @@ export function DisconnectBanner() {
         >
           <polyline points="20 6 9 17 4 12" />
         </svg>
-        {t("disconnect.reconnected")}
+        {t("disconnect.reconnected", "Reconnected")}
       </div>
     );
   }
@@ -57,7 +57,7 @@ export function DisconnectBanner() {
       className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex items-center justify-center gap-2 text-xs font-mono text-status-error animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse shrink-0" />
-      {t("disconnect.down")}
+      {t("disconnect.down", "Server unreachable. Reconnecting automatically...")}
     </div>
   );
 }

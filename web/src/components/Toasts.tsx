@@ -114,7 +114,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                   dismiss(toast.id);
                 }}
                 className="text-text-dim hover:text-text-secondary cursor-pointer"
-                aria-label={t("toasts.dismiss")}
+                aria-label={t("toasts.dismiss", "Dismiss")}
               >
                 &times;
               </button>
