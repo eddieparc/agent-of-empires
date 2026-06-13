@@ -1,1 +1,11 @@
-{}
+{
+  "login": {
+    "passphrase": "패스프레이즈",
+    "enterPassphrase": "패스프레이즈 입력",
+    "hidePassphrase": "패스프레이즈 숨기기",
+    "showPassphrase": "패스프레이즈 보기",
+    "signIn": "로그인",
+    "signingIn": "로그인 중...",
+    "failed": "로그인에 실패했습니다"
+  }
+}

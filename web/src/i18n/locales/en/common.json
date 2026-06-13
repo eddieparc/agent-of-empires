@@ -1,1 +1,11 @@
-{}
+{
+  "login": {
+    "passphrase": "Passphrase",
+    "enterPassphrase": "Enter passphrase",
+    "hidePassphrase": "Hide passphrase",
+    "showPassphrase": "Show passphrase",
+    "signIn": "Sign in",
+    "signingIn": "Signing in...",
+    "failed": "Login failed"
+  }
+}
