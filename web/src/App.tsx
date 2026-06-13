@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import { IDLE_DECAY_WINDOW_MS, isSessionActive } from "./lib/session";
 import { useSessions } from "./hooks/useSessions";
 import { clearAcpCache } from "./hooks/useAcpSession";
@@ -199,6 +200,7 @@ function isInsideEditable(target: EventTarget | null): boolean {
 }
 
 function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLogout: () => void }) {
+  const { t } = useTranslation();
   // Wire the localStorage write chokepoint and pull the server-side UI-state
   // blob into localStorage. AppContent only mounts past auth, so this runs as
   // the authenticated user. Background (does NOT gate render): blocking first
@@ -373,8 +375,8 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
   const commentsEnabled = activeSession?.view === "structured";
   const commentSendEnabled = commentsEnabled && activeSession?.acp_worker_state === "running";
   const commentSendDisabledReason = !commentsEnabled
-    ? "Diff comments require an acp session"
-    : "Acp worker is not running";
+    ? t("app.diffCommentsRequireAcp", "Diff comments require an acp session")
+    : t("app.acpWorkerNotRunning", "Acp worker is not running");
   const commentsIsMultiRepo = (activeSession?.workspace_repos.length ?? 0) > 0;
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
 
@@ -591,7 +593,7 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
       if (!result.ok) {
         // Revert status on failure
         setSessionStatus(sessionId, "Error");
-        toastBus.handler?.error(result.error || "Failed to delete session");
+        toastBus.handler?.error(result.error || t("app.failedToDeleteSession", "Failed to delete session"));
         return;
       }
 
@@ -610,10 +612,10 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
       // Server returns `messages` from `perform_deletion` when there's something
       // user-facing to report (e.g. "Scratch directory kept at: <path>" when
       // `keep_scratch` is set). Surface the first one so the kept-path is visible.
-      const toast = result.messages?.[0] ?? "Session deleted";
+      const toast = result.messages?.[0] ?? t("app.sessionDeleted", "Session deleted");
       toastBus.handler?.info(toast);
     },
-    [deletingSession, activeSessionId, setSessionStatus, navigate],
+    [deletingSession, activeSessionId, setSessionStatus, navigate, t],
   );
 
   const stoppingWorkspace = stoppingWorkspaceId ? workspaces.find((w) => w.id === stoppingWorkspaceId) : null;
@@ -635,11 +637,11 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
     const result = await stopSession(sessionId);
     if (!result) {
       setSessionStatus(sessionId, "Error");
-      toastBus.handler?.error("Failed to stop session");
+      toastBus.handler?.error(t("app.failedToStopSession", "Failed to stop session"));
       return;
     }
-    toastBus.handler?.info("Session stopped");
-  }, [stoppingSession, setSessionStatus]);
+    toastBus.handler?.info(t("app.sessionStopped", "Session stopped"));
+  }, [stoppingSession, setSessionStatus, t]);
 
   const handleStartSession = useCallback(
     async (workspaceId: string) => {
@@ -652,12 +654,12 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
       const result = await startSession(session.id);
       if (!result) {
         setSessionStatus(session.id, "Error");
-        toastBus.handler?.error("Failed to start session");
+        toastBus.handler?.error(t("app.failedToStartSession", "Failed to start session"));
         return;
       }
-      toastBus.handler?.info("Session started");
+      toastBus.handler?.info(t("app.sessionStarted", "Session started"));
     },
-    [workspaces, setSessionStatus],
+    [workspaces, setSessionStatus, t],
   );
 
   const handleCreateSession = useCallback(
@@ -712,12 +714,12 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
       if (!activeSession) return;
       const resolved = resolveToRepoRelative(ref.path, activeSession);
       if (!resolved) {
-        toastBus.handler?.error(`Could not open ${ref.path}: not inside this session's repo`);
+        toastBus.handler?.error(t("app.fileRefOutside", "Could not open {{path}}: not inside this session's repo", { path: ref.path }));
         return;
       }
       handleSelectFile(resolved.relativePath, resolved.repoName);
     },
-    [activeSession, handleSelectFile],
+    [activeSession, handleSelectFile, t],
   );
 
   const handleCloseFile = useCallback(() => {
@@ -1132,7 +1134,7 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
               // see the agent's response. They can re-open any file
               // from the right-panel list afterwards.
               setSelectedFile(null);
-              toastBus.handler?.info("Comments sent to agent");
+              toastBus.handler?.info(t("app.commentsSent", "Comments sent to agent"));
             }}
           />
         )}
@@ -1380,9 +1382,10 @@ function AppContent({ loginRequired, onLogout }: { loginRequired: boolean; onLog
 }
 
 function AcpLoadingFallback() {
+  const { t } = useTranslation();
   return (
     <div className="flex h-full items-center justify-center bg-surface-900 text-text-dim">
-      <div className="text-xs font-mono uppercase tracking-wide">Loading acp…</div>
+      <div className="text-xs font-mono uppercase tracking-wide">{t("app.loadingAcp", "Loading acp…")}</div>
     </div>
   );
 }

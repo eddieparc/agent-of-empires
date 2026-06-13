@@ -38,5 +38,18 @@
     "offline": "오프라인",
     "disconnectedTitle": "백엔드와 연결이 끊어졌습니다",
     "toggleDiffPanel": "diff 패널 전환"
+  },
+  "app": {
+    "diffCommentsRequireAcp": "diff 댓글은 acp 세션이 필요합니다",
+    "acpWorkerNotRunning": "acp 워커가 실행 중이 아닙니다",
+    "failedToDeleteSession": "세션 삭제에 실패했습니다",
+    "sessionDeleted": "세션이 삭제되었습니다",
+    "failedToStopSession": "세션 중지에 실패했습니다",
+    "sessionStopped": "세션이 중지되었습니다",
+    "failedToStartSession": "세션 시작에 실패했습니다",
+    "sessionStarted": "세션이 시작되었습니다",
+    "fileRefOutside": "{{path}} 파일을 열 수 없습니다: 이 세션의 저장소 안에 없습니다",
+    "commentsSent": "에이전트에게 댓글이 전송되었습니다",
+    "loadingAcp": "acp 로딩 중…"
   }
 }

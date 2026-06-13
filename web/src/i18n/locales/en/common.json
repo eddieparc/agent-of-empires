@@ -38,5 +38,18 @@
     "offline": "offline",
     "disconnectedTitle": "Disconnected from backend",
     "toggleDiffPanel": "Toggle diff panel"
+  },
+  "app": {
+    "diffCommentsRequireAcp": "Diff comments require an acp session",
+    "acpWorkerNotRunning": "Acp worker is not running",
+    "failedToDeleteSession": "Failed to delete session",
+    "sessionDeleted": "Session deleted",
+    "failedToStopSession": "Failed to stop session",
+    "sessionStopped": "Session stopped",
+    "failedToStartSession": "Failed to start session",
+    "sessionStarted": "Session started",
+    "fileRefOutside": "Could not open {{path}}: not inside this session's repo",
+    "commentsSent": "Comments sent to agent",
+    "loadingAcp": "Loading acp…"
   }
 }
