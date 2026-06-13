@@ -20,5 +20,90 @@
     "cloneUrl": "Clone URL",
     "cloneUrlSubtitle": "Clone a repo from a URL",
     "pressNHint": "press <1>n</1> to create a session"
+  },
+  "workspaceSidebar": {
+    "action": {
+      "rename": "Rename",
+      "editWorkdirName": "Edit workdir name",
+      "switchAgent": "Switch agent",
+      "stop": "Stop",
+      "start": "Start",
+      "notifications": "Notifications",
+      "pin": "Pin",
+      "unpin": "Unpin",
+      "archive": "Archive",
+      "unarchive": "Unarchive",
+      "snoozeMenu": "Snooze…",
+      "unsnooze": "Unsnooze",
+      "delete": "Delete",
+      "renameBranch": "Also rename git branch",
+      "cancel": "Cancel",
+      "clearAlias": "Clear alias",
+      "background": "Background",
+      "newSession": "New session",
+      "editGroup": "Edit group",
+      "snooze": "Snooze",
+      "clearBackground": "Clear background",
+      "filterSessions": "Filter sessions"
+    },
+    "label": {
+      "triage": "Triage",
+      "customDuration": "Custom duration",
+      "until": "Until",
+      "none": "None",
+      "currentBranch": "Current branch: {{currentBranch}}",
+      "newWorkdirName": "New workdir name",
+      "customSnoozeDuration": "Custom snooze duration",
+      "customSnoozeUnit": "Custom snooze unit",
+      "snoozeUntil": "Snooze until",
+      "snoozedAndArchived": "Snoozed & archived ({{count}})",
+      "snoozePrompt": "How long should this session sit out?"
+    },
+    "empty": {
+      "noSessions": "No sessions yet",
+      "createSession": "Create a session to start working in a repo.",
+      "noMatches": "No matches for &ldquo;{{filterQuery}}&rdquo;"
+    },
+    "status": {
+      "archived": "archived",
+      "selected": "Selected",
+      "archivedTitle": "Archived",
+      "pinnedTitle": "Pinned",
+      "favoritedTitle": "Favorited",
+      "unsentDraft": "Unsent draft",
+      "snoozed": "Snoozed",
+      "resumingLong": "Structured view worker is resuming",
+      "resuming": "Resuming"
+    },
+    "placeholder": {
+      "newWorkdirName": "new-workdir-name",
+      "filter": "Filter by name, branch, agent..."
+    },
+    "nav": {
+      "projects": "Projects",
+      "profiles": "Profiles",
+      "settings": "Settings"
+    },
+    "wakeup": {
+      "waking": "waking…",
+      "in": "in {{duration}}",
+      "titleReason": "Scheduled wakeup: {{reason}}",
+      "title": "Scheduled wakeup"
+    },
+    "plan": {
+      "inProgress": "plan in progress",
+      "progressWithStep": "Plan progress: {{completed}} of {{total}} steps; current step {{step}}",
+      "progress": "Plan progress: {{completed}} of {{total}} steps"
+    },
+    "snoozePresets": {
+      "60": "1 hour",
+      "120": "2 hours",
+      "180": "3 hours",
+      "240": "4 hours",
+      "300": "5 hours",
+      "360": "6 hours",
+      "1440": "1 day",
+      "10080": "1 week"
+    }
   }
 }

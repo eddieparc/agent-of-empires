@@ -20,5 +20,90 @@
     "cloneUrl": "URL에서 클론",
     "cloneUrlSubtitle": "URL에서 저장소를 클론합니다",
     "pressNHint": "<1>n</1> 키를 눌러 세션을 만드세요"
+  },
+  "workspaceSidebar": {
+    "action": {
+      "rename": "이름 변경",
+      "editWorkdirName": "워크트리 이름 편집",
+      "switchAgent": "에이전트 전환",
+      "stop": "중지",
+      "start": "시작",
+      "notifications": "알림",
+      "pin": "고정",
+      "unpin": "고정 해제",
+      "archive": "보관",
+      "unarchive": "보관 취소",
+      "snoozeMenu": "스누즈…",
+      "unsnooze": "스누즈 해제",
+      "delete": "삭제",
+      "renameBranch": "git 브랜치 이름도 함께 변경",
+      "cancel": "취소",
+      "clearAlias": "별칭 지우기",
+      "background": "백그라운드",
+      "newSession": "새 세션",
+      "editGroup": "그룹 편집",
+      "snooze": "스누즈",
+      "clearBackground": "백그라운드 지우기",
+      "filterSessions": "세션 필터링"
+    },
+    "label": {
+      "triage": "분류",
+      "customDuration": "사용자 지정 기간",
+      "until": "종료 시간",
+      "none": "없음",
+      "currentBranch": "현재 브랜치: {{currentBranch}}",
+      "newWorkdirName": "새 워크트리 이름",
+      "customSnoozeDuration": "사용자 지정 스누즈 기간",
+      "customSnoozeUnit": "사용자 지정 스누즈 단위",
+      "snoozeUntil": "스누즈 종료 시간",
+      "snoozedAndArchived": "스누즈 및 보관됨 ({{count}})",
+      "snoozePrompt": "이 세션을 얼마나 스누즈하시겠습니까?"
+    },
+    "empty": {
+      "noSessions": "아직 세션이 없습니다",
+      "createSession": "세션을 만들어 저장소 작업을 시작하세요.",
+      "noMatches": "“{{filterQuery}}”에 대한 검색 결과가 없습니다"
+    },
+    "status": {
+      "archived": "보관됨",
+      "selected": "선택됨",
+      "archivedTitle": "보관됨",
+      "pinnedTitle": "고정됨",
+      "favoritedTitle": "즐겨찾기 됨",
+      "unsentDraft": "전송되지 않은 초안",
+      "snoozed": "스누즈됨",
+      "resumingLong": "구조화된 뷰 워커가 재개 중입니다",
+      "resuming": "재개 중"
+    },
+    "placeholder": {
+      "newWorkdirName": "새-워크트리-이름",
+      "filter": "이름, 브랜치, 에이전트로 필터링..."
+    },
+    "nav": {
+      "projects": "프로젝트",
+      "profiles": "프로필",
+      "settings": "설정"
+    },
+    "wakeup": {
+      "waking": "재개 중…",
+      "in": "{{duration}} 후",
+      "titleReason": "예약된 재개: {{reason}}",
+      "title": "예약된 재개"
+    },
+    "plan": {
+      "inProgress": "계획 진행 중",
+      "progressWithStep": "계획 진행률: {{total}}단계 중 {{completed}}단계 완료; 현재 단계 {{step}}",
+      "progress": "계획 진행률: {{total}}단계 중 {{completed}}단계 완료"
+    },
+    "snoozePresets": {
+      "60": "1시간",
+      "120": "2시간",
+      "180": "3시간",
+      "240": "4시간",
+      "300": "5시간",
+      "360": "6시간",
+      "1440": "1일",
+      "10080": "1주"
+    }
   }
 }

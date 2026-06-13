@@ -11,6 +11,7 @@ import {
   useState,
   type MutableRefObject,
 } from "react";
+import { useTranslation, Trans } from "react-i18next";
 import { createPortal } from "react-dom";
 import {
   Archive,
@@ -235,11 +236,20 @@ function loadSunkExpanded(): boolean {
  *  visual language so the sidebar and main view stay consistent. See
  *  #1061. */
 function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["plan_summary"]> }) {
+  const { t } = useTranslation("dashboard");
+
   const pct = summary.total > 0 ? Math.min(100, Math.round((summary.completed / summary.total) * 100)) : 0;
-  const title = summary.current_step_title ?? "plan in progress";
+  const title = summary.current_step_title ?? t("workspaceSidebar.plan.inProgress", "plan in progress");
   const ariaLabel = summary.current_step_title
-    ? `Plan progress: ${summary.completed} of ${summary.total} steps; current step ${summary.current_step_title}`
-    : `Plan progress: ${summary.completed} of ${summary.total} steps`;
+    ? t(
+        "workspaceSidebar.plan.progressWithStep",
+        "Plan progress: {{completed}} of {{total}} steps; current step {{step}}",
+        { completed: summary.completed, total: summary.total, step: summary.current_step_title },
+      )
+    : t("workspaceSidebar.plan.progress", "Plan progress: {{completed}} of {{total}} steps", {
+        completed: summary.completed,
+        total: summary.total,
+      });
   return (
     <div className="mt-1 flex items-center gap-2" title={title}>
       <div
@@ -265,6 +275,8 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
  *  field). 1Hz timer is local to the row so we don't fan out a global
  *  tick across the sidebar. See #1091. */
 function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | null | undefined }) {
+  const { t } = useTranslation("dashboard");
+
   const targetMs = Date.parse(wakeAt);
   const [now, setNow] = useState(() => Date.now());
   const elapsed = !Number.isFinite(targetMs) || targetMs <= now;
@@ -275,8 +287,12 @@ function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | 
   }, [elapsed]);
   if (!Number.isFinite(targetMs)) return null;
   const remaining = Math.max(0, Math.floor((targetMs - now) / 1000));
-  const label = elapsed ? "waking…" : `in ${formatDurationSecondsShort(remaining)}`;
-  const title = reason ? `Scheduled wakeup: ${reason}` : "Scheduled wakeup";
+  const label = elapsed
+    ? t("workspaceSidebar.wakeup.waking", "waking…")
+    : t("workspaceSidebar.wakeup.in", "in {{duration}}", { duration: formatDurationSecondsShort(remaining) });
+  const title = reason
+    ? t("workspaceSidebar.wakeup.titleReason", "Scheduled wakeup: {{reason}}", { reason })
+    : t("workspaceSidebar.wakeup.title", "Scheduled wakeup");
   return (
     <span
       title={title}
@@ -544,6 +560,7 @@ export const SessionRow = memo(function SessionRow({
   onArchiveToggle: (ws: Workspace, archived: boolean) => void;
   onSnooze: (ws: Workspace, minutes: number | null) => void;
 }) {
+  const { t } = useTranslation("dashboard");
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const { status: sessionStatus, createdAt, idleEnteredAt } = bestSession(workspace, idleDecayWindowMs);
   const textClass = getStatusTextClass(
@@ -895,7 +912,7 @@ export const SessionRow = memo(function SessionRow({
           isSelected ? "ring-1 ring-inset ring-brand-500/60 bg-brand-500/10" : ""
         } ${isDeleting ? "opacity-50 pointer-events-none" : ""}`}
       >
-        {isSelected && <span className="sr-only">Selected</span>}
+        {isSelected && <span className="sr-only">{t("workspaceSidebar.status.selected", "Selected")}</span>}
         <div className="flex items-center gap-2">
           <span className={`text-sm shrink-0 leading-none font-mono ${textClass}`}>
             <StatusGlyph status={sessionStatus} createdAt={createdAt} idleEnteredAt={idleEnteredAt} />
@@ -905,12 +922,20 @@ export const SessionRow = memo(function SessionRow({
               className={`flex items-center gap-1.5 text-[13px] md:text-[14px] ${isSessionActive({ status: sessionStatus, idle_entered_at: idleEnteredAt }, idleDecayWindowMs) ? textClass : isActive ? "text-text-primary" : "text-text-secondary"} ${isFavorited || effectivePinned ? "font-semibold" : ""} ${effectiveArchived || effectiveSnoozed ? "italic opacity-70" : ""}`}
             >
               {effectivePinned && (
-                <span title="Pinned" aria-label="Pinned" className="shrink-0 inline-flex text-brand-400">
+                <span
+                  title={t("workspaceSidebar.status.pinnedTitle", "Pinned")}
+                  aria-label={t("workspaceSidebar.status.pinnedTitle", "Pinned")}
+                  className="shrink-0 inline-flex text-brand-400"
+                >
                   <Pin className="h-3 w-3 -rotate-45" />
                 </span>
               )}
               {isFavorited && (
-                <span title="Favorited" aria-label="Favorited" className="shrink-0 text-amber-300">
+                <span
+                  title={t("workspaceSidebar.status.favoritedTitle", "Favorited")}
+                  aria-label={t("workspaceSidebar.status.favoritedTitle", "Favorited")}
+                  className="shrink-0 text-amber-300"
+                >
                   *
                 </span>
               )}
@@ -918,7 +943,11 @@ export const SessionRow = memo(function SessionRow({
                 {label}
               </span>
               {hasDraft && (
-                <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">
+                <span
+                  title={t("workspaceSidebar.status.unsentDraft", "Unsent draft")}
+                  aria-label={t("workspaceSidebar.status.unsentDraft", "Unsent draft")}
+                  className="inline-flex shrink-0"
+                >
                   <Pencil className="h-3 w-3 text-amber-400/90" />
                 </span>
               )}
@@ -944,18 +973,18 @@ export const SessionRow = memo(function SessionRow({
               )}
               {effectiveArchived && (
                 <span
-                  title="Archived"
-                  aria-label="Archived"
+                  title={t("workspaceSidebar.status.archivedTitle", "Archived")}
+                  aria-label={t("workspaceSidebar.status.archivedTitle", "Archived")}
                   className="shrink-0 inline-flex items-center gap-0.5 rounded border border-surface-700/40 bg-surface-800/40 px-1 py-0 text-[10px] font-mono font-medium text-text-dim"
                 >
                   <Archive className="h-3 w-3" />
-                  <span className="hidden sm:inline">archived</span>
+                  <span className="hidden sm:inline">{t("workspaceSidebar.status.archived", "archived")}</span>
                 </span>
               )}
               {!effectiveArchived && effectiveSnoozed && effectiveSnoozedUntil && (
                 <span
                   title={`Snoozed until ${new Date(effectiveSnoozedUntil).toLocaleString()}`}
-                  aria-label="Snoozed"
+                  aria-label={t("workspaceSidebar.status.snoozed", "Snoozed")}
                   className="shrink-0 inline-flex items-center gap-0.5 rounded border border-surface-700/40 bg-surface-800/40 px-1 py-0 text-[10px] font-mono font-medium text-text-dim"
                 >
                   <Moon className="h-3 w-3" />
@@ -964,12 +993,12 @@ export const SessionRow = memo(function SessionRow({
               )}
               {firstSession?.view === "structured" && firstSession.acp_worker_state === "resuming" && (
                 <span
-                  title="Structured view worker is resuming"
-                  aria-label="Resuming"
+                  title={t("workspaceSidebar.status.resumingLong", "Structured view worker is resuming")}
+                  aria-label={t("workspaceSidebar.status.resuming", "Resuming")}
                   className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-700/40 bg-amber-950/30 px-1 py-0 text-[10px] font-medium text-amber-300"
                 >
                   <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />
-                  Resuming
+                  {t("workspaceSidebar.status.resuming", "Resuming")}
                 </span>
               )}
               {firstSession?.next_wakeup_at && (
@@ -1029,7 +1058,7 @@ export const SessionRow = memo(function SessionRow({
               data-testid="sidebar-context-menu-rename"
               className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
             >
-              Rename
+              {t("workspaceSidebar.action.rename", "Rename")}
             </button>
             {!readOnly && canEditWorkdir && (
               <button
@@ -1037,7 +1066,7 @@ export const SessionRow = memo(function SessionRow({
                 data-testid="sidebar-context-menu-edit-workdir"
                 className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
               >
-                Edit workdir name
+                {t("workspaceSidebar.action.editWorkdirName", "Edit workdir name")}
               </button>
             )}
             {!readOnly && (
@@ -1046,7 +1075,7 @@ export const SessionRow = memo(function SessionRow({
                 data-testid="sidebar-context-menu-edit-group"
                 className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
               >
-                Edit group
+                {t("workspaceSidebar.action.editGroup", "Edit group")}
               </button>
             )}
             {!readOnly && acpSession && (
@@ -1056,7 +1085,7 @@ export const SessionRow = memo(function SessionRow({
                 className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
               >
                 <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
-                Switch agent
+                {t("workspaceSidebar.action.switchAgent", "Switch agent")}
               </button>
             )}
             {!readOnly && canStop && (
@@ -1066,7 +1095,7 @@ export const SessionRow = memo(function SessionRow({
                 className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
               >
                 <CircleStop className="h-3.5 w-3.5 shrink-0" />
-                Stop
+                {t("workspaceSidebar.action.stop", "Stop")}
               </button>
             )}
             {!readOnly && canStart && (
@@ -1076,12 +1105,12 @@ export const SessionRow = memo(function SessionRow({
                 className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
               >
                 <Play className="h-3.5 w-3.5 shrink-0" />
-                Start
+                {t("workspaceSidebar.action.start", "Start")}
               </button>
             )}
             <div className="border-t border-surface-700/20 my-1" />
             <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-              Notifications
+              {t("workspaceSidebar.action.notifications", "Notifications")}
             </div>
             {(["off", "default", "all"] as const).map((preset) => {
               const label = preset === "off" ? "Off" : preset === "default" ? "Default" : "All events";
@@ -1102,7 +1131,9 @@ export const SessionRow = memo(function SessionRow({
             {!readOnly && (
               <>
                 <div className="border-t border-surface-700/20 my-1" />
-                <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">Triage</div>
+                <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
+                  {t("workspaceSidebar.label.triage", "Triage")}
+                </div>
                 {(() => {
                   // Menu actions are gated by the row's current triage
                   // state so contradictory transitions never appear in
@@ -1126,7 +1157,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
-                          Pin
+                          {t("workspaceSidebar.action.pin", "Pin")}
                         </button>
                       )}
                       {shape.showUnpin && (
@@ -1136,7 +1167,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Pin className="h-3.5 w-3.5 shrink-0 -rotate-45" />
-                          Unpin
+                          {t("workspaceSidebar.action.unpin", "Unpin")}
                         </button>
                       )}
                       {shape.showArchive && (
@@ -1146,7 +1177,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Archive className="h-3.5 w-3.5 shrink-0" />
-                          Archive
+                          {t("workspaceSidebar.action.archive", "Archive")}
                         </button>
                       )}
                       {shape.showUnarchive && (
@@ -1156,7 +1187,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Archive className="h-3.5 w-3.5 shrink-0" />
-                          Unarchive
+                          {t("workspaceSidebar.action.unarchive", "Unarchive")}
                         </button>
                       )}
                       {shape.showSnooze && (
@@ -1166,7 +1197,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Moon className="h-3.5 w-3.5 shrink-0" />
-                          Snooze…
+                          {t("workspaceSidebar.action.snoozeMenu", "Snooze…")}
                         </button>
                       )}
                       {shape.showUnsnooze && (
@@ -1176,7 +1207,7 @@ export const SessionRow = memo(function SessionRow({
                           className="w-full text-left pl-6 pr-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors flex items-center gap-2"
                         >
                           <Moon className="h-3.5 w-3.5 shrink-0" />
-                          Unsnooze
+                          {t("workspaceSidebar.action.unsnooze", "Unsnooze")}
                         </button>
                       )}
                     </>
@@ -1188,7 +1219,7 @@ export const SessionRow = memo(function SessionRow({
                   data-testid="sidebar-context-menu-delete"
                   className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-status-error hover:bg-status-error/10 cursor-pointer transition-colors"
                 >
-                  Delete
+                  {t("workspaceSidebar.action.delete", "Delete")}
                 </button>
               </>
             )}
@@ -1247,6 +1278,7 @@ export function WorkdirNameModal({
   onCancel: () => void;
   onSubmit: (name: string, renameBranch: boolean) => Promise<{ ok: boolean; message?: string }>;
 }) {
+  const { t } = useTranslation("dashboard");
   const [name, setName] = useState("");
   const [renameBranch, setRenameBranch] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1285,7 +1317,7 @@ export function WorkdirNameModal({
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 px-4 py-8 overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label="Edit workdir name"
+      aria-label={t("workspaceSidebar.action.editWorkdirName", "Edit workdir name")}
     >
       <div
         data-testid="workdir-modal"
@@ -1293,18 +1325,20 @@ export function WorkdirNameModal({
       >
         <div className="px-4 py-3 border-b border-surface-700/40">
           <div className="text-sm font-mono text-text-primary truncate" title={title}>
-            Edit workdir name
+            {t("workspaceSidebar.action.editWorkdirName", "Edit workdir name")}
             <span className="text-text-muted"> · {title}</span>
           </div>
           {currentBranch && (
-            <div className="mt-1 text-[11px] text-text-dim font-mono">Current branch: {currentBranch}</div>
+            <div className="mt-1 text-[11px] text-text-dim font-mono">
+              {t("workspaceSidebar.label.currentBranch", "Current branch: {{currentBranch}}", { currentBranch })}
+            </div>
           )}
         </div>
         <div className="px-4 py-3 flex flex-col gap-3">
           <input
             type="text"
             autoFocus
-            aria-label="New workdir name"
+            aria-label={t("workspaceSidebar.label.newWorkdirName", "New workdir name")}
             disabled={busy}
             value={name}
             onChange={(e) => {
@@ -1317,7 +1351,7 @@ export function WorkdirNameModal({
                 void submit();
               }
             }}
-            placeholder="new-workdir-name"
+            placeholder={t("workspaceSidebar.placeholder.newWorkdirName", "new-workdir-name")}
             data-testid="workdir-modal-name"
             className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1 text-[13px] md:text-[14px] font-mono text-text-primary focus:outline-none focus:border-brand-600 disabled:opacity-50"
           />
@@ -1329,7 +1363,7 @@ export function WorkdirNameModal({
               onChange={(e) => setRenameBranch(e.target.checked)}
               data-testid="workdir-modal-rename-branch"
             />
-            Also rename git branch
+            {t("workspaceSidebar.action.renameBranch", "Also rename git branch")}
           </label>
           {error && (
             <div data-testid="workdir-modal-error" className="text-[11px] text-status-error">
@@ -1342,7 +1376,7 @@ export function WorkdirNameModal({
             onClick={onCancel}
             className="px-3 py-1 text-sm text-text-secondary hover:bg-surface-700/50 rounded cursor-pointer transition-colors"
           >
-            Cancel
+            {t("workspaceSidebar.action.cancel", "Cancel")}
           </button>
           <button
             onClick={() => void submit()}
@@ -1402,6 +1436,7 @@ export function SnoozeModal({
   onCancel: () => void;
   onPick: (minutes: number) => void;
 }) {
+  const { t } = useTranslation("dashboard");
   const [customValue, setCustomValue] = useState("");
   const [customUnit, setCustomUnit] = useState<SnoozeUnit>("h");
   const [untilValue, setUntilValue] = useState("");
@@ -1467,7 +1502,7 @@ export function SnoozeModal({
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 px-4 py-8 overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label="Snooze session"
+      aria-label={t("workspaceSidebar.action.snooze", "Snooze session")}
     >
       <div
         data-testid="snooze-modal"
@@ -1475,10 +1510,12 @@ export function SnoozeModal({
       >
         <div className="px-4 py-3 border-b border-surface-700/40">
           <div className="text-sm font-mono text-text-primary truncate" title={title}>
-            Snooze
+            {t("workspaceSidebar.action.snooze", "Snooze")}
             <span className="text-text-muted"> · {title}</span>
           </div>
-          <div className="mt-1 text-[11px] text-text-dim">How long should this session sit out?</div>
+          <div className="mt-1 text-[11px] text-text-dim">
+            {t("workspaceSidebar.label.snoozePrompt", "How long should this session sit out?")}
+          </div>
         </div>
         <div className="flex flex-col py-2">
           {SNOOZE_PRESETS.map((preset) => (
@@ -1493,7 +1530,9 @@ export function SnoozeModal({
           ))}
         </div>
         <div className="px-4 py-3 border-t border-surface-700/40">
-          <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">Custom duration</div>
+          <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">
+            {t("workspaceSidebar.label.customDuration", "Custom duration")}
+          </div>
           <div className="flex items-center gap-2">
             <input
               type="number"
@@ -1506,14 +1545,14 @@ export function SnoozeModal({
               }}
               placeholder="3"
               data-testid="snooze-modal-custom-value"
-              aria-label="Custom snooze duration"
+              aria-label={t("workspaceSidebar.label.customSnoozeDuration", "Custom snooze duration")}
               className="w-20 rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none"
             />
             <select
               value={customUnit}
               onChange={(e) => setCustomUnit(e.target.value as SnoozeUnit)}
               data-testid="snooze-modal-custom-unit"
-              aria-label="Custom snooze unit"
+              aria-label={t("workspaceSidebar.label.customSnoozeUnit", "Custom snooze unit")}
               className="rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none"
             >
               {(Object.keys(SNOOZE_UNIT_LABELS) as SnoozeUnit[]).map((u) => (
@@ -1527,7 +1566,7 @@ export function SnoozeModal({
               data-testid="snooze-modal-custom-submit"
               className="ml-auto rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-primary hover:bg-brand-500 cursor-pointer transition-colors"
             >
-              Snooze
+              {t("workspaceSidebar.action.snooze", "Snooze")}
             </button>
           </div>
           {customError && (
@@ -1537,7 +1576,9 @@ export function SnoozeModal({
           )}
         </div>
         <div className="px-4 py-3 border-t border-surface-700/40">
-          <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">Until</div>
+          <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">
+            {t("workspaceSidebar.label.until", "Until")}
+          </div>
           <div className="flex items-center gap-2">
             <input
               type="datetime-local"
@@ -1547,7 +1588,7 @@ export function SnoozeModal({
                 if (e.key === "Enter") submitUntil();
               }}
               data-testid="snooze-modal-until-value"
-              aria-label="Snooze until"
+              aria-label={t("workspaceSidebar.label.snoozeUntil", "Snooze until")}
               className="flex-1 min-w-0 rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none"
             />
             <button
@@ -1555,7 +1596,7 @@ export function SnoozeModal({
               data-testid="snooze-modal-until-submit"
               className="rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-primary hover:bg-brand-500 cursor-pointer transition-colors"
             >
-              Snooze
+              {t("workspaceSidebar.action.snooze", "Snooze")}
             </button>
           </div>
           {untilError && (
@@ -1570,7 +1611,7 @@ export function SnoozeModal({
             data-testid="snooze-modal-cancel"
             className="text-sm text-text-dim hover:text-text-primary cursor-pointer transition-colors"
           >
-            Cancel
+            {t("workspaceSidebar.action.cancel", "Cancel")}
           </button>
         </div>
       </div>
@@ -1599,6 +1640,7 @@ const SidebarGroupHeader = memo(function SidebarGroupHeader({
   offline: boolean;
   dragHandle?: DragHandleProps;
 }) {
+  const { t } = useTranslation("dashboard");
   // Appearance (rename/alias/color) and its context menu are repo-axis
   // only. The user-group axis has no per-group appearance in v1, so the
   // menu trigger and rename input are gated off rather than rendered inert.
@@ -1824,7 +1866,7 @@ const SidebarGroupHeader = memo(function SidebarGroupHeader({
                   data-testid="sidebar-group-context-menu-rename"
                   className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
                 >
-                  Rename
+                  {t("workspaceSidebar.action.rename", "Rename")}
                 </button>
                 {group.alias && (
                   <button
@@ -1834,12 +1876,12 @@ const SidebarGroupHeader = memo(function SidebarGroupHeader({
                     }}
                     className="w-full text-left px-3 py-2 md:py-2 max-md:py-3 text-sm text-text-secondary hover:bg-surface-700/50 cursor-pointer transition-colors"
                   >
-                    Clear alias
+                    {t("workspaceSidebar.action.clearAlias", "Clear alias")}
                   </button>
                 )}
                 <div className="border-t border-surface-700/20 my-1" />
                 <div className="px-3 py-1 text-[11px] font-mono uppercase tracking-widest text-text-muted">
-                  Background
+                  {t("workspaceSidebar.action.background", "Background")}
                 </div>
                 <div className="grid grid-cols-4 gap-1 px-3 py-1.5">
                   {REPO_COLOR_OPTIONS.map((option) => (
@@ -1865,10 +1907,10 @@ const SidebarGroupHeader = memo(function SidebarGroupHeader({
                       onUpdateAppearance(group.id, { color: null });
                     }}
                     data-testid="sidebar-group-color-clear"
-                    aria-label="Clear background"
+                    aria-label={t("workspaceSidebar.action.clearBackground", "Clear background")}
                     className="h-8 rounded-md border border-surface-700 bg-surface-900 text-[10px] font-mono text-text-dim cursor-pointer hover:bg-surface-700/40"
                   >
-                    None
+                    {t("workspaceSidebar.label.none", "None")}
                   </button>
                 </div>
               </>
@@ -1943,6 +1985,8 @@ export function WorkspaceSidebar({
   axis,
   onAxisChange,
 }: Props) {
+  const { t } = useTranslation("dashboard");
+
   const dragDisabled = !!readOnly || sortMode === "lastActivity";
   // Reorder (group drag + row drag) is also off whenever any visible group
   // forbids it, which is the whole user-group axis: groups have no manual
@@ -2354,7 +2398,7 @@ export function WorkspaceSidebar({
               className={`w-8 h-8 flex items-center justify-center cursor-pointer rounded-md transition-colors ${
                 filterOpen ? "text-text-secondary" : "text-text-dim hover:text-text-secondary"
               }`}
-              aria-label="Filter sessions"
+              aria-label={t("workspaceSidebar.action.filterSessions", "Filter sessions")}
             >
               <svg
                 width="14"
@@ -2375,7 +2419,7 @@ export function WorkspaceSidebar({
               onClick={onNew}
               disabled={offline}
               className="w-8 h-8 flex items-center justify-center text-text-muted hover:text-text-secondary hover:bg-surface-800 cursor-pointer rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-text-muted disabled:hover:bg-transparent"
-              aria-label="New session"
+              aria-label={t("workspaceSidebar.action.newSession", "New session")}
             >
               <svg
                 width="16"
@@ -2411,7 +2455,7 @@ export function WorkspaceSidebar({
               onKeyDown={(e) => {
                 if (e.key === "Escape") toggleFilter();
               }}
-              placeholder="Filter by name, branch, agent..."
+              placeholder={t("workspaceSidebar.placeholder.filter", "Filter by name, branch, agent...")}
               data-testid="sidebar-filter-input"
               className="w-full bg-surface-800 border border-surface-700 rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
             />
@@ -2656,7 +2700,11 @@ export function WorkspaceSidebar({
                       strokeLinejoin="round"
                     />
                   </svg>
-                  <span>Snoozed &amp; archived ({sunkWorkspaces.length})</span>
+                  <span>
+                    {t("workspaceSidebar.label.snoozedAndArchived", "Snoozed & archived ({{count}})", {
+                      count: sunkWorkspaces.length,
+                    })}
+                  </span>
                 </button>
                 {sunkExpanded &&
                   sunkWorkspaces.map((v) => (
@@ -2683,14 +2731,22 @@ export function WorkspaceSidebar({
 
           {!hasResults && filterQuery && (
             <div className="px-4 py-8 text-center">
-              <p className="text-sm text-text-muted">No matches for &ldquo;{filterQuery}&rdquo;</p>
+              <p className="text-sm text-text-muted">
+                <Trans ns="dashboard" i18nKey="workspaceSidebar.empty.noMatches">
+                  No matches for &ldquo;{{ filterQuery }}&rdquo;
+                </Trans>
+              </p>
             </div>
           )}
 
           {!hasResults && !filterQuery && (
             <div className="px-4 py-10 text-center" data-testid="sidebar-empty-state">
-              <p className="text-sm font-medium text-text-secondary">No sessions yet</p>
-              <p className="mt-1 text-[13px] text-text-muted">Create a session to start working in a repo.</p>
+              <p className="text-sm font-medium text-text-secondary">
+                {t("workspaceSidebar.empty.noSessions", "No sessions yet")}
+              </p>
+              <p className="mt-1 text-[13px] text-text-muted">
+                {t("workspaceSidebar.empty.createSession", "Create a session to start working in a repo.")}
+              </p>
               <button
                 onClick={onNew}
                 disabled={offline}
@@ -2709,7 +2765,7 @@ export function WorkspaceSidebar({
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
-                New session
+                {t("workspaceSidebar.action.newSession", "New session")}
               </button>
             </div>
           )}
@@ -2719,8 +2775,8 @@ export function WorkspaceSidebar({
           <button
             onClick={onProjects}
             className="w-8 h-8 flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-800/50 cursor-pointer rounded-md transition-colors"
-            title="Projects"
-            aria-label="Projects"
+            title={t("workspaceSidebar.nav.projects", "Projects")}
+            aria-label={t("workspaceSidebar.nav.projects", "Projects")}
           >
             <svg
               width="16"
@@ -2738,8 +2794,8 @@ export function WorkspaceSidebar({
           <button
             onClick={onProfiles}
             className="w-8 h-8 flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-800/50 cursor-pointer rounded-md transition-colors"
-            title="Profiles"
-            aria-label="Profiles"
+            title={t("workspaceSidebar.nav.profiles", "Profiles")}
+            aria-label={t("workspaceSidebar.nav.profiles", "Profiles")}
           >
             <svg
               width="16"
@@ -2761,8 +2817,8 @@ export function WorkspaceSidebar({
             onClick={onSettings}
             {...tourAnchor(TOUR_ANCHORS.sidebarSettings)}
             className="w-8 h-8 flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-surface-800/50 cursor-pointer rounded-md transition-colors"
-            title="Settings"
-            aria-label="Settings"
+            title={t("workspaceSidebar.nav.settings", "Settings")}
+            aria-label={t("workspaceSidebar.nav.settings", "Settings")}
           >
             <svg
               width="16"
