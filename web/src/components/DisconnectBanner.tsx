@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { onServerDownChange, isServerDown } from "../lib/connectionState";
 
 /**
@@ -7,6 +8,7 @@ import { onServerDownChange, isServerDown } from "../lib/connectionState";
  * that auto-dismisses when the connection recovers.
  */
 export function DisconnectBanner() {
+  const { t } = useTranslation();
   const [down, setDown] = useState(isServerDown);
   const [reconnected, setReconnected] = useState(false);
 
@@ -42,7 +44,7 @@ export function DisconnectBanner() {
         >
           <polyline points="20 6 9 17 4 12" />
         </svg>
-        Reconnected
+        {t("disconnect.reconnected")}
       </div>
     );
   }
@@ -55,7 +57,7 @@ export function DisconnectBanner() {
       className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex items-center justify-center gap-2 text-xs font-mono text-status-error animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-error animate-pulse shrink-0" />
-      Server unreachable. Reconnecting automatically...
+      {t("disconnect.down")}
     </div>
   );
 }

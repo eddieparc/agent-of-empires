@@ -4,6 +4,7 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { reportError } from "../lib/logger";
+import i18n from "../i18n";
 
 interface Props {
   children: ReactNode;
@@ -33,8 +34,8 @@ export class ErrorBoundary extends Component<Props, State> {
       return (
         this.props.fallback ?? (
           <div style={{ padding: 24 }}>
-            <h2>Something went wrong</h2>
-            <p>The error has been reported. Reload the page to retry.</p>
+            <h2>{i18n.t("errorBoundary.title")}</h2>
+            <p>{i18n.t("errorBoundary.body")}</p>
           </div>
         )
       );

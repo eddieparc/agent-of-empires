@@ -7,5 +7,24 @@
     "signIn": "Sign in",
     "signingIn": "Signing in...",
     "failed": "Login failed"
+  },
+  "tokenEntry": {
+    "explanation": "Your session token has expired or is missing. Paste the dashboard URL or token from <1>aoe serve</1> to reconnect.",
+    "tokenOrUrl": "Token or URL",
+    "placeholder": "Paste token or URL",
+    "invalid": "Invalid token. Copy the token from your `aoe serve` output and try again.",
+    "connecting": "Connecting...",
+    "connect": "Connect"
+  },
+  "errorBoundary": {
+    "title": "Something went wrong",
+    "body": "The error has been reported. Reload the page to retry."
+  },
+  "disconnect": {
+    "reconnected": "Reconnected",
+    "down": "Server unreachable. Reconnecting automatically..."
+  },
+  "toasts": {
+    "dismiss": "Dismiss"
   }
 }

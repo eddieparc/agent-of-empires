@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import { toastBus, type ToastApi, type ToastKind } from "../lib/toastBus";
 import { requestOpenSession } from "../lib/sessionRoute";
 
@@ -14,6 +15,7 @@ const ToastContext = createContext<ToastApi | null>(null);
 const TOAST_LIFETIME_MS = 6000;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
 
@@ -87,32 +89,32 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={api}>
       {children}
       <div className="fixed bottom-4 right-4 z-[80] flex flex-col gap-2 max-w-[92vw] sm:max-w-sm">
-        {toasts.map((t) => {
-          const clickable = !!t.sessionId;
+        {toasts.map((toast) => {
+          const clickable = !!toast.sessionId;
           const onToastClick = () => {
-            if (!t.sessionId) return;
-            requestOpenSession(t.sessionId);
-            dismiss(t.id);
+            if (!toast.sessionId) return;
+            requestOpenSession(toast.sessionId);
+            dismiss(toast.id);
           };
           return (
             <div
-              key={t.id}
-              role={t.kind === "error" ? "alert" : "status"}
+              key={toast.id}
+              role={toast.kind === "error" ? "alert" : "status"}
               onClick={clickable ? onToastClick : undefined}
               className={`flex items-start gap-2 px-3 py-2 rounded-md border shadow-lg animate-slide-up text-sm ${
-                t.kind === "error"
+                toast.kind === "error"
                   ? "bg-status-error/10 border-status-error/40 text-status-error"
                   : "bg-surface-800 border-surface-700 text-text-primary"
               } ${clickable ? "cursor-pointer hover:bg-surface-700 transition-colors" : ""}`}
             >
-              <span className="flex-1 break-words">{t.message}</span>
+              <span className="flex-1 break-words">{toast.message}</span>
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  dismiss(t.id);
+                  dismiss(toast.id);
                 }}
                 className="text-text-dim hover:text-text-secondary cursor-pointer"
-                aria-label="Dismiss"
+                aria-label={t("toasts.dismiss")}
               >
                 &times;
               </button>

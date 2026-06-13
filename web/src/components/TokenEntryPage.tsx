@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import { useTranslation, Trans } from "react-i18next";
 import { saveToken } from "../lib/token";
 import { resetTokenExpired } from "../lib/fetchInterceptor";
 import { verifyToken } from "../lib/api";
@@ -22,6 +23,7 @@ function extractToken(input: string): string {
 }
 
 export function TokenEntryPage({ onSuccess }: Props) {
+  const { t } = useTranslation();
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -55,7 +57,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
       // The interceptor already cleared localStorage on 401. Reset the
       // dedup flags so the next submission attempt can be detected too.
       resetTokenExpired();
-      setError("Invalid token. Copy the token from your `aoe serve` output and try again.");
+      setError(t("tokenEntry.invalid"));
       setLoading(false);
       inputRef.current?.focus();
     }
@@ -73,14 +75,16 @@ export function TokenEntryPage({ onSuccess }: Props) {
 
           {/* Explanation */}
           <p className="text-xs text-text-muted mb-6 text-center leading-relaxed">
-            Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
-            <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
+            <Trans i18nKey="tokenEntry.explanation">
+              Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
+              <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
+            </Trans>
           </p>
 
           {/* Token input */}
           <div className="mb-4">
             <label htmlFor="token" className="block text-xs text-text-muted mb-2 font-medium">
-              Token or URL
+              {t("tokenEntry.tokenOrUrl")}
             </label>
             <input
               ref={inputRef}
@@ -92,7 +96,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
               autoComplete="off"
               spellCheck={false}
               className="w-full px-3 py-2.5 bg-surface-900 border border-surface-700/60 rounded-lg text-text-primary text-sm font-mono placeholder:text-text-dim focus:outline-none focus:ring-2 focus:ring-brand-600 focus:border-transparent disabled:opacity-50 transition-colors"
-              placeholder="Paste token or URL"
+              placeholder={t("tokenEntry.placeholder")}
             />
           </div>
 
@@ -115,10 +119,10 @@ export function TokenEntryPage({ onSuccess }: Props) {
                     d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
                   />
                 </svg>
-                Connecting...
+                {t("tokenEntry.connecting")}
               </>
             ) : (
-              "Connect"
+              t("tokenEntry.connect")
             )}
           </button>
         </form>

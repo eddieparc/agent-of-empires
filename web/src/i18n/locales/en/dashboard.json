@@ -1,1 +1,7 @@
-{}
+{
+  "updateBanner": {
+    "ariaLabel": "Dashboard update available",
+    "body": "Dashboard updated.",
+    "reload": "Reload now"
+  }
+}

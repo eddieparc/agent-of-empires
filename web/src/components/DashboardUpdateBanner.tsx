@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { fetchAbout } from "../lib/api";
 import { currentWebBuildId, isWebUpdateAvailable } from "../lib/webBuildId";
 
@@ -17,6 +18,7 @@ const CHECK_THROTTLE_MS = 30_000;
  * (`vite:preloadError`, the classic stale-deploy signature).
  */
 export function DashboardUpdateBanner() {
+  const { t } = useTranslation("dashboard");
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const lastCheckRef = useRef(0);
 
@@ -63,17 +65,17 @@ export function DashboardUpdateBanner() {
   return (
     <div
       role="status"
-      aria-label="Dashboard update available"
+      aria-label={t("updateBanner.ariaLabel")}
       className="bg-brand-600/10 border-b border-brand-600/30 px-4 py-2 flex items-center justify-center gap-3 text-xs font-mono text-brand-300 animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-brand-400 shrink-0" />
-      <span>Dashboard updated.</span>
+      <span>{t("updateBanner.body")}</span>
       <button
         type="button"
         onClick={() => window.location.reload()}
         className="underline hover:text-brand-200 cursor-pointer"
       >
-        Reload now
+        {t("updateBanner.reload")}
       </button>
     </div>
   );

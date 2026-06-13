@@ -7,5 +7,24 @@
     "signIn": "로그인",
     "signingIn": "로그인 중...",
     "failed": "로그인에 실패했습니다"
+  },
+  "tokenEntry": {
+    "explanation": "세션 토큰이 만료되었거나 누락되었습니다. <1>aoe serve</1> 출력의 대시보드 URL 또는 토큰을 붙여넣어 재연결하세요.",
+    "tokenOrUrl": "토큰 또는 URL",
+    "placeholder": "토큰 또는 URL 붙여넣기",
+    "invalid": "유효하지 않은 토큰입니다. `aoe serve` 출력의 토큰을 다시 확인해주세요.",
+    "connecting": "연결 중...",
+    "connect": "연결"
+  },
+  "errorBoundary": {
+    "title": "문제가 발생했습니다",
+    "body": "오류가 보고되었습니다. 페이지를 새로 고침하여 다시 시도해주세요."
+  },
+  "disconnect": {
+    "reconnected": "다시 연결됨",
+    "down": "서버에 연결할 수 없습니다. 자동으로 재연결 중..."
+  },
+  "toasts": {
+    "dismiss": "닫기"
   }
 }
