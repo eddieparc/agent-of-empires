@@ -1,11 +1,8 @@
-//! Command palette dialog: fuzzy-searchable list of named TUI actions.
-//!
-//! Mirrors the web UI's `CommandPalette` (web/src/components/command-palette/).
-//! Activated with Ctrl+K. Built-in entries are generated from the shared
-//! keybinding registry and carry an [`ActionId`] that `HomeView::run_action`
-//! executes directly (so the palette is additive, not a parallel command
-//! implementation, and can't drift from the keyboard). Dynamic session/group
-//! entries use a "jump to cursor" payload instead.
+//! Command palette: a fuzzy-searchable list of named TUI actions, the twin of
+//! the web `CommandPalette`. Built-in entries come from the shared keybinding
+//! registry and carry an [`ActionId`] that `HomeView::run_action` executes, so
+//! the palette cannot drift from the keyboard. Session and group entries carry
+//! a "jump to cursor" payload instead.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
@@ -19,7 +16,7 @@ use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::home::bindings::{self, ActionId};
 use crate::tui::styles::Theme;
 
-/// Group buckets, rendered in this order. Mirrors `web/src/components/command-palette/groups.ts`.
+/// Group buckets, in render order. Twin of the web `groups.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteGroup {
     Actions,
@@ -53,45 +50,53 @@ impl PaletteGroup {
 
 /// What the dialog asks the input handler to do when the user picks an entry.
 pub enum PaletteAction {
-    /// Run a registry action directly via `HomeView::run_action`. This is the
-    /// canonical path: it never synthesizes a keypress, so it can't misfire in
-    /// strict mode (where a synthesized bare letter would hit the typing-guard
-    /// or a relocated arm).
+    /// Run a registry action directly. The canonical path: it synthesizes no
+    /// keypress, so strict mode's typing-guard cannot misfire on it.
     Invoke(ActionId),
-    /// Activate the selected session (the `Enter` action; not a relocatable
-    /// keybinding, so it's not in the registry).
+    /// Activate the selected session. `Enter` is not relocatable, so it is
+    /// not in the registry.
     Activate,
-    /// Enter live-send mode on the selected session (the `Tab` action; likewise
-    /// not a relocatable keybinding).
+    /// Enter live-send mode, `Tab` being likewise not relocatable.
     LiveSend,
-    /// Move the cursor to a position in `flat_items` (used for session/group jump items).
-    JumpToCursor(usize),
-    /// Open a tool session by name (lazygit, yazi, etc.)
+    /// Select this session's row. Rows can move while the palette is open, so entries name
+    /// their target rather than its index.
+    JumpToSession(String),
+    /// Select this group header's row. Header paths of different groupings can collide, so
+    /// a pick made under another grouping selects nothing.
+    JumpToGroup {
+        path: String,
+        profile: Option<String>,
+        group_by: crate::session::config::GroupByMode,
+    },
     ToolSession(String),
+    /// Open this http(s) link in the browser.
+    OpenLink(String),
+    /// Open the running web dashboard in the browser.
+    OpenWebDashboard,
+    /// The query matched an Age of Empires cheat code; toast its message.
+    Cheat(String),
 }
 
-/// One entry in the palette. `payload` is what gets returned when the user picks it.
+/// One palette entry; `payload` is returned when it is picked.
 pub struct PaletteCommand {
     pub id: &'static str,
     pub title: String,
     pub group: PaletteGroup,
     pub keywords: Vec<&'static str>,
-    /// Human-readable hotkey shown on the right (e.g. "n", "Ctrl+D"). Empty if no binding.
+    /// Hotkey shown on the right, empty when unbound.
     pub hotkey: String,
     pub payload: PaletteAction,
 }
 
-/// Built-in named commands, generated from the shared keybinding registry so
-/// the palette's hotkey labels and dispatched actions can never drift from the
-/// keyboard dispatcher. Pure-navigation keys (j/k, arrows, h/l) are excluded.
-/// `Enter` (attach) and `Tab` (live-send) aren't relocatable keybindings, so
-/// they're appended explicitly rather than pulled from the registry.
-pub fn builtin_commands(serve_enabled: bool, strict_hotkeys: bool) -> Vec<PaletteCommand> {
+/// Built-in commands from the shared keybinding registry, so labels and
+/// actions cannot drift from the dispatcher. Pure-navigation keys are
+/// excluded; `Enter` and `Tab` are appended, not being relocatable.
+pub fn builtin_commands(strict_hotkeys: bool) -> Vec<PaletteCommand> {
     let mut cmds: Vec<PaletteCommand> = bindings::BINDINGS
         .iter()
         .filter_map(|b| {
             let meta = b.palette.as_ref()?;
-            if meta.serve_only && !serve_enabled {
+            if b.id == bindings::ActionId::ToggleUnread && !crate::session::unread_enabled() {
                 return None;
             }
             Some(PaletteCommand {
@@ -136,19 +141,14 @@ pub fn builtin_commands(serve_enabled: bool, strict_hotkeys: bool) -> Vec<Palett
 
 pub struct CommandPaletteDialog {
     input: Input,
-    /// All entries (built-ins + dynamic session/group jumps), in display order.
     entries: Vec<PaletteCommand>,
-    /// Indices into `entries` matching the current query, in score order.
     matches: Vec<usize>,
-    /// Cursor within `matches`.
     selected: usize,
-    /// Captured by `render`: the screen row of each visible (non-header)
-    /// item along with its `matches` index. Drives click + hover routing
-    /// without having to re-derive the scroll math.
+    /// Screen row and `matches` index per visible item, captured by `render`
+    /// so click and hover need no scroll math.
     visible_item_rows: Vec<(u16, usize)>,
-    /// Rect of the rendered dialog frame. Used by click routing to
-    /// distinguish "inside dialog but missed a row" (no-op) from
-    /// "outside dialog" (cancel).
+    /// The dialog frame, so a click inside it that misses a row is a no-op
+    /// rather than a cancel.
     dialog_area: Rect,
 }
 
@@ -166,6 +166,11 @@ impl CommandPaletteDialog {
         dialog
     }
 
+    #[cfg(test)]
+    pub fn entry_ids(&self) -> Vec<&'static str> {
+        self.entries.iter().map(|e| e.id).collect()
+    }
+
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<PaletteAction> {
         if !self
             .dialog_area
@@ -173,7 +178,6 @@ impl CommandPaletteDialog {
         {
             return DialogResult::Cancel;
         }
-        // Hit-test the visible item rows.
         let Some(display_idx) = self
             .visible_item_rows
             .iter()
@@ -210,10 +214,8 @@ impl CommandPaletteDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<PaletteAction> {
-        // Ctrl+K toggles the palette: if the user re-presses the activation
-        // key, close it (matches VS Code / cmdk behavior). Without this branch
-        // the wildcard arm would forward Ctrl+K to tui_input, which silently
-        // discards it, leaving the palette stuck open until Esc.
+        // Ctrl+K closes the palette again. Without this the wildcard arm
+        // forwards it to tui_input, which drops it, stranding the palette.
         if matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
@@ -237,13 +239,15 @@ impl CommandPaletteDialog {
                 let Some(&idx) = self.matches.get(self.selected) else {
                     return DialogResult::Cancel;
                 };
-                // Move the chosen entry out so we can return its payload by value.
                 let cmd = self.entries.swap_remove(idx);
                 DialogResult::Submit(cmd.payload)
             }
             _ => {
                 self.input.handle_event(&crossterm::event::Event::Key(key));
                 self.recompute_matches();
+                if let Some(message) = super::cheats::match_cheat(self.input.value()) {
+                    return DialogResult::Submit(PaletteAction::Cheat(message.to_string()));
+                }
                 DialogResult::Continue
             }
         }
@@ -255,7 +259,6 @@ impl CommandPaletteDialog {
 
         let query = self.input.value().trim();
         if query.is_empty() {
-            // No query: show everything in the original (group, insertion) order.
             self.matches = sort_indices_by_group(&self.entries);
             self.selected = 0;
             return;
@@ -292,11 +295,6 @@ impl CommandPaletteDialog {
         self.visible_item_rows.clear();
         let dialog_width: u16 = area.width.saturating_sub(8).clamp(40, 70);
         let dialog_height: u16 = area.height.saturating_sub(6).clamp(10, 20);
-        let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
-        self.dialog_area = dialog_area;
-
-        frame.render_widget(Clear, dialog_area);
-
         let block = Block::default()
             .style(Style::default().bg(theme.background))
             .borders(Borders::ALL)
@@ -306,9 +304,9 @@ impl CommandPaletteDialog {
                 " Commands ",
                 Style::default().fg(theme.title).bold(),
             ));
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let (dialog_area, inner) =
+            super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
+        self.dialog_area = dialog_area;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -321,7 +319,6 @@ impl CommandPaletteDialog {
             ])
             .split(inner);
 
-        // Input row
         let input_line = Line::from(vec![
             Span::styled("> ", Style::default().fg(theme.accent).bold()),
             Span::styled(self.input.value(), Style::default().fg(theme.text)),
@@ -330,7 +327,6 @@ impl CommandPaletteDialog {
         frame.render_widget(Paragraph::new(input_line), chunks[0]);
         set_prefixed_input_cursor_position(frame, chunks[0], "> ", &self.input);
 
-        // Separator
         let sep = "─".repeat(chunks[1].width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -340,13 +336,11 @@ impl CommandPaletteDialog {
             chunks[1],
         );
 
-        // List
         let list_area = chunks[2];
         let visible = list_area.height as usize;
 
         let mut lines: Vec<Line> = Vec::new();
-        // Parallel to `lines`: None for a group-header line, Some(idx)
-        // for an item line where idx is the `matches` index.
+        // Parallel to `lines`: the `matches` index, or None for a header.
         let mut line_to_display_idx: Vec<Option<usize>> = Vec::new();
         let mut selected_line: usize = 0;
         if self.matches.is_empty() {
@@ -360,8 +354,7 @@ impl CommandPaletteDialog {
             for (display_idx, &entry_idx) in self.matches.iter().enumerate() {
                 let cmd = &self.entries[entry_idx];
 
-                // Show group header on transition (only when no query, since
-                // fuzzy results mix groups by score and headers would be confusing).
+                // Headers only without a query: fuzzy results mix groups.
                 let show_headers = self.input.value().trim().is_empty();
                 if show_headers && last_group != Some(cmd.group) {
                     lines.push(Line::from(Span::styled(
@@ -415,8 +408,6 @@ impl CommandPaletteDialog {
         }
         let start = selected_line.saturating_sub(visible.saturating_sub(1));
         let end = (start + visible).min(lines.len());
-        // Capture screen rows for visible item lines so a click can map
-        // directly back to the `matches` display index.
         for (i, line_idx) in (start..end).enumerate() {
             if let Some(idx) = line_to_display_idx.get(line_idx).copied().flatten() {
                 self.visible_item_rows.push((list_area.y + i as u16, idx));
@@ -424,7 +415,6 @@ impl CommandPaletteDialog {
         }
         frame.render_widget(Paragraph::new(lines[start..end].to_vec()), list_area);
 
-        // Hint footer
         let footer_left = Line::from(vec![
             Span::styled("↑↓", Style::default().fg(theme.hint)),
             Span::raw(" navigate  "),
@@ -437,25 +427,20 @@ impl CommandPaletteDialog {
     }
 }
 
-/// Truncate a string to fit within `max_cols` terminal columns, appending "…"
-/// if cut. Uses Unicode display width (so a wide char like an emoji counts as
-/// 2 cells), and only ever cuts on char boundaries so this can't panic on
-/// session titles with multi-byte characters.
+/// Truncate to `max_cols` terminal columns, appending "…" if cut. Counts
+/// Unicode display width and cuts only on char boundaries.
 fn truncate_with_ellipsis(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
     if max_cols == 1 {
-        // Not enough room for ellipsis + content; return original and let the
-        // surrounding layout truncate at the column boundary.
+        // No room for ellipsis plus content; let the layout clip it.
         return s.to_string();
     }
     if s.width() <= max_cols {
         return s.to_string();
     }
-    // Reserve 1 cell for the ellipsis, then walk char-by-char until adding
-    // the next char would exceed the budget. Tracking width per char avoids
-    // mid-grapheme byte-slicing.
+    // Reserve a cell for the ellipsis, then walk char by char within budget.
     let budget = max_cols - 1;
     let mut used = 0usize;
     let mut cut_byte = 0usize;
@@ -470,8 +455,7 @@ fn truncate_with_ellipsis(s: &str, max_cols: usize) -> String {
     format!("{}…", &s[..cut_byte])
 }
 
-/// Stable sort: primary by group order, secondary by original insertion order.
-/// Used when no query is active so the palette has a predictable layout.
+/// Stable sort by group then insertion order, for the no-query layout.
 fn sort_indices_by_group(entries: &[PaletteCommand]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..entries.len()).collect();
     idx.sort_by_key(|&i| (entries[i].group.order(), i));
@@ -481,234 +465,196 @@ fn sort_indices_by_group(entries: &[PaletteCommand]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
+    use crate::tui::dialogs::test_keys::{ctrl_key, key};
     use std::collections::HashSet;
 
-    fn ke(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+    fn make_dialog() -> CommandPaletteDialog {
+        CommandPaletteDialog::new(builtin_commands(false))
     }
 
-    fn make_dialog() -> CommandPaletteDialog {
-        CommandPaletteDialog::new(builtin_commands(false, false))
+    fn type_query(dialog: &mut CommandPaletteDialog, text: &str) {
+        for c in text.chars() {
+            dialog.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn command<'a>(cmds: &'a [PaletteCommand], id: &str) -> &'a PaletteCommand {
+        cmds.iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("builtin commands must include {id:?}"))
     }
 
     #[test]
-    fn empty_query_shows_all_entries_grouped() {
+    fn a_query_ranks_the_entry_it_names_first() {
+        // No query lists everything, led by the lowest-order group.
         let dialog = make_dialog();
         assert_eq!(dialog.matches.len(), dialog.entries.len());
-        // First match should be in the Actions group (lowest order).
-        let first = &dialog.entries[dialog.matches[0]];
-        assert_eq!(first.group, PaletteGroup::Actions);
-    }
-
-    #[test]
-    fn fuzzy_filters_to_matching_entries() {
-        let mut dialog = make_dialog();
-        dialog.handle_key(ke(KeyCode::Char('r')));
-        dialog.handle_key(ke(KeyCode::Char('e')));
-        dialog.handle_key(ke(KeyCode::Char('n')));
-        // "ren" should match "Rename or move to group" near the top.
-        let top = &dialog.entries[dialog.matches[0]];
-        assert!(
-            top.title.to_lowercase().contains("rename"),
-            "got: {}",
-            top.title
+        assert_eq!(
+            dialog.entries[dialog.matches[0]].group,
+            PaletteGroup::Actions
         );
-    }
 
-    #[test]
-    fn live_send_entry_is_bound_to_tab_with_dedicated_payload() {
-        // Regression guard: the live-send palette entry must keep its
-        // hotkey label and dedicated payload variant. A future rebinding
-        // (e.g., moving Tab elsewhere) or accidentally regressing the
-        // payload to `Key(Tab)` would break strict-mode users who reach
-        // live-send only through the palette.
-        let cmds = builtin_commands(false, false);
-        let entry = cmds
-            .iter()
-            .find(|c| c.id == "live-send")
-            .expect("builtin commands must include 'live-send'");
-        assert_eq!(entry.hotkey, "Tab");
-        assert!(
-            matches!(&entry.payload, PaletteAction::LiveSend),
-            "live-send entry must dispatch PaletteAction::LiveSend"
-        );
-    }
-
-    #[test]
-    fn picker_entries_invoke_their_actions() {
-        // The sort and group picker palette entries route through
-        // `Invoke(ActionId::…)` so `run_action` opens the picker directly.
-        // Previously these synthesized `Key('o')` / `Key('g')`, which the
-        // strict-mode typing-guard would have swallowed.
-        let cmds = builtin_commands(false, true);
-        let sort = cmds
-            .iter()
-            .find(|c| c.id == "pick-sort")
-            .expect("builtin commands must include 'pick-sort'");
-        assert!(
-            matches!(&sort.payload, PaletteAction::Invoke(ActionId::SortPicker)),
-            "sort-picker entry must Invoke(SortPicker)"
-        );
-        let group = cmds
-            .iter()
-            .find(|c| c.id == "pick-group-by")
-            .expect("builtin commands must include 'pick-group-by'");
-        assert!(
-            matches!(&group.payload, PaletteAction::Invoke(ActionId::GroupBy)),
-            "group-picker entry must Invoke(GroupBy)"
-        );
-    }
-
-    #[test]
-    fn keywords_match_searches() {
-        // "Move session to group" complaint from issue #889: searching for
-        // "move" should surface the rename entry via its keyword.
-        let mut dialog = make_dialog();
-        for c in "move".chars() {
-            dialog.handle_key(ke(KeyCode::Char(c)));
+        // (query, id of the entry it should surface). "move" reaches the row-move
+        // entries by title and the rename entry ("Rename or move to group") mid-title,
+        // so the prefix match wins.
+        for (query, id) in [("ren", "rename"), ("move", "move-row-up")] {
+            let mut dialog = make_dialog();
+            type_query(&mut dialog, query);
+            assert!(!dialog.matches.is_empty(), "{query} matched nothing");
+            assert_eq!(dialog.entries[dialog.matches[0]].id, id, "{query}");
         }
-        assert!(!dialog.matches.is_empty(), "'move' should match something");
-        let top = &dialog.entries[dialog.matches[0]];
-        assert_eq!(top.id, "rename");
-    }
 
-    #[test]
-    fn enter_submits_payload() {
+        // A query that matches nothing leaves the list empty, and Enter on it
+        // cancels rather than panicking.
         let mut dialog = make_dialog();
-        // Filter to a known entry so we control which payload comes back.
-        for c in "settings".chars() {
-            dialog.handle_key(ke(KeyCode::Char(c)));
-        }
-        let result = dialog.handle_key(ke(KeyCode::Enter));
-        match result {
-            DialogResult::Submit(PaletteAction::Invoke(id)) => {
-                assert_eq!(id, ActionId::Settings);
-            }
-            _ => panic!("expected Submit(Invoke(Settings))"),
-        }
-    }
-
-    #[test]
-    fn esc_cancels() {
-        let mut dialog = make_dialog();
-        let result = dialog.handle_key(ke(KeyCode::Esc));
-        assert!(matches!(result, DialogResult::Cancel));
-    }
-
-    #[test]
-    fn ctrl_k_toggles_closed() {
-        let mut dialog = make_dialog();
-        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
-        assert!(matches!(dialog.handle_key(ctrl_k), DialogResult::Cancel));
-        // Same with uppercase K (some terminals send Ctrl+Shift+K as `K`).
-        let ctrl_shift_k = KeyEvent::new(KeyCode::Char('K'), KeyModifiers::CONTROL);
+        type_query(&mut dialog, "zzzqxqxq");
+        assert!(dialog.matches.is_empty());
         assert!(matches!(
-            dialog.handle_key(ctrl_shift_k),
+            dialog.handle_key(key(KeyCode::Enter)),
             DialogResult::Cancel
         ));
     }
 
     #[test]
-    fn navigation_clamps() {
+    fn enter_submits_the_entry_payload_and_the_close_keys_cancel() {
         let mut dialog = make_dialog();
-        // Up at top stays at 0.
-        dialog.handle_key(ke(KeyCode::Up));
-        assert_eq!(dialog.selected, 0);
-
-        // Walk to the bottom, then Down should clamp.
-        let len = dialog.matches.len();
-        for _ in 0..len + 5 {
-            dialog.handle_key(ke(KeyCode::Down));
+        type_query(&mut dialog, "settings");
+        match dialog.handle_key(key(KeyCode::Enter)) {
+            DialogResult::Submit(PaletteAction::Invoke(id)) => assert_eq!(id, ActionId::Settings),
+            _ => panic!("expected Submit(Invoke(Settings))"),
         }
-        assert_eq!(dialog.selected, len - 1);
-    }
 
-    #[test]
-    fn no_match_query_shows_empty() {
+        // Esc closes, and so does Ctrl+K again, in either case the terminal
+        // may send it in.
         let mut dialog = make_dialog();
-        for c in "zzzqxqxq".chars() {
-            dialog.handle_key(ke(KeyCode::Char(c)));
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        for c in ['k', 'K'] {
+            assert!(matches!(
+                dialog.handle_key(ctrl_key(KeyCode::Char(c))),
+                DialogResult::Cancel
+            ));
         }
-        assert!(dialog.matches.is_empty());
-        // Enter on empty result should cancel rather than panic.
-        let result = dialog.handle_key(ke(KeyCode::Enter));
-        assert!(matches!(result, DialogResult::Cancel));
-    }
 
-    #[test]
-    fn serve_command_only_with_feature() {
-        let with = builtin_commands(true, false);
-        let without = builtin_commands(false, false);
-        assert!(with.iter().any(|c| c.id == "serve"));
-        assert!(!without.iter().any(|c| c.id == "serve"));
-    }
-
-    #[test]
-    fn hotkey_labels_follow_strict_mode() {
-        // Picks one entry whose label moves under strict mode and one whose
-        // binding gets relocated to Ctrl. Catches regressions where strict
-        // mode was forgotten when adding a new entry.
-        let normal = builtin_commands(false, false);
-        let strict = builtin_commands(false, true);
-
-        let new_normal = normal.iter().find(|c| c.id == "new-session").unwrap();
-        let new_strict = strict.iter().find(|c| c.id == "new-session").unwrap();
-        assert_eq!(new_normal.hotkey, "n");
-        assert_eq!(new_strict.hotkey, "N");
-
-        let diff_normal = normal.iter().find(|c| c.id == "diff").unwrap();
-        let diff_strict = strict.iter().find(|c| c.id == "diff").unwrap();
-        assert_eq!(diff_normal.hotkey, "D");
-        assert_eq!(diff_strict.hotkey, "Ctrl+D");
-
-        // Bindings without a strict variant (Enter, w, ?, P) stay the same.
-        let attach_normal = normal.iter().find(|c| c.id == "attach").unwrap();
-        let attach_strict = strict.iter().find(|c| c.id == "attach").unwrap();
-        assert_eq!(attach_normal.hotkey, "Enter");
-        assert_eq!(attach_strict.hotkey, "Enter");
-    }
-
-    #[test]
-    fn jump_to_cursor_payload_round_trips() {
-        // Build a custom palette with one dynamic jump entry so we can
-        // exercise the JumpToCursor path the same way real session items do.
+        // A dynamic session entry round-trips its session id.
         let entries = vec![PaletteCommand {
             id: "jump-test",
             title: "Jump to my-session".to_string(),
             group: PaletteGroup::Sessions,
             keywords: vec!["session"],
             hotkey: String::new(),
-            payload: PaletteAction::JumpToCursor(7),
+            payload: PaletteAction::JumpToSession("s7".into()),
         }];
-        let mut dialog = CommandPaletteDialog::new(entries);
-        let result = dialog.handle_key(ke(KeyCode::Enter));
-        match result {
-            DialogResult::Submit(PaletteAction::JumpToCursor(idx)) => assert_eq!(idx, 7),
-            _ => panic!("expected JumpToCursor"),
+        match CommandPaletteDialog::new(entries).handle_key(key(KeyCode::Enter)) {
+            DialogResult::Submit(PaletteAction::JumpToSession(id)) => assert_eq!(id, "s7"),
+            _ => panic!("expected JumpToSession"),
         }
     }
 
-    /// Registry actions that intentionally have no palette command. Anything
-    /// not listed here must carry palette metadata in the registry; the palette
-    /// is generated from that metadata, so this is the one place "added an
-    /// action, forgot the palette" can still slip through.
+    #[test]
+    fn navigation_clamps_at_both_ends() {
+        let mut dialog = make_dialog();
+        dialog.handle_key(key(KeyCode::Up));
+        assert_eq!(dialog.selected, 0);
+
+        let len = dialog.matches.len();
+        for _ in 0..len + 5 {
+            dialog.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(dialog.selected, len - 1);
+    }
+
+    #[test]
+    fn entries_keep_their_dedicated_payloads_and_strict_mode_labels() {
+        let normal = builtin_commands(false);
+        let strict = builtin_commands(true);
+
+        // Live-send and the two pickers must dispatch their own payloads. A
+        // synthesized keypress would be swallowed by strict mode's
+        // typing-guard, which is the only way those users reach them.
+        assert_eq!(command(&normal, "live-send").hotkey, "Tab");
+        assert!(matches!(
+            command(&normal, "live-send").payload,
+            PaletteAction::LiveSend
+        ));
+        assert!(matches!(
+            command(&strict, "pick-sort").payload,
+            PaletteAction::Invoke(ActionId::SortPicker)
+        ));
+        assert!(matches!(
+            command(&strict, "pick-group-by").payload,
+            PaletteAction::Invoke(ActionId::GroupBy)
+        ));
+
+        // (id, normal label, strict label). A binding with no strict variant
+        // keeps its label.
+        for (id, want_normal, want_strict) in [
+            ("new-session", "n", "N"),
+            ("diff", "D", "Ctrl+D"),
+            ("attach", "Enter", "Enter"),
+        ] {
+            assert_eq!(command(&normal, id).hotkey, want_normal, "{id}");
+            assert_eq!(command(&strict, id).hotkey, want_strict, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_full_cheat_code_fires_its_toast_and_nothing_else_does() {
+        let mut dialog = make_dialog();
+        // A prefix is not a match, so the palette stays open.
+        for c in "wolol".chars() {
+            assert!(matches!(
+                dialog.handle_key(key(KeyCode::Char(c))),
+                DialogResult::Continue
+            ));
+        }
+        match dialog.handle_key(key(KeyCode::Char('o'))) {
+            DialogResult::Submit(PaletteAction::Cheat(message)) => {
+                assert!(message.contains("converts to your cause"), "got: {message}");
+            }
+            _ => panic!("expected Submit(Cheat) after a full cheat code"),
+        }
+
+        let mut dialog = make_dialog();
+        for c in "settings".chars() {
+            assert!(matches!(
+                dialog.handle_key(key(KeyCode::Char(c))),
+                DialogResult::Continue
+            ));
+        }
+    }
+
+    /// Registry actions that intentionally have no palette command.
     const PALETTE_EXEMPT: &[(ActionId, &str)] = &[
-        (
-            ActionId::Quit,
-            "intentionally excluded from the palette; q is quick-exit, doesn't need discovery",
-        ),
+        (ActionId::Quit, "q is quick-exit and needs no discovery"),
         (
             ActionId::ToolPicker,
-            "Tool-view toggle; tool sessions get dynamic palette entries instead",
+            "tool sessions get dynamic palette entries instead",
+        ),
+        (ActionId::SearchStart, "a modal trigger, not an action"),
+        (
+            ActionId::Activate,
+            "acts on the selected row, which the palette covers",
         ),
         (
-            ActionId::SearchStart,
-            "search activation; modal trigger, not an action",
+            ActionId::ActivateAlt,
+            "acts on the selected row, which the palette covers",
+        ),
+        (ActionId::Update, "surfaced via the update banner"),
+        (ActionId::OpenCommandPalette, "opens the palette itself"),
+        (
+            ActionId::DismissUpdateBanner,
+            "only meaningful while a banner shows",
         ),
         (
-            ActionId::Update,
-            "update-banner action; meta key, surfaced via the banner",
+            ActionId::PreviewScrollUp,
+            "live-send relay key, not a list action",
+        ),
+        (
+            ActionId::PreviewScrollDown,
+            "live-send relay key, not a list action",
         ),
         (
             ActionId::ToggleContainer,
@@ -716,24 +662,19 @@ mod tests {
         ),
         (
             ActionId::SearchNext,
-            "search-cycle; only meaningful while a search is active",
-        ),
-        (
-            ActionId::SearchPrev,
-            "search-cycle; only meaningful while a search is active",
+            "only meaningful while a search is active",
         ),
         (
             ActionId::ToggleProjectPin,
-            "only valid on a project header in project view; reached via the header context menu and `p`",
+            "only valid on a project header, reached via its context menu and `p`",
         ),
     ];
 
-    /// Drift guard. The palette is generated from `bindings::BINDINGS`, so a
-    /// binding either exposes palette metadata (and thus a command) or is on
-    /// the exempt list. Catches "added an action, forgot to decide whether it
-    /// belongs in the palette."
+    /// Drift guard in both directions: the palette is generated from
+    /// `bindings::BINDINGS`, so every binding either carries palette metadata
+    /// or sits on the exempt list, and no exemption outlives its action.
     #[test]
-    fn registry_actions_have_palette_or_are_exempt() {
+    fn every_registry_action_is_in_the_palette_or_exempt() {
         let exempt: HashSet<ActionId> = PALETTE_EXEMPT.iter().map(|(id, _)| *id).collect();
         let missing: Vec<ActionId> = bindings::BINDINGS
             .iter()
@@ -742,17 +683,10 @@ mod tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "registry actions with no palette metadata and not in PALETTE_EXEMPT: {:?}\n\
-             Add a PaletteMeta to the binding in home/bindings.rs, or add the action to \
-             PALETTE_EXEMPT here with a note.",
-            missing
+            "no palette metadata and not in PALETTE_EXEMPT: {missing:?}. Add a \
+             PaletteMeta to the binding in home/bindings.rs, or list it here."
         );
-    }
 
-    /// Reverse drift: an exempt action that no longer exists or that gained
-    /// palette metadata (so the exemption is now stale/contradictory).
-    #[test]
-    fn palette_exempt_entries_are_still_exempt() {
         let stale: Vec<ActionId> = PALETTE_EXEMPT
             .iter()
             .map(|(id, _)| *id)
@@ -766,50 +700,42 @@ mod tests {
         assert!(
             stale.is_empty(),
             "PALETTE_EXEMPT lists actions that no longer exist or now have palette \
-             metadata: {:?}. Remove them from PALETTE_EXEMPT.",
-            stale
+             metadata: {stale:?}. Remove them."
         );
     }
 
     #[test]
-    fn truncate_handles_multibyte_chars() {
-        // Naive byte slicing would panic mid-emoji; this exercises the
-        // dynamic "Jump to session: 😀 my-session" rendering path.
-        let s = "😀 my-session-with-a-long-title";
-        // No-op when string already fits.
-        assert_eq!(truncate_with_ellipsis(s, 100), s);
-        // Truncation lands on a char boundary and appends ellipsis.
-        let out = truncate_with_ellipsis(s, 5);
+    fn truncation_cuts_on_display_width_not_bytes() {
+        // The dynamic "Jump to session: 😀 my-session" rows make naive byte
+        // slicing a panic, and a wide char overflowing the row a real case.
+        let emoji = "😀 my-session-with-a-long-title";
+        // (input, max_cols, output)
+        let cases: &[(&str, usize, &str)] = &[
+            (emoji, 100, emoji),
+            // A budget too small for even one char returns the original
+            // rather than a useless lone ellipsis.
+            (emoji, 1, emoji),
+            ("hello world", 7, "hello …"),
+            // "ab😀cd": the emoji takes two cells, so neither a 3- nor a
+            // 4-column budget leaves room for it once the ellipsis is
+            // reserved.
+            ("ab😀cd", 3, "ab…"),
+            ("ab😀cd", 4, "ab…"),
+            // Each CJK char is two cells, so a 5-column budget fits two.
+            ("中文测试abc", 5, "中文…"),
+            // Zero columns renders nothing rather than overflowing the row.
+            ("anything", 0, ""),
+        ];
+        for (input, max_cols, want) in cases {
+            let out = truncate_with_ellipsis(input, *max_cols);
+            assert_eq!(out, *want, "{input:?} at {max_cols}");
+            if out != *input {
+                assert!(out.width() <= *max_cols, "{out:?} overflows {max_cols}");
+            }
+        }
+
+        let out = truncate_with_ellipsis(emoji, 5);
         assert!(out.ends_with('…'), "got {out:?}");
         assert!(out.width() <= 5);
-        // Tiny budget returns the original to avoid producing useless "…".
-        assert_eq!(truncate_with_ellipsis(s, 1), s);
-        // Pure ASCII still works.
-        assert_eq!(truncate_with_ellipsis("hello world", 7), "hello …");
-
-        // Cut budget that lands mid-emoji under any naive char/byte impl:
-        // "ab😀cd" is bytes [a, b, 0xF0,0x9F,0x98,0x80, c, d] and the emoji
-        // takes 2 display cols. With max_cols=3, budget=2 cells, the function
-        // must keep "ab" + ellipsis (the emoji would push to 4 cells).
-        let cut = truncate_with_ellipsis("ab😀cd", 3);
-        assert_eq!(cut, "ab…");
-        assert!(cut.width() <= 3);
-
-        // Max_cols=4 leaves no room for the emoji either (a=1 + b=1 + 😀=2
-        // = 4, but we need 1 cell reserved for ellipsis -> budget=3, and
-        // a+b+😀 = 4 overflows it). Should still keep "ab".
-        let cut = truncate_with_ellipsis("ab😀cd", 4);
-        assert_eq!(cut, "ab…");
-
-        // CJK width: each char is 2 cells. With max_cols=5 (budget=4) we
-        // keep two CJK chars + ellipsis.
-        let cut = truncate_with_ellipsis("中文测试abc", 5);
-        assert_eq!(cut, "中文…");
-        assert!(cut.width() <= 5);
-
-        // Zero-budget returns empty (the surrounding layout will allocate no
-        // visible cells). Previously this returned the full string and
-        // overflowed the row.
-        assert_eq!(truncate_with_ellipsis("anything", 0), "");
     }
 }

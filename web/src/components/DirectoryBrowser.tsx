@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 import { browseFilesystem, getHomePath } from "../lib/api";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { DirEntry } from "../lib/types";
@@ -6,20 +6,13 @@ import type { DirEntry } from "../lib/types";
 const LAST_DIR_KEY = "aoe-last-browse-dir";
 const BROWSE_PAGE_SIZE = 100;
 
-function loadLastDir(): string | null {
-  return safeGetItem(LAST_DIR_KEY);
-}
-
-function saveLastDir(path: string) {
-  safeSetItem(LAST_DIR_KEY, path);
-}
-
 interface Props {
   initialPath?: string;
   onSelect: (path: string) => void;
+  inputRef?: Ref<HTMLInputElement>;
 }
 
-export function DirectoryBrowser({ initialPath, onSelect }: Props) {
+export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   const [currentPath, setCurrentPath] = useState(initialPath || "");
   const [entries, setEntries] = useState<DirEntry[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -27,6 +20,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
   const initialized = useRef(false);
   const loadSeq = useRef(0);
   const loadedFilter = useRef("");
@@ -39,7 +33,11 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
   }, []);
 
   const loadPath = useCallback(
-    async (path: string, limit: number, options: { filter?: string; resetFilter?: boolean } = {}): Promise<boolean> => {
+    async (
+      path: string,
+      limit: number,
+      options: { filter?: string; resetFilter?: boolean; showHidden?: boolean } = {},
+    ): Promise<boolean> => {
       const seq = loadSeq.current + 1;
       loadSeq.current = seq;
       setLoading(true);
@@ -50,7 +48,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
         setFilter("");
       }
       try {
-        const resp = await browseFilesystem(path, limit, options.filter);
+        const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
         if (seq !== loadSeq.current) return false;
         if (!resp.ok) {
           setError("Can't access this folder. It may not exist or is outside the home directory.");
@@ -72,13 +70,22 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
         if (seq === loadSeq.current) setLoading(false);
       }
     },
-    [clearFilterDebounce],
+    [clearFilterDebounce, showHidden],
   );
 
   const navigate = useCallback(
     async (path: string): Promise<boolean> => loadPath(path, BROWSE_PAGE_SIZE, { resetFilter: true }),
     [loadPath],
   );
+
+  // A toggle is a discrete action, unlike typing, so it reloads immediately instead of waiting out the filter
+  // debounce.
+  const toggleHidden = useCallback(() => {
+    const next = !showHidden;
+    setShowHidden(next);
+    clearFilterDebounce();
+    void loadPath(currentPath, BROWSE_PAGE_SIZE, { filter: filter.trim(), showHidden: next });
+  }, [clearFilterDebounce, currentPath, filter, loadPath, showHidden]);
 
   const loadMore = useCallback(() => {
     if (loading) return;
@@ -109,7 +116,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
 
     queueMicrotask(async () => {
       if (initialPath && (await navigate(initialPath))) return;
-      const lastDir = loadLastDir();
+      const lastDir = safeGetItem(LAST_DIR_KEY);
       if (lastDir && (await navigate(lastDir))) return;
       const home = await getHomePath();
       await navigate(home || "/");
@@ -133,7 +140,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
       // Save parent so reopening the picker lands one level up,
       // where this repo lives. Mirrors the TUI behavior.
       const parent = entry.path.split("/").slice(0, -1).join("/") || "/";
-      saveLastDir(parent);
+      safeSetItem(LAST_DIR_KEY, parent);
       onSelect(entry.path);
     } else {
       navigate(entry.path);
@@ -199,12 +206,23 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
       {/* Search/filter */}
       <div className="mb-3">
         <input
+          ref={inputRef}
           type="text"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="Type to filter..."
           className="w-full bg-surface-900 border border-surface-700 rounded-md px-3 py-2 text-sm font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
         />
+        <label className="mt-2 inline-flex items-center gap-2 text-meta text-text-secondary cursor-pointer hover:text-text-primary">
+          <input
+            type="checkbox"
+            checked={showHidden}
+            onChange={toggleHidden}
+            disabled={!currentPath}
+            className="accent-brand-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          Show hidden folders
+        </label>
       </div>
 
       {/* Directory listing */}
@@ -239,7 +257,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
             {pathSegments.length > 1 && (
               <button
                 onClick={goUp}
-                className="flex items-center w-full px-3 h-[44px] text-left hover:bg-surface-700/50 cursor-pointer transition-colors border-b border-surface-800 text-text-dim"
+                className="flex items-center w-full px-3 h-[44px] text-left hover:bg-surface-700/50 cursor-pointer transition-colors border-b border-surface-800 text-text-secondary"
                 role="option"
               >
                 <span className="w-5 mr-3 text-center">..</span>
@@ -250,11 +268,15 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
             {/* Empty state */}
             {entries.length === 0 && (
               <div className="px-4 py-6 text-center">
-                <p className="text-sm text-text-dim">
-                  {filter ? "No folders match your filter" : "No visible subfolders here"}
+                <p className="text-sm text-text-secondary">
+                  {filter
+                    ? "No folders match your filter"
+                    : showHidden
+                      ? "No subfolders here"
+                      : "No visible subfolders here"}
                 </p>
-                {!filter && (
-                  <p className="text-xs text-text-dim mt-1">Hidden folders (starting with .) are not shown</p>
+                {!filter && !showHidden && (
+                  <p className="text-meta text-text-secondary mt-1">Hidden folders (starting with .) are not shown</p>
                 )}
               </div>
             )}
@@ -284,7 +306,7 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
                   {entry.name}
                 </span>
                 {entry.is_git_repo && (
-                  <span className="ml-auto text-[10px] font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
+                  <span className="ml-auto text-[10px] md:text-meta font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
                     repo
                   </span>
                 )}
@@ -293,12 +315,12 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
 
             {hasMore && (
               <div className="px-3 py-3 text-center border-t border-surface-800">
-                <p className="text-xs text-text-dim mb-2">Showing first {entries.length} entries.</p>
+                <p className="text-meta text-text-secondary mb-2">Showing first {entries.length} entries.</p>
                 <button
                   type="button"
                   onClick={loadMore}
                   disabled={loading}
-                  className="h-8 px-3 text-xs font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  className="h-8 px-3 text-xs md:text-meta font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   Load {BROWSE_PAGE_SIZE} more
                 </button>
@@ -306,6 +328,25 @@ export function DirectoryBrowser({ initialPath, onSelect }: Props) {
             )}
           </>
         )}
+      </div>
+
+      {/* Use the current folder as the working directory, even when it is not itself a git repo. */}
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <span className="font-mono text-xs md:text-meta text-text-secondary truncate min-w-0" title={currentPath}>
+          {currentPath || "…"}
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            if (!currentPath) return;
+            safeSetItem(LAST_DIR_KEY, currentPath);
+            onSelect(currentPath);
+          }}
+          disabled={!currentPath || loading}
+          className="shrink-0 h-8 px-3 text-xs md:text-meta font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+        >
+          Use this folder
+        </button>
       </div>
     </div>
   );

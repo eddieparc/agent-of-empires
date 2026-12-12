@@ -1,62 +1,71 @@
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { fetchCurrentTheme, fetchResolvedTheme } from "../lib/api";
-import { applyResolvedTheme, dispatchThemeChanged, readCachedResolvedTheme, type ResolvedTheme } from "../lib/theme";
+import {
+  getResolvedTheme,
+  parseTheme,
+  setResolvedTheme,
+  subscribeTheme,
+  THEME_STORAGE_KEY,
+  type ResolvedTheme,
+} from "../lib/theme";
+import { listen } from "./domEvents";
 
-/** Event name fired by the settings UI after the user picks a new
- *  theme. The hook listens for it and refetches /api/theme/current
- *  (or, if the event carries a `detail.name`, /api/themes/:name) so
- *  the dashboard repaints without a settings round-trip. */
 export const THEME_PICKER_CHANGED_EVENT = "aoe:theme-picker-changed";
 
 export interface ThemePickerChangedDetail {
-  /** New theme name selected by the user. Optional: when omitted the
-   *  hook refetches /api/theme/current. */
   name?: string;
 }
 
-/** Apply the user's selected theme on mount and on settings updates.
- *  Reads the cached payload from localStorage first to prevent FOUC,
- *  then fetches the authoritative payload and applies it. */
-export function useResolvedTheme(): ResolvedTheme | null {
-  const [theme, setTheme] = useState<ResolvedTheme | null>(() => readCachedResolvedTheme());
+/** The active theme; re-renders on every change. */
+export function useCurrentTheme(): ResolvedTheme | null {
+  return useSyncExternalStore(subscribeTheme, getResolvedTheme);
+}
 
+/** Keeps the store in sync with the Daemon and other windows. Mount once, at the app root. */
+export function useResolvedTheme(): ResolvedTheme | null {
   useEffect(() => {
-    // Monotonic sequence numbers tag every in-flight fetch. A fetch's
-    // response is applied only if its sequence is greater than the
-    // most recently applied one, so a slow mount fetch landing after
-    // a faster user-initiated picker fetch can't overwrite the user's
-    // pick. Unmount drops `unmounted` so late responses are no-ops.
+    // Apply only responses newer than the last applied, so a slow fetch can't override a pick.
     let nextSeq = 0;
     let lastAppliedSeq = 0;
     let unmounted = false;
-    const apply = (next: ResolvedTheme | null, seq: number) => {
-      if (unmounted || !next || seq <= lastAppliedSeq) return;
-      lastAppliedSeq = seq;
-      applyResolvedTheme(next);
-      dispatchThemeChanged(next);
-      setTheme(next);
-    };
-
-    const mountSeq = ++nextSeq;
-    fetchCurrentTheme().then((next) => apply(next, mountSeq));
-
-    const onChange = (event: Event) => {
-      const detail = (event as CustomEvent<ThemePickerChangedDetail>).detail;
+    const load = (name?: string) => {
       const seq = ++nextSeq;
-      const promise = detail?.name ? fetchResolvedTheme(detail.name) : fetchCurrentTheme();
-      promise.then((next) => apply(next, seq));
+      (name ? fetchResolvedTheme(name) : fetchCurrentTheme()).then((next) => {
+        if (unmounted || !next || seq <= lastAppliedSeq) return;
+        lastAppliedSeq = seq;
+        setResolvedTheme(next);
+      });
     };
-    window.addEventListener(THEME_PICKER_CHANGED_EVENT, onChange);
+
+    load();
+    const onPick = (event: Event) => load((event as CustomEvent<ThemePickerChangedDetail>).detail?.name);
+    // Another window of this browser picked a theme and cached it.
+    const onStorage = (event: Event) => {
+      const { key, newValue } = event as StorageEvent;
+      const next = key === THEME_STORAGE_KEY ? parseTheme(newValue) : null;
+      if (!next) return;
+      // Newer than any fetch in flight, which would otherwise repaint and re-cache the old theme.
+      lastAppliedSeq = ++nextSeq;
+      setResolvedTheme(next, false);
+    };
+    // A pick on another device or in the TUI shows up when this window comes back.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    const stops = [
+      listen(onPick, [window, THEME_PICKER_CHANGED_EVENT]),
+      listen(onStorage, [window, "storage"]),
+      listen(onVisible, [document, "visibilitychange"]),
+    ];
     return () => {
       unmounted = true;
-      window.removeEventListener(THEME_PICKER_CHANGED_EVENT, onChange);
+      stops.forEach((stop) => stop());
     };
   }, []);
 
-  return theme;
+  return useCurrentTheme();
 }
 
-/** Fire from the settings UI after the user picks a new theme. */
 export function dispatchThemePickerChanged(name?: string): void {
   window.dispatchEvent(
     new CustomEvent<ThemePickerChangedDetail>(THEME_PICKER_CHANGED_EVENT, {

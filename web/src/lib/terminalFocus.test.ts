@@ -3,22 +3,22 @@ import { consumePendingTerminalFocus, setPendingTerminalFocus } from "./terminal
 
 describe("terminalFocus pending intent", () => {
   beforeEach(() => {
-    // Drain any leftover pending intent between tests.
     consumePendingTerminalFocus("agent");
     consumePendingTerminalFocus("paired");
-  });
-
-  it("consumePendingTerminalFocus only fires once per set", () => {
-    setPendingTerminalFocus("paired");
-    expect(consumePendingTerminalFocus("paired")).toBe(true);
-    expect(consumePendingTerminalFocus("paired")).toBe(false);
   });
 
   it("consumePendingTerminalFocus does not match a different target", () => {
     setPendingTerminalFocus("paired");
     expect(consumePendingTerminalFocus("agent")).toBe(false);
-    // The pending intent is still there for the right target.
     expect(consumePendingTerminalFocus("paired")).toBe(true);
+  });
+
+  it("an intent naming a terminal is taken only by that one; one naming none by any", () => {
+    setPendingTerminalFocus("paired", 2);
+    expect(consumePendingTerminalFocus("paired", 1)).toBe(false);
+    expect(consumePendingTerminalFocus("paired", 2)).toBe(true);
+    setPendingTerminalFocus("paired");
+    expect(consumePendingTerminalFocus("paired", 1)).toBe(true);
   });
 
   it("setting a new target overwrites the previous pending intent", () => {

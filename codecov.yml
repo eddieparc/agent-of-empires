@@ -23,12 +23,18 @@ comment:
   hide_project_coverage: false
 
 codecov:
-  disable_default_path_fixes: false
+  # Both LCOV sources already emit repo-root paths ("web/src/..."): the vitest
+  # job rewrites SF: prefixes and the Playwright merge script writes them
+  # directly. Codecov's default path fixer was re-mapping those and dropping
+  # per-line hits for changed web/src files (patch coverage showed freshly
+  # tested lines, and even comment lines, as missed). Disabling it makes
+  # Codecov trust the paths as uploaded. (#2157)
+  disable_default_path_fixes: true
   # Hold all Codecov notifications (PR comment + status checks) until every
-  # flag has reported. Our CI uploads three separate LCOVs (vitest,
-  # playwright-mocked, playwright-live); without this Codecov evaluates and
-  # posts after the first one lands, then re-evaluates and re-posts on each
-  # subsequent upload, causing patch/project numbers to churn live during CI.
+  # coverage upload has landed. Counts UPLOADS, not flags: vitest,
+  # playwright-mocked and playwright-live, one each. With a lower number
+  # Codecov posts mid-run with partial coverage; keep it in sync with the
+  # upload steps in tests.yml.
   # `wait_for_ci: true` additionally holds notifications until GitHub Actions
   # reports the workflow done, so a hung uploader cannot trigger a premature
   # evaluation either.
@@ -38,23 +44,26 @@ codecov:
 
 # One flag per test type. Each CI job uploads its own LCOV with its own
 # flag, and Codecov merges them server-side into the combined coverage
-# report (see https://docs.codecov.com/docs/flags). `carryforward: true`
-# means a flag whose job did not run on a given PR (e.g. docs-only PR
-# skipping playwright-live) does not zero out that slice; the last
-# known value carries forward instead.
+# report (see https://docs.codecov.com/docs/flags). All three jobs run on
+# every PR the Tests change gate marks as web (a non-Markdown change under web/,
+# or any change under acp-worker/ or .github/), so no carryforward: carried-forward sessions
+# count toward `after_n_builds` above, so with carryforward on a single upload
+# satisfied the gate and codecov/patch was posted from partial coverage. On
+# other PRs the gate skips vitest and playwright-mocked, so Codecov posts
+# nothing, even when live Playwright runs for a Rust change.
 flags:
   vitest:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
   playwright-mocked:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
   playwright-live:
     paths:
       - web/src/
-    carryforward: true
+    carryforward: false
 
 component_management:
   default_rules:
@@ -101,6 +110,7 @@ component_management:
         - "web/src/components/SecuritySettings.tsx"
         - "web/src/components/SettingsView.tsx"
         - "web/src/components/TerminalSettings.tsx"
+        - "web/src/components/McpServers.tsx"
 
     # ============================================================
     # AUTH (LoginPage, TokenEntryPage, ElevationPrompt)
@@ -121,6 +131,10 @@ component_management:
         - "web/src/components/Dashboard.tsx"
         - "web/src/components/WorkspaceSidebar.tsx"
         - "web/src/components/DeleteSessionDialog.tsx"
+        - "web/src/components/StopSessionDialog.tsx"
+        - "web/src/components/SessionGroupModal.tsx"
+        - "web/src/components/BulkActionBar.tsx"
+        - "web/src/components/sidebar/SidebarViewMenu.tsx"
         - "web/src/components/TopBar.tsx"
         - "web/src/components/ProjectsView.tsx"
 
@@ -132,11 +146,17 @@ component_management:
       paths:
         - "web/src/components/RightPanel.tsx"
         - "web/src/components/TerminalView.tsx"
+        - "web/src/components/XtermTerminalView.tsx"
+        - "web/src/components/LiveTerminalView.tsx"
+        - "web/src/components/MobileLiveTerminal.tsx"
+        - "web/src/components/TerminalSessionStack.tsx"
+        - "web/src/components/PairedTerminal.tsx"
+        - "web/src/components/TerminalConnectionBanners.tsx"
         - "web/src/components/ContentSplit.tsx"
+        - "web/src/components/MobileMainPane.tsx"
+        - "web/src/components/MobileRightPanelPicker.tsx"
         - "web/src/components/MobileTerminalToolbar.tsx"
-        - "web/src/components/KeyboardFab.tsx"
-        - "web/src/components/BackToLiveButton.tsx"
-        - "web/src/components/ViewportFullscreenFab.tsx"
+        - "web/src/components/TerminalTypingBar.tsx"
 
     # ============================================================
     # DIRECTORY BROWSER + CONNECTED DEVICES + DISCONNECT BANNER
@@ -148,6 +168,7 @@ component_management:
         - "web/src/components/ConnectedDevices.tsx"
         - "web/src/components/DisconnectBanner.tsx"
         - "web/src/components/UpdateBanner.tsx"
+        - "web/src/components/DashboardUpdateBanner.tsx"
 
     # ============================================================
     # MODALS
@@ -157,6 +178,7 @@ component_management:
       paths:
         - "web/src/components/AboutModal.tsx"
         - "web/src/components/HelpOverlay.tsx"
+        - "web/src/components/TelemetryConsentModal.tsx"
 
     # ============================================================
     # COMMAND PALETTE
@@ -175,10 +197,12 @@ component_management:
       paths:
         - "web/src/App.tsx"
         - "web/src/main.tsx"
+        - "web/src/logging-init.ts"
         - "web/src/components/ErrorBoundary.tsx"
         - "web/src/components/OverflowMenu.tsx"
         - "web/src/components/OwnerAvatar.tsx"
         - "web/src/components/StatusGlyph.tsx"
+        - "web/src/components/Tooltip.tsx"
         - "web/src/components/Toasts.tsx"
 
     # ============================================================
@@ -226,5 +250,8 @@ coverage:
         base: auto
         if_ci_failed: error
 
-github_checks:
-  annotations: true
+# Commit statuses, not check runs. Codecov creates a check run as in_progress and
+# completes it in a second call that fails about 8% of the time with no retry,
+# which leaves codecov/patch or codecov/project pending forever. Statuses are one
+# call. Cost: no inline annotations on uncovered lines.
+github_checks: false

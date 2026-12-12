@@ -1,8 +1,4 @@
 //! IP-based auth failure rate limiting.
-//!
-//! After 5 failed authentication attempts from an IP within 15 minutes,
-//! subsequent requests from that IP are locked out for 15 minutes.
-//! State is in-memory only; restarting the server clears all lockouts.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -17,18 +13,20 @@ const LOCKOUT_DURATION: std::time::Duration = std::time::Duration::from_secs(15 
 const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 10_000;
-// Failures within this window of the last recorded failure collapse into one.
-// Prevents a single page load's parallel API calls from burning the whole budget
-// while still blocking serial brute-force attempts.
-//
-// Chosen for 500ms because:
-// - A browser's parallel fetches on mount land within ~10-50ms, so 500ms is
-//   well above the burst window.
-// - A scripted serial attacker still hits lockout in 5 * 500ms = 2.5s, which
-//   is fast enough that brute-force remains impractical.
-// - A human mistyping a passphrase in the login flow waits >500ms between
-//   attempts, so each of their failures counts.
+// Failures within this window of the last counted failure collapse into it. The
+// window is fixed: a collapsed failure never extends it.
 const COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Successful authentication clears only its own credential's failure budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthBudget {
+    /// Rejected or missing token / login session.
+    Token,
+    /// Rejected passphrase on login or step-up elevation.
+    Passphrase,
+    /// Rejected passkey credential.
+    Passkey,
+}
 
 struct FailureRecord {
     count: u32,
@@ -38,7 +36,7 @@ struct FailureRecord {
 }
 
 pub struct RateLimiter {
-    failures: RwLock<HashMap<IpAddr, FailureRecord>>,
+    failures: RwLock<HashMap<(IpAddr, AuthBudget), FailureRecord>>,
 }
 
 impl Default for RateLimiter {
@@ -54,10 +52,11 @@ impl RateLimiter {
         }
     }
 
-    /// Check if an IP is currently locked out. Returns remaining seconds if locked.
-    pub async fn check_locked(&self, ip: IpAddr) -> Option<u64> {
+    /// Check if an IP is currently locked out of a budget. Returns
+    /// remaining seconds if locked.
+    pub async fn check_locked(&self, ip: IpAddr, budget: AuthBudget) -> Option<u64> {
         let failures = self.failures.read().await;
-        if let Some(record) = failures.get(&ip) {
+        if let Some(record) = failures.get(&(ip, budget)) {
             if let Some(locked_until) = record.locked_until {
                 let now = Instant::now();
                 if now < locked_until {
@@ -69,16 +68,53 @@ impl RateLimiter {
         None
     }
 
-    /// Record a failed auth attempt. Returns true if this failure triggered a lockout.
-    pub async fn record_failure(&self, ip: IpAddr) -> bool {
-        let mut failures = self.failures.write().await;
+    /// Check every budget this IP spends: a request authenticated by
+    /// neither credential is rejected once either budget is exhausted.
+    pub async fn check_locked_any(&self, ip: IpAddr) -> Option<u64> {
+        let failures = self.failures.read().await;
         let now = Instant::now();
+        failures
+            .iter()
+            .filter(|((budget_ip, _), _)| *budget_ip == ip)
+            .filter_map(|(_, record)| record.locked_until)
+            .filter(|locked_until| now < *locked_until)
+            .map(|locked_until| locked_until.duration_since(now).as_secs().max(1))
+            .max()
+    }
 
-        if failures.len() >= MAX_TRACKED_IPS && !failures.contains_key(&ip) {
-            return false;
+    /// Record a failed auth attempt. Returns true if this failure triggered a lockout.
+    pub async fn record_failure(&self, ip: IpAddr, budget: AuthBudget) -> bool {
+        let mut failures = self.failures.write().await;
+        Self::record_failure_at(&mut failures, (ip, budget), Instant::now())
+    }
+
+    fn record_failure_at(
+        failures: &mut HashMap<(IpAddr, AuthBudget), FailureRecord>,
+        key: (IpAddr, AuthBudget),
+        now: Instant,
+    ) -> bool {
+        let ip = key.0;
+        if failures.len() >= MAX_TRACKED_IPS && !failures.contains_key(&key) {
+            // The table is bounded, so a new IP has to displace one. Dropping
+            // the newcomer instead (the previous behavior) left it entirely
+            // untracked: an attacker who filled the table with distinct
+            // source addresses then got unlimited auth attempts from any
+            // address not already in it. Evict instead; a locked record is
+            // chosen only once every other entry is locked too, so an active
+            // lockout is never lifted while there is any other room.
+            let victim = failures
+                .iter()
+                .min_by_key(|(_, record)| (record.locked_until.is_some(), record.last_failure))
+                .map(|(victim, _)| *victim);
+            match victim {
+                Some(victim) => {
+                    failures.remove(&victim);
+                }
+                None => return false,
+            }
         }
 
-        let record = failures.entry(ip).or_insert(FailureRecord {
+        let record = failures.entry(key).or_insert(FailureRecord {
             count: 0,
             first_failure: now,
             last_failure: now,
@@ -103,13 +139,8 @@ impl RateLimiter {
             record.first_failure = now;
         }
 
-        // Coalesce bursts: failures landing within COALESCE_WINDOW of the last
-        // recorded failure count as the same attempt. A single page load fires
-        // many parallel API calls; without this, one user burns all 5 slots
-        // instantly. Serial brute-force is unaffected (attackers pace slower
-        // than 500ms/attempt would be pointless).
+        // Coalesce bursts.
         if record.count > 0 && now.duration_since(record.last_failure) < COALESCE_WINDOW {
-            record.last_failure = now;
             return false;
         }
 
@@ -141,10 +172,32 @@ impl RateLimiter {
         false
     }
 
-    /// Clear failure count for an IP after successful auth.
-    pub async fn record_success(&self, ip: IpAddr) {
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) async fn failure_count(&self, ip: IpAddr, budget: AuthBudget) -> u32 {
+        self.failures
+            .read()
+            .await
+            .get(&(ip, budget))
+            .map_or(0, |r| r.count)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self, ip: IpAddr, budget: AuthBudget) {
         let mut failures = self.failures.write().await;
-        failures.remove(&ip);
+        let mut now = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            Self::record_failure_at(&mut failures, (ip, budget), now);
+            now += COALESCE_WINDOW;
+        }
+    }
+
+    /// Clear the failure count an IP spent on one budget after the
+    /// credential that budget guards was verified. A budget is only ever
+    /// cleared by its own success: clearing the token budget proves
+    /// nothing about a passphrase guess.
+    pub async fn record_success(&self, ip: IpAddr, budget: AuthBudget) {
+        let mut failures = self.failures.write().await;
+        failures.remove(&(ip, budget));
     }
 
     /// Spawn periodic cleanup task to evict expired entries. The task
@@ -183,98 +236,200 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
-    // Record failures with spacing > COALESCE_WINDOW so each counts separately.
-    async fn record_spaced(limiter: &RateLimiter, ip: IpAddr) -> bool {
-        let result = limiter.record_failure(ip).await;
-        tokio::time::sleep(COALESCE_WINDOW + std::time::Duration::from_millis(50)).await;
-        result
+    /// Record the `n`th failure `n` coalesce windows after `base`, so each counts
+    /// separately.
+    async fn record_spaced(
+        limiter: &RateLimiter,
+        ip: IpAddr,
+        budget: AuthBudget,
+        base: Instant,
+        n: u32,
+    ) -> bool {
+        let mut failures = limiter.failures.write().await;
+        RateLimiter::record_failure_at(&mut failures, (ip, budget), base + COALESCE_WINDOW * 2 * n)
     }
 
+    const TOKEN: AuthBudget = AuthBudget::Token;
+    const PASSPHRASE: AuthBudget = AuthBudget::Passphrase;
+
+    /// The lockout arms on the `MAX_FAILURES`'th spaced failure and not before; further
+    /// failures while locked arm nothing new, and another peer is untouched.
     #[tokio::test]
-    async fn allows_under_limit() {
+    async fn lockout_arms_at_the_threshold_and_stays_per_ip() {
         let limiter = RateLimiter::new();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let other: IpAddr = "5.6.7.8".parse().unwrap();
+        let base = Instant::now();
+        assert!(limiter.check_locked(ip, TOKEN).await.is_none());
 
-        for _ in 0..4 {
-            assert!(!record_spaced(&limiter, ip).await);
+        for n in 0..MAX_FAILURES - 1 {
+            assert!(!record_spaced(&limiter, ip, TOKEN, base, n).await);
         }
-        assert!(limiter.check_locked(ip).await.is_none());
+        assert!(limiter.check_locked(ip, TOKEN).await.is_none());
+        assert!(
+            record_spaced(&limiter, ip, TOKEN, base, MAX_FAILURES).await,
+            "the threshold arms it"
+        );
+        assert!(limiter.check_locked(ip, TOKEN).await.is_some());
+        assert!(!limiter.record_failure(ip, TOKEN).await, "already locked");
+        assert!(limiter.check_locked(other, TOKEN).await.is_none());
+        assert!(
+            limiter.check_locked(other, PASSPHRASE).await.is_none(),
+            "another peer's passphrase budget is separate"
+        );
     }
 
     #[tokio::test]
-    async fn locks_at_threshold() {
-        let limiter = RateLimiter::new();
+    async fn success_clears_only_its_own_budget() {
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
-
-        for _ in 0..4 {
-            record_spaced(&limiter, ip).await;
+        let budgets = [TOKEN, PASSPHRASE, AuthBudget::Passkey];
+        for reset in budgets {
+            let limiter = RateLimiter::new();
+            let spent = 3;
+            let base = Instant::now();
+            for n in 0..spent {
+                for budget in budgets {
+                    record_spaced(&limiter, ip, budget, base, n).await;
+                }
+            }
+            limiter.record_success(ip, reset).await;
+            for budget in budgets.into_iter().filter(|budget| *budget != reset) {
+                for n in spent..MAX_FAILURES - 1 {
+                    assert!(!record_spaced(&limiter, ip, budget, base, n).await);
+                }
+                assert!(
+                    record_spaced(&limiter, ip, budget, base, MAX_FAILURES - 1).await,
+                    "{reset:?} success must not reset {budget:?} failures"
+                );
+                assert!(limiter.check_locked(ip, budget).await.is_some());
+            }
+            assert!(limiter.check_locked_any(ip).await.is_some());
+            for budget in budgets {
+                limiter.record_success(ip, budget).await;
+            }
+            assert!(limiter.check_locked_any(ip).await.is_none());
+            for n in MAX_FAILURES..MAX_FAILURES * 2 - 1 {
+                assert!(
+                    !record_spaced(&limiter, ip, reset, base, n).await,
+                    "a cleared {reset:?} budget counts again from zero"
+                );
+            }
         }
-        // 5th spaced failure triggers lockout
-        assert!(record_spaced(&limiter, ip).await);
-        assert!(limiter.check_locked(ip).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn success_clears_failures() {
-        let limiter = RateLimiter::new();
-        let ip: IpAddr = "1.2.3.4".parse().unwrap();
-
-        for _ in 0..3 {
-            record_spaced(&limiter, ip).await;
-        }
-        limiter.record_success(ip).await;
-
-        // After success, should be able to fail again without lockout
-        for _ in 0..4 {
-            assert!(!record_spaced(&limiter, ip).await);
-        }
-    }
-
-    #[tokio::test]
-    async fn independent_ips() {
-        let limiter = RateLimiter::new();
-        let ip_a: IpAddr = "1.2.3.4".parse().unwrap();
-        let ip_b: IpAddr = "5.6.7.8".parse().unwrap();
-
-        // Lock out IP A
-        for _ in 0..5 {
-            record_spaced(&limiter, ip_a).await;
-        }
-        assert!(limiter.check_locked(ip_a).await.is_some());
-        // IP B is unaffected
-        assert!(limiter.check_locked(ip_b).await.is_none());
     }
 
     #[tokio::test]
     async fn burst_failures_coalesce() {
-        // A single page load's parallel API calls (all firing within ~milliseconds)
-        // must not exhaust the failure budget.
         let limiter = RateLimiter::new();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
-
-        // 20 failures in a tight loop should count as 1
+        let now = Instant::now();
+        let mut failures = limiter.failures.write().await;
         for _ in 0..20 {
-            assert!(!limiter.record_failure(ip).await);
+            assert!(!RateLimiter::record_failure_at(
+                &mut failures,
+                (ip, TOKEN),
+                now
+            ));
         }
-        assert!(limiter.check_locked(ip).await.is_none());
+        for attempt in 1..MAX_FAILURES {
+            assert_eq!(
+                RateLimiter::record_failure_at(
+                    &mut failures,
+                    (ip, TOKEN),
+                    now + COALESCE_WINDOW * attempt,
+                ),
+                attempt == MAX_FAILURES - 1,
+                "the burst consumes exactly one attempt, not zero or twenty",
+            );
+        }
     }
 
-    #[tokio::test]
-    async fn unlocked_ip_returns_none() {
-        let limiter = RateLimiter::new();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        assert!(limiter.check_locked(ip).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn already_locked_failure_is_noop() {
-        let limiter = RateLimiter::new();
+    /// Failures arriving faster than the coalesce window must still lock out:
+    /// a merged failure must not push the window forward.
+    #[test]
+    fn steady_sub_window_failures_still_lock_out() {
+        let mut failures = HashMap::new();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let base = Instant::now();
+        let step = std::time::Duration::from_millis(400);
+        let locked = (0..=12u32).any(|n| {
+            RateLimiter::record_failure_at(&mut failures, (ip, PASSPHRASE), base + step * n)
+        });
+        assert!(locked, "5 s of failures every 400 ms must lock the IP out");
+    }
 
-        for _ in 0..5 {
-            record_spaced(&limiter, ip).await;
+    /// A full table must not turn a new source address into an unlimited one:
+    /// the entry is admitted by displacing the least recently active record.
+    ///
+    /// Driven through `record_failure_at` with synthetic instants so the
+    /// 10 000-entry table costs no wall-clock time.
+    #[test]
+    fn a_full_table_still_tracks_a_new_ip() {
+        let mut failures = HashMap::new();
+        let base = Instant::now();
+        let ip_at = |n: usize| -> IpAddr {
+            format!("10.{}.{}.{}", (n / 65536) % 256, (n / 256) % 256, n % 256)
+                .parse()
+                .unwrap()
+        };
+        for n in 0..MAX_TRACKED_IPS {
+            RateLimiter::record_failure_at(
+                &mut failures,
+                (ip_at(n), TOKEN),
+                base + COALESCE_WINDOW * n as u32,
+            );
         }
-        // Additional failures while locked return false (no new lockout triggered)
-        assert!(!limiter.record_failure(ip).await);
+        let fresh: IpAddr = "203.0.113.9".parse().unwrap();
+        RateLimiter::record_failure_at(&mut failures, (fresh, TOKEN), base);
+
+        assert!(
+            failures.contains_key(&(fresh, TOKEN)),
+            "a new IP must be tracked, not silently dropped"
+        );
+        assert!(
+            failures.len() <= MAX_TRACKED_IPS,
+            "the table must stay bounded, got {}",
+            failures.len()
+        );
+    }
+
+    /// Eviction must not lift an active lockout while any unlocked record can
+    /// be displaced instead.
+    #[test]
+    fn a_saturated_table_evicts_an_idle_record_before_a_locked_one() {
+        let mut failures = HashMap::new();
+        let base = Instant::now();
+        let locked: IpAddr = "198.51.100.7".parse().unwrap();
+        for attempt in 0..MAX_FAILURES {
+            RateLimiter::record_failure_at(
+                &mut failures,
+                (locked, TOKEN),
+                base + COALESCE_WINDOW * attempt,
+            );
+        }
+        assert_eq!(
+            failures.get(&(locked, TOKEN)).and_then(|r| r.locked_until),
+            Some(base + COALESCE_WINDOW * (MAX_FAILURES - 1) + LOCKOUT_DURATION),
+            "the fixture IP must be locked out before the table fills"
+        );
+        for n in 0..MAX_TRACKED_IPS {
+            RateLimiter::record_failure_at(
+                &mut failures,
+                (
+                    format!("10.{}.{}.{}", (n / 65536) % 256, (n / 256) % 256, n % 256)
+                        .parse()
+                        .unwrap(),
+                    TOKEN,
+                ),
+                base + COALESCE_WINDOW * (n as u32 + 1),
+            );
+        }
+        let fresh: IpAddr = "203.0.113.10".parse().unwrap();
+        RateLimiter::record_failure_at(&mut failures, (fresh, TOKEN), base);
+
+        assert!(
+            failures.contains_key(&(locked, TOKEN)),
+            "an active lockout must survive an eviction"
+        );
+        assert!(failures.contains_key(&(fresh, TOKEN)));
     }
 }

@@ -1,25 +1,24 @@
 // @vitest-environment jsdom
-//
-// Covers the mobile single-pane container (#1452): the back header, the
-// agent / paired / diff layers with their inert + visibility toggling, the
-// structured view vs terminal agent branch, the diff list vs viewer branch, and the
-// send-comments dialog. Heavy children are stubbed; this asserts the
-// container's own branching, which the Playwright suite then exercises live.
 
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
+import { makeSession as baseSession } from "./fixtures";
 import type { useDiffComments } from "../../hooks/useDiffComments";
 
 vi.mock("../TerminalSessionStack", () => ({
   TerminalSessionStack: () => <div data-testid="agent-terminal" />,
 }));
-vi.mock("../PairedTerminal", () => ({
+vi.mock("../PairedTerminal", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../PairedTerminal")>()),
   PairedShellPane: () => <div data-testid="paired-shell" />,
 }));
 vi.mock("../diff/DiffFileList", () => ({
   DiffFileList: () => <div data-testid="diff-list" />,
+}));
+vi.mock("../diff/FileContentViewer", () => ({
+  FileContentViewer: ({ filePath }: { filePath: string }) => <div data-testid="session-file-viewer">{filePath}</div>,
 }));
 vi.mock("../diff/DiffFileViewer", () => ({
   DiffFileViewer: () => <div data-testid="diff-viewer" />,
@@ -37,30 +36,19 @@ vi.mock("../diff/comments/SendCommentsDialog", () => ({
 vi.mock("../acp/StructuredView", () => ({
   StructuredView: () => <div data-testid="acp-view" />,
 }));
+vi.mock("../acp/BackgroundAgentsPanel", () => ({
+  BackgroundAgentsPanel: ({ sessionId }: { sessionId: string | null }) => (
+    <div data-testid="background-agents-panel">{sessionId}</div>
+  ),
+}));
+vi.mock("../FilesPane", () => ({
+  FilesPane: ({ sessionId }: { sessionId: string | null }) => <div data-testid="files-pane">{sessionId}</div>,
+}));
 
 import { MobileMainPane } from "../MobileMainPane";
 
-function session(overrides: Partial<SessionResponse> = {}): SessionResponse {
-  return {
-    id: "s1",
-    title: "t",
-    project_path: "/tmp/t",
-    group_path: "/tmp",
-    tool: "claude",
-    status: "Running",
-    yolo_mode: false,
-    created_at: new Date().toISOString(),
-    last_accessed_at: null,
-    last_error: null,
-    branch: null,
-    main_repo_path: null,
-    is_sandboxed: false,
-    has_terminal: true,
-    profile: "default",
-    workspace_repos: [],
-    ...overrides,
-  } as SessionResponse;
-}
+const session = (overrides: Partial<SessionResponse> = {}) =>
+  baseSession({ id: "s1", title: "t", project_path: "/tmp/t", status: "Running", ...overrides });
 
 function makeStore(overrides: Partial<ReturnType<typeof useDiffComments>> = {}): ReturnType<typeof useDiffComments> {
   return {
@@ -83,13 +71,24 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
   const onBackToAgent = vi.fn();
   const props: Parameters<typeof MobileMainPane>[0] = {
     view: "agent",
+    readOnly: false,
+    pluginPanes: [],
     onBackToAgent,
+    onOpenAgentsPane: vi.fn(),
     pairedMounted: false,
+    pairedShell: { session: session(), index: 0 },
+    shellMode: "host",
+    onShellModeChange: vi.fn(),
     activeSession: session(),
     activeSessionId: "s1",
     sessions: [session()],
     serverAbout: null,
-    webSettings: { persistentTerminals: false, maxPersistentTerminals: 3 },
+    webSettings: {
+      persistentTerminals: false,
+      maxPersistentTerminals: 3,
+      persistentStructuredViews: false,
+      maxPersistentStructuredViews: 3,
+    },
     selectedFilePath: null,
     selectedRepoName: undefined,
     revision: 0,
@@ -116,44 +115,78 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
 }
 
 describe("MobileMainPane", () => {
-  it("shows the agent terminal and no back header in structured view", () => {
-    setup({ view: "agent" });
-    expect(screen.getByTestId("agent-terminal")).toBeDefined();
-    expect(screen.queryByTestId("mobile-back-to-agent")).toBeNull();
-  });
-
   it("renders the structured view for structured view sessions", async () => {
-    setup({ view: "agent", activeSession: session({ view: "structured" }) });
+    const structured = session({ view: "structured" });
+    setup({ view: "agent", activeSession: structured, sessions: [structured] });
     // StructuredView is lazy-loaded behind Suspense, so await its resolution.
     expect(await screen.findByTestId("acp-view")).toBeDefined();
   });
 
-  it("shows the back header and returns to agent on click", () => {
-    const { onBackToAgent } = setup({ view: "paired", pairedMounted: true });
-    fireEvent.click(screen.getByTestId("mobile-back-to-agent"));
-    expect(onBackToAgent).toHaveBeenCalled();
+  it("names the shown shell, another Session's included, and offers its mode only when sandboxed", () => {
+    const onShellModeChange = vi.fn();
+    const other = session({ id: "s2", title: "Other", is_sandboxed: true });
+    setup({ view: "paired", pairedMounted: true, pairedShell: { session: other, index: 2 }, onShellModeChange });
+    expect(screen.getByText("Other · 3")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Container" }));
+    expect(onShellModeChange).toHaveBeenCalledWith("container");
+    cleanup();
+    setup({ view: "paired", pairedMounted: true });
+    expect(screen.queryByRole("button", { name: "Container" })).toBeNull();
   });
 
   it("mounts the paired shell only once activated", () => {
     setup({ view: "agent", pairedMounted: false });
+    expect(screen.getByTestId("agent-terminal")).toBeDefined();
     expect(screen.queryByTestId("paired-shell")).toBeNull();
-  });
-
-  it("keeps the paired shell mounted after first activation", () => {
+    cleanup();
     setup({ view: "agent", pairedMounted: true });
     expect(screen.getByTestId("paired-shell")).toBeDefined();
   });
 
-  it("shows the diff file list in diff view", () => {
-    setup({ view: "diff" });
-    expect(screen.getByTestId("diff-list")).toBeDefined();
-    expect(screen.getByText("Diff")).toBeDefined();
+  it("passes the active session to the agents and files panes", async () => {
+    for (const [view, testId] of [
+      ["agents", "background-agents-panel"],
+      ["files", "files-pane"],
+    ] as const) {
+      setup({ view, activeSessionId: "s1" });
+      expect((await screen.findByTestId(testId)).textContent).toBe("s1");
+      cleanup();
+    }
   });
 
-  it("shows the diff viewer when a file is selected", () => {
+  it("uses the provenance-confined viewer for transcript files outside a repository", () => {
+    setup({ view: "diff", selectedFilePath: "/tmp/plan.md", selectedFileExternal: true });
+    expect(screen.getByTestId("session-file-viewer").textContent).toBe("/tmp/plan.md");
+    expect(screen.queryByTestId("diff-viewer")).toBeNull();
+    cleanup();
+  });
+
+  it("shows the diff list, or the viewer when a file is selected", async () => {
+    setup({ view: "diff" });
+    expect(screen.getByTestId("diff-list")).toBeDefined();
+    cleanup();
     setup({ view: "diff", selectedFilePath: "src/foo.ts" });
-    expect(screen.getByTestId("diff-viewer")).toBeDefined();
+    expect(await screen.findByTestId("diff-viewer")).toBeDefined();
     expect(screen.queryByTestId("diff-list")).toBeNull();
+  });
+
+  it("renders the plugin pane body and its title for a plugin view", () => {
+    const pane = {
+      id: "plugin:acme.kit:gh" as const,
+      title: "GitHub",
+      defaultDock: "right" as const,
+      icon: undefined,
+      entry: {
+        plugin_id: "acme.kit",
+        slot: "pane" as const,
+        id: "gh",
+        session_id: "s1",
+        payload: { title: "GitHub", body: "PR #1 open" },
+      },
+    };
+    setup({ view: pane.id, pluginPanes: [pane] });
+    expect(screen.getByTestId("plugin-pane-body")).toBeDefined();
+    expect(screen.getByText("PR #1 open")).toBeDefined();
   });
 
   it("shows the comments banner when there are comments", () => {
@@ -165,35 +198,43 @@ describe("MobileMainPane", () => {
     expect(screen.getByTestId("comments-banner")).toBeDefined();
   });
 
-  it("renders the send dialog when open", () => {
+  it("renders the send dialog when open", async () => {
     setup({
       view: "diff",
       commentsEnabled: true,
       sendDialogOpen: true,
     });
-    expect(screen.getByTestId("send-dialog")).toBeDefined();
+    expect(await screen.findByTestId("send-dialog")).toBeDefined();
   });
 
-  it("on send: clears comments + drafts, closes the dialog and the open file", () => {
-    const onCloseSendDialog = vi.fn();
-    const onClearSelectedFile = vi.fn();
-    const store = makeStore({ clearAfterSend: true });
-    setup({
-      view: "diff",
-      commentsEnabled: true,
-      sendDialogOpen: true,
-      diffComments: store,
-      onCloseSendDialog,
-      onClearSelectedFile,
-    });
-    fireEvent.click(screen.getByTestId("send-dialog"));
-    expect(store.clearComments).toHaveBeenCalled();
-    expect(store.setIntroDraft).toHaveBeenCalledWith("");
-    expect(onCloseSendDialog).toHaveBeenCalled();
-    expect(onClearSelectedFile).toHaveBeenCalled();
+  it("on send clears comments + drafts, closes dialog and file, and returns only terminal sessions to agent", async () => {
+    for (const [view, returnsToAgent] of [
+      ["structured", false],
+      ["terminal", true],
+    ] as const) {
+      const onCloseSendDialog = vi.fn();
+      const onClearSelectedFile = vi.fn();
+      const store = makeStore({ clearAfterSend: true });
+      const { onBackToAgent } = setup({
+        activeSession: session({ view }),
+        view: "diff",
+        commentsEnabled: true,
+        sendDialogOpen: true,
+        diffComments: store,
+        onCloseSendDialog,
+        onClearSelectedFile,
+      });
+      fireEvent.click(await screen.findByTestId("send-dialog"));
+      expect(store.clearComments).toHaveBeenCalled();
+      expect(store.setIntroDraft).toHaveBeenCalledWith("");
+      expect(onCloseSendDialog).toHaveBeenCalled();
+      expect(onClearSelectedFile).toHaveBeenCalled();
+      expect(onBackToAgent).toHaveBeenCalledTimes(returnsToAgent ? 1 : 0);
+      cleanup();
+    }
   });
 
-  it("on send with clearAfterSend off: keeps comments but still closes", () => {
+  it("keeps comments when clearAfterSend is off while closing the dialog", async () => {
     const onCloseSendDialog = vi.fn();
     const store = makeStore({ clearAfterSend: false });
     setup({
@@ -203,7 +244,7 @@ describe("MobileMainPane", () => {
       diffComments: store,
       onCloseSendDialog,
     });
-    fireEvent.click(screen.getByTestId("send-dialog"));
+    fireEvent.click(await screen.findByTestId("send-dialog"));
     expect(store.clearComments).not.toHaveBeenCalled();
     expect(onCloseSendDialog).toHaveBeenCalled();
   });

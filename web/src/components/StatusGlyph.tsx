@@ -2,19 +2,7 @@ import { useEffect, useState } from "react";
 import type { SessionStatus } from "../lib/types";
 import { isFreshIdle } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
-
-/** Animated spinner frames from rattles (https://github.com/vyfor/rattles) */
-const RATTLES: Record<string, { frames: string[]; interval: number }> = {
-  dots: {
-    frames: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
-    interval: 220,
-  },
-  orbit: { frames: ["⠃", "⠉", "⠘", "⠰", "⢠", "⣀", "⡄", "⠆"], interval: 400 },
-  breathe: {
-    frames: ["⠀", "⠂", "⠌", "⡑", "⢕", "⢝", "⣫", "⣟", "⣿", "⣟", "⣫", "⢝", "⢕", "⡑", "⠌", "⠂", "⠀"],
-    interval: 180,
-  },
-};
+import { RATTLES } from "../lib/rattles";
 
 /** Which statuses get animated spinners vs static glyphs */
 const STATUS_RATTLE: Partial<Record<SessionStatus, keyof typeof RATTLES>> = {
@@ -37,38 +25,38 @@ const STATIC_GLYPH: Record<SessionStatus, string> = {
   Creating: "⠀",
 };
 
-/** Slowed-down `breathe` rattle for a freshly-stopped Idle session.
- *  Reuses the same animation as Starting on purpose; differentiation is
- *  by color (Starting uses `--color-text-muted`, fresh-idle uses
- *  `--color-status-fresh-idle`). The longer interval (vs Starting) reads
- *  as "gentle reminder" rather than "actively transitioning". */
-const FRESH_IDLE_RATTLE = { frames: RATTLES.breathe!.frames, interval: 280 };
+/** Glyph for a dormant (idle-reaped, resumable) structured worker. */
+const DORMANT_GLYPH = "⠶";
 
-/** Animated status glyph that cycles through rattles frames.
- *  Each instance offsets by `createdAt` so spinners look unique.
- *
- *  When `idleEnteredAt` is within the decay window, an Idle session
- *  renders an animated `breathe` rattle styled with
- *  `--color-status-fresh-idle`. The motion matches the visual language of
- *  the other attention-worthy states (Running, Waiting, Starting all
- *  animate); without it the row would be the only static-glyph state in
- *  the "needs attention" bucket, which reads inconsistent. The shape
- *  variation also serves as a redundant cue alongside color for
- *  colorblind users and monochrome terminals. */
+/** Slowed-down `breathe` rattle for a freshly-stopped Idle session. */
+const FRESH_IDLE_RATTLE = { frames: RATTLES.breathe.frames, interval: 280 };
+
+/** Animated status glyph that cycles through rattles frames. */
 export function StatusGlyph({
   status,
   createdAt,
   idleEnteredAt,
+  dormant = false,
+  fresh = false,
+  animate = true,
 }: {
   status: SessionStatus;
   createdAt: string | null;
   idleEnteredAt?: string | null;
+  dormant?: boolean;
+  /** Draws the just-finished Idle variant whatever the decay window says, for the legend's sample. */
+  fresh?: boolean;
+  /** Off for reduced motion: an animated glyph holds one frame. */
+  animate?: boolean;
 }) {
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const isFresh =
-    status === "Idle" && isFreshIdle({ status, idle_entered_at: idleEnteredAt ?? null }, idleDecayWindowMs);
+    !dormant &&
+    status === "Idle" &&
+    (fresh || isFreshIdle({ status, idle_entered_at: idleEnteredAt ?? null }, idleDecayWindowMs));
   const rattleKey = STATUS_RATTLE[status];
-  const rattle = isFresh ? FRESH_IDLE_RATTLE : rattleKey ? RATTLES[rattleKey] : undefined;
+  // A dormant worker is a resting state: no rattle, and its own static glyph.
+  const rattle = dormant ? undefined : isFresh ? FRESH_IDLE_RATTLE : rattleKey ? RATTLES[rattleKey] : undefined;
   const parsed = createdAt ? Date.parse(createdAt) : 0;
   const epoch = Number.isNaN(parsed) ? 0 : parsed;
   const [frame, setFrame] = useState(() => {
@@ -77,7 +65,7 @@ export function StatusGlyph({
   });
 
   useEffect(() => {
-    if (!rattle) return;
+    if (!rattle || !animate) return;
     const r = rattle;
     const computeFrame = () => Math.floor((Date.now() - epoch) / r.interval) % r.frames.length;
     const initial = setTimeout(() => setFrame(computeFrame()), 0);
@@ -86,10 +74,11 @@ export function StatusGlyph({
       clearTimeout(initial);
       clearInterval(id);
     };
-  }, [rattle, epoch]);
+  }, [rattle, epoch, animate]);
 
   if (!rattle) {
-    return <>{STATIC_GLYPH[status]}</>;
+    return <>{dormant ? DORMANT_GLYPH : STATIC_GLYPH[status]}</>;
   }
-  return <>{rattle.frames[frame]}</>;
+  // Held mid-cycle: some rattles, like breathe, start on a blank frame.
+  return <>{rattle.frames[animate ? frame : Math.floor(rattle.frames.length / 2)]}</>;
 }

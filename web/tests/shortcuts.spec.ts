@@ -1,19 +1,36 @@
-// Keyboard-shortcut stories ported from the live suite (#1419 era
-// acp-stories): Cmd/Ctrl+B toggles the workspace sidebar, Shift+D
-// toggles the diff (right) panel, and Cmd/Ctrl+Alt+B toggles the
-// right panel via the chord binding. All three flip App.tsx state
-// through useKeyboardShortcuts; the chords bind on e.code === "KeyB"
-// so Mac layouts where Option+B emits "∫" still match.
-//
-// The panel toggles need a mounted session view: ContentSplit only
-// renders its drag handle (data-testid="content-split-resize-handle")
-// when a session is open and the right pane is expanded, so the
-// handle's presence is the user-visible signal.
+// Keyboard shortcuts through useKeyboardShortcuts: Cmd/Ctrl+B toggles the
+// sidebar, Shift+D the diff pane, Cmd/Ctrl+Alt+B the whole right dock. The
+// chords bind on `e.code === "KeyB"` so Mac layouts emitting "∫" still match.
+// The dock toggle is observed via ContentSplit's drag handle, which exists only
+// with a session open and panes docked.
 
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, threeSessionsInOneRepo } from "./helpers/sidebarMocks";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { openPanelsByDefault } from "./helpers/apiMocks";
+
+const SESSION = "pinch-test";
+const PANE_LAYOUT_KEY = "aoe-pane-layout-v4";
+
+async function rightDockState(page: Page): Promise<{ tabs: string[]; collapsed: boolean } | null> {
+  return page.evaluate(
+    ({ key, session }) => {
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const store = JSON.parse(raw) as {
+        sessions?: Record<string, { right?: { tabs?: string[] }[]; collapsed?: { right?: boolean } }>;
+      };
+      const layout = store.sessions?.[session];
+      if (!layout) return null;
+      return {
+        tabs: (layout.right ?? []).flatMap((g) => g.tabs ?? []),
+        collapsed: layout.collapsed?.right === true,
+      };
+    },
+    { key: PANE_LAYOUT_KEY, session: SESSION },
+  );
+}
 
 // Force focus onto <body> before pressing a single-key shortcut.
 // xterm.js's helper textarea steals focus when the terminal mounts or
@@ -61,37 +78,38 @@ test("Cmd/Ctrl+B toggles the workspace sidebar", async ({ page }) => {
   await expect(sessionRow).toBeVisible();
 });
 
-test("Shift+D toggles the diff panel on a session view", async ({ page }) => {
+test("Cmd/Ctrl+Alt+B toggles the right panel and Shift+D the diff pane on a session view", async ({ page }) => {
   await mockTerminalApis(page);
+  await openPanelsByDefault(page);
   await page.setViewportSize({ width: 1280, height: 720 });
-  await page.goto("/session/pinch-test");
+  await page.goto(`/session/${SESSION}`);
 
   const handle = page.locator('[data-testid="content-split-resize-handle"]');
   await expect(handle).toBeVisible();
-
-  await blurToBody(page);
-  await page.keyboard.press("Shift+D");
-  await expect(handle).toBeHidden();
-
-  // Collapsing re-layouts the split, which can hand focus back to the
-  // terminal via xterm's ResizeObserver focus-restore; re-blur so the
-  // second press is a shortcut and not a literal "D" keystroke.
-  await blurToBody(page);
-  await page.keyboard.press("Shift+D");
-  await expect(handle).toBeVisible();
-});
-
-test("Cmd/Ctrl+Alt+B toggles the right panel on a session view", async ({ page }) => {
-  await mockTerminalApis(page);
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await page.goto("/session/pinch-test");
-
-  const handle = page.locator('[data-testid="content-split-resize-handle"]');
-  await expect(handle).toBeVisible();
+  // Nothing is saved until the layout changes; the defaults show Diff on the right with the terminal below it.
+  await expect(page.locator('[data-pane-dock="right"] [data-testid^="pane-tab-"]')).toHaveCount(2);
+  await expect(page.getByTestId(`pane-tab-terminal:${SESSION}:0`)).toBeVisible();
+  expect(await rightDockState(page)).toBeNull();
 
   await page.keyboard.press("ControlOrMeta+Alt+b");
   await expect(handle).toBeHidden();
+  await expect.poll(() => rightDockState(page)).toEqual({ tabs: ["diff", `terminal:${SESSION}:0`], collapsed: true });
 
   await page.keyboard.press("ControlOrMeta+Alt+b");
   await expect(handle).toBeVisible();
+  await expect.poll(() => rightDockState(page)).toEqual({ tabs: ["diff", `terminal:${SESSION}:0`], collapsed: false });
+
+  // Shift+D toggles the diff pane specifically (not the whole dock).
+  const diffTab = page.getByTestId("pane-tab-diff");
+  await expect(diffTab).toBeVisible();
+
+  await blurToBody(page);
+  await page.keyboard.press("Shift+D");
+  await expect(diffTab).toHaveCount(0);
+
+  // Re-blur: collapsing re-layouts the split, which can hand focus back to
+  // the terminal via xterm's ResizeObserver focus-restore.
+  await blurToBody(page);
+  await page.keyboard.press("Shift+D");
+  await expect(diffTab).toBeVisible();
 });

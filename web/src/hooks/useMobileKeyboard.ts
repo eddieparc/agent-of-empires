@@ -1,26 +1,9 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-
-// Tracks soft-keyboard state on touch devices via visualViewport.
-//
-// keyboardOpen flips as soon as the visual viewport is occluded enough to
-// be a keyboard (not a URL bar nudge). The structured-view composer uses
-// it for layout posture. (Terminal surfaces derive their open/closed
-// state from input focus instead, which is exact.)
-//
-// keyboardHeight is the bottom inset needed to keep content above the
-// keyboard on iOS regular Safari, the one platform where the layout
-// viewport does not shrink with the keyboard; it stays 0 on iOS PWA /
-// iOS 26 Safari / Android Chrome, where `100dvh` shrinks natively and
-// the flex layout already accounts for it.
-//
-// measure() also snaps back any stray layout-viewport scroll: iOS
-// scrolls the page to reveal a focused input even under overflow:hidden
-// roots, and nothing else ever scrolls the layout viewport.
-//
-// The PTY-era machinery (debounced keyboardOcclusion, the
-// stableViewportHeight root pin) is gone: every mobile terminal surface
-// renders the capture-snapshot live view now, so no PTY needs shielding
-// from keyboard-driven layout changes.
+import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useSnapshotStore } from "./useSnapshotStore";
+import { listen } from "./domEvents";
+import { isIOS } from "../lib/platform";
+import { mayHaveSoftKeyboard } from "../lib/editingFocus";
+import { appWindowHeight } from "../lib/iosWindowHeight";
 
 interface MobileKeyboardSnapshot {
   isMobile: boolean;
@@ -28,57 +11,37 @@ interface MobileKeyboardSnapshot {
   keyboardHeight: number;
 }
 
-function createKeyboardStore() {
-  const initialIsMobile = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
-  let snapshot: MobileKeyboardSnapshot = {
-    isMobile: initialIsMobile,
+const RESUME_SETTLE_MS = 500;
+/** By time, not frames: a 120 Hz screen runs a keyboard animation in twice the frames. */
+const POLL_STABLE_MS = 150;
+const POLL_MAX_MS = 1500;
+
+/**
+ * `releaseOnResume` names an input with no visible tap target of its own: iOS can drop the keyboard on an app switch
+ * while leaving it activeElement, so there it is blurred once the viewport settles without the keyboard it had before.
+ */
+export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null>) {
+  const { state, setState } = useSnapshotStore<MobileKeyboardSnapshot>(() => ({
+    isMobile: typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches,
     keyboardOpen: false,
     keyboardHeight: 0,
-  };
-  const listeners = new Set<() => void>();
-  return {
-    getSnapshot: () => snapshot,
-    update: (partial: Partial<MobileKeyboardSnapshot>) => {
-      snapshot = { ...snapshot, ...partial };
-      listeners.forEach((l) => l());
-    },
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-}
-
-type KeyboardStore = ReturnType<typeof createKeyboardStore>;
-
-export function useMobileKeyboard() {
-  const [store] = useState<KeyboardStore>(() => createKeyboardStore());
-  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  }));
+  const update = useCallback(
+    (partial: Partial<MobileKeyboardSnapshot>) => setState((prev) => ({ ...prev, ...partial })),
+    [setState],
+  );
 
   const rafRef = useRef(0);
-  const stableCountRef = useRef(0);
-  const lastOcclusionRef = useRef(0);
   const fullHeightRef = useRef(0);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
     const mql = window.matchMedia("(pointer: coarse)");
-    const onChange = () => {
-      if (mql.matches) {
-        store.update({ isMobile: true });
-      } else {
-        // Leaving mobile mode: clear any keyboard metrics so stale padding
-        // from a prior keyboard session can't survive on a now-desktop layout.
-        store.update({
-          isMobile: false,
-          keyboardOpen: false,
-          keyboardHeight: 0,
-        });
-      }
-    };
+    const onChange = () =>
+      update(mql.matches ? { isMobile: true } : { isMobile: false, keyboardOpen: false, keyboardHeight: 0 });
     mql.addEventListener?.("change", onChange);
     return () => mql.removeEventListener?.("change", onChange);
-  }, [store]);
+  }, [update]);
 
   useEffect(() => {
     if (!state.isMobile) return;
@@ -89,75 +52,88 @@ export function useMobileKeyboard() {
 
     let lastOpen = false;
     let lastPadding = 0;
+    let softKeyboardFor: Element | null = null;
 
     const safeBottom =
       parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-area-bottom")) || 0;
 
     const measure = () => {
-      // iOS scrolls the layout viewport to reveal a focused input even
-      // though the app root is overflow:hidden (the xterm helper
-      // textarea rides the terminal cursor near the bottom of the pane,
-      // so opening the keyboard shoves the whole app up by roughly the
-      // keyboard height and it never comes back). The app never scrolls
-      // the layout viewport itself, so any non-zero scroll here is
-      // WebKit's doing; snap it back so occlusion padding stays the only
-      // thing that moves the terminal.
-      if (window.scrollY !== 0 || document.documentElement.scrollTop !== 0) {
-        window.scrollTo(0, 0);
-      }
       const currentVvH = vv.height;
+      const focused = document.activeElement;
+      const editing = mayHaveSoftKeyboard(focused);
 
-      if (currentVvH > fullHeightRef.current - 50) {
+      // With no keyboard possible the viewport is whole, so a baseline inflated by one odd reading cannot outlive it.
+      if (!editing) fullHeightRef.current = Math.max(window.innerHeight, currentVvH);
+      else if (currentVvH > fullHeightRef.current - 50) {
         fullHeightRef.current = Math.max(fullHeightRef.current, currentVvH);
       }
 
       const totalOcclusion = fullHeightRef.current - currentVvH;
-      const open = totalOcclusion > 100;
+      const open = editing && totalOcclusion > 100;
 
-      const padding = open ? Math.max(0, window.innerHeight - currentVvH - safeBottom) : 0;
+      const padding = open ? Math.max(0, appWindowHeight() - currentVvH - safeBottom) : 0;
+
+      // Remembered per focus so a hardware keyboard, which never occludes, is not mistaken for a lost one.
+      if (open) softKeyboardFor = focused;
+      else if (softKeyboardFor !== focused) softKeyboardFor = null;
 
       if (open !== lastOpen || padding !== lastPadding) {
         lastOpen = open;
         lastPadding = padding;
-        stableCountRef.current = 0;
-        store.update({ keyboardOpen: open, keyboardHeight: padding });
+        update({ keyboardOpen: open, keyboardHeight: padding });
       }
 
       return totalOcclusion;
     };
 
-    const MAX_POLL_FRAMES = 20;
-    const STABLE_THRESHOLD = 3;
+    // Viewport events can stop before a keyboard animation does, so the last height is polled for.
     const startPolling = () => {
       cancelAnimationFrame(rafRef.current);
-      stableCountRef.current = 0;
-      let frameCount = 0;
-      const poll = () => {
-        frameCount++;
+      let startedAt: number | null = null;
+      // Against the interval's first sample, so a slow slide under 1 px a frame still counts as movement.
+      let stableSince = 0;
+      let stableOcclusion = Number.NaN;
+      const poll = (now: number) => {
+        startedAt ??= now;
         const occlusion = measure();
-        if (Math.abs(occlusion - lastOcclusionRef.current) < 1) {
-          stableCountRef.current++;
-        } else {
-          stableCountRef.current = 0;
+        if (!(Math.abs(occlusion - stableOcclusion) < 1)) {
+          stableSince = now;
+          stableOcclusion = occlusion;
         }
-        lastOcclusionRef.current = occlusion;
-        if (stableCountRef.current < STABLE_THRESHOLD && frameCount < MAX_POLL_FRAMES) {
+        if (now - stableSince < POLL_STABLE_MS && now - startedAt < POLL_MAX_MS) {
           rafRef.current = requestAnimationFrame(poll);
         }
       };
       rafRef.current = requestAnimationFrame(poll);
     };
 
+    let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+    const armResumeSettle = () => {
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => {
+        resumeTimer = null;
+        measure();
+        const input = releaseOnResume?.current;
+        if (input && isIOS() && !lastOpen && input === document.activeElement && input === softKeyboardFor) {
+          input.blur();
+        }
+      }, RESUME_SETTLE_MS);
+    };
+
     const handleViewportChange = () => {
       measure();
       startPolling();
+      if (resumeTimer) armResumeSettle();
     };
 
-    const handleFocusIn = (e: FocusEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        startPolling();
-      }
+    const handleFocusIn = (e: Event) => {
+      if (mayHaveSoftKeyboard(e.target as Element | null)) startPolling();
+    };
+
+    // WebKit's page-deactivation replay fires focusout with activeElement unchanged; only a real blur ends the focus.
+    const handleFocusOut = () => {
+      if (document.activeElement !== softKeyboardFor) softKeyboardFor = null;
+      startPolling();
     };
 
     let orientTimer: ReturnType<typeof setTimeout> | null = null;
@@ -170,30 +146,30 @@ export function useMobileKeyboard() {
       }, 500);
     };
 
+    // Viewport events can be missed while suspended, and the settle waits out a viewport still moving on return.
+    const handleResume = () => {
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resumeTimer = null;
+      if (document.visibilityState !== "visible") return;
+      handleViewportChange();
+      armResumeSettle();
+    };
+
     measure();
-    vv.addEventListener("resize", handleViewportChange);
-    vv.addEventListener("scroll", handleViewportChange);
-    document.addEventListener("focusin", handleFocusIn);
-    window.addEventListener("orientationchange", handleOrientationChange);
-    // WebKit's focus-driven layout-viewport scroll does not always move
-    // the visual viewport relative to the layout viewport, so the vv
-    // "scroll" listener alone can miss it; the window scroll event is
-    // the reliable signal for the snap-back in measure().
-    window.addEventListener("scroll", handleViewportChange);
+    const stop = [
+      listen(handleViewportChange, [vv, "resize"], [vv, "scroll"], [window, "scroll"]),
+      listen(handleFocusIn, [document, "focusin"]),
+      listen(handleFocusOut, [document, "focusout"]),
+      listen(handleOrientationChange, [window, "orientationchange"]),
+      listen(handleResume, [document, "visibilitychange"], [window, "pageshow"]),
+    ];
     return () => {
       cancelAnimationFrame(rafRef.current);
       if (orientTimer) clearTimeout(orientTimer);
-      vv.removeEventListener("resize", handleViewportChange);
-      vv.removeEventListener("scroll", handleViewportChange);
-      document.removeEventListener("focusin", handleFocusIn);
-      window.removeEventListener("orientationchange", handleOrientationChange);
-      window.removeEventListener("scroll", handleViewportChange);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      for (const off of stop) off();
     };
-  }, [state.isMobile, store]);
+  }, [state.isMobile, update, releaseOnResume]);
 
-  return {
-    isMobile: state.isMobile,
-    keyboardOpen: state.keyboardOpen,
-    keyboardHeight: state.keyboardHeight,
-  };
+  return state;
 }

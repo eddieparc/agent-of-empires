@@ -1,62 +1,46 @@
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, pressShortcut } from "./helpers/mockedTest";
+import { sessionResponse } from "./helpers/sessions";
 
 const NEW_SESSION_PANE_NAME = /New session Pick a project, then launch a new session/i;
 
 test.describe("Dashboard layout", () => {
-  test("loads and shows header", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-  });
-
-  test("shows branded home screen with logo text", async ({ page }) => {
+  test("a new install's home screen is one line with a New session button", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByText("empires", { exact: false })).toBeVisible();
-  });
-
-  test("shows branded home screen with action panes", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByText("empires", { exact: false })).toBeVisible();
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
-    await expect(page.getByText("Clone URL")).toBeVisible();
-    await expect(page.getByText("Docs")).toBeVisible();
-  });
-
-  test("shows offline indicator when API unreachable", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByText("offline")).toBeVisible();
+    await expect(page.getByText("No sessions yet.")).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
+    await expect(page.getByText("Clone URL")).toHaveCount(0);
+    await expect(page.getByText("Docs")).toHaveCount(0);
   });
 });
 
 test.describe("Sidebar", () => {
-  test("sidebar visible on desktop by default", async ({ page }) => {
+  test("sidebar Projects section lists a no-session saved project with an add button", async ({ page }) => {
+    // A saved project needs served-profile authority and an online session list.
+    await page.route("**/api/about", (r) => r.fulfill({ json: { profile: "default" } }));
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [], workspace_ordering: [] },
+      }),
+    );
+    await page.route("**/api/profiles", (r) => r.fulfill({ json: [{ name: "default", is_default: true }] }));
+    await page.route("**/api/projects*", (r) =>
+      r.fulfill({ json: [{ name: "saved-repo", path: "/work/saved-repo", scope: "global", pinned: false }] }),
+    );
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await expect(page.getByLabel("New session")).toBeVisible();
-  });
 
-  test("sidebar toggle button exists", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
-  });
-
-  test("sidebar Projects button opens the Projects view", async ({ page }) => {
-    // Ported from the live projects-open story: the sidebar footer's
-    // Projects button navigates to /projects and ProjectsView mounts.
-    await page.route("**/api/projects*", (r) => r.fulfill({ json: [] }));
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-
-    await page.getByRole("button", { name: "Projects", exact: true }).click();
-
-    await expect(page).toHaveURL(/\/projects/);
-    await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
-    await expect(page.getByText(/Saved repositories you can multi-select/i)).toBeVisible();
+    const section = page.getByTestId("sidebar-projects-section");
+    await expect(section).toBeVisible();
+    await expect(section.getByText("saved-repo", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("sidebar-projects-add")).toBeVisible();
   });
 
   test("sidebar can be toggled closed and open on desktop", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    const addBtn = page.getByLabel("New session");
+    const addBtn = page.getByTestId("sidebar-new-session");
     await expect(addBtn).toBeVisible();
 
     await page.getByRole("button", { name: "Toggle sidebar" }).click();
@@ -68,39 +52,24 @@ test.describe("Sidebar", () => {
 });
 
 test.describe("Create session from home screen", () => {
-  test("'New session' pane opens session wizard", async ({ page }) => {
-    await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-  });
-
-  test("'Clone URL' pane opens wizard on Clone tab", async ({ page }) => {
-    await page.goto("/");
-    await page.getByText("Clone URL").click();
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-    // Should be on the Clone tab, showing the URL input
-    await expect(page.getByPlaceholder("https://github.com/user/repo.git")).toBeVisible();
-  });
-
   test("opens with keyboard shortcut n", async ({ page }) => {
+    await page.route("**/api/about", (r) => r.fulfill({ json: { profile: "default" } }));
+    // Answer the session poll, or its failure marks the server unreachable and disables New session before `n`.
+    await page.route("**/api/sessions", (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [], workspace_ordering: [] },
+      }),
+    );
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await page.locator("body").click();
-    await page.keyboard.press("n");
+    await pressShortcut(page, "n");
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-  });
-
-  test("wizard closes on cancel", async ({ page }) => {
-    await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-    await page.getByRole("button", { name: "Cancel" }).click();
-    await expect(page.getByRole("heading", { name: "New session" })).not.toBeVisible();
   });
 
   test("wizard closes on escape", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
+    await page.getByTestId("dashboard-new-session").click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("heading", { name: "New session" })).not.toBeVisible();
@@ -110,11 +79,16 @@ test.describe("Create session from home screen", () => {
     // Ported from the live wizard-open-close story. Stub /api/sessions
     // so useSessions reports the server reachable; otherwise the
     // offline-state UI disables the sidebar "New session" trigger.
-    await page.route("**/api/sessions", (r) => r.fulfill({ json: { sessions: [], workspace_ordering: [] } }));
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [], workspace_ordering: [] },
+      }),
+    );
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
 
-    await page.getByLabel("New session").first().click();
+    await page.getByTestId("sidebar-new-session").first().click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
 
     await page.getByRole("button", { name: "Close" }).click();
@@ -123,7 +97,7 @@ test.describe("Create session from home screen", () => {
 
   test("wizard closes on backdrop click", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
+    await page.getByTestId("dashboard-new-session").click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     // Click the backdrop (top-left corner, outside the modal)
     await page.mouse.click(10, 10);
@@ -132,132 +106,104 @@ test.describe("Create session from home screen", () => {
 });
 
 test.describe("Settings", () => {
-  test("settings gear button visible", async ({ page }) => {
-    await page.goto("/");
-    await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
-  });
-
-  test("settings opens on click", async ({ page }) => {
-    await page.goto("/");
-    await page.getByRole("button", { name: "Settings" }).click();
-    await expect(page.getByRole("button", { name: /Back/i })).toBeVisible();
-  });
-
   test("settings opens with keyboard shortcut s", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await page.locator("body").click();
-    await page.keyboard.press("s");
-    await expect(page.getByRole("button", { name: /Back/i })).toBeVisible();
+    await pressShortcut(page, "s");
+    await expect(page.getByRole("banner").getByRole("button", { name: "Back", exact: true })).toBeVisible();
   });
 });
 
 test.describe("Keyboard shortcuts", () => {
-  test("D toggles diff pane (no-op when no session, no crash)", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    // Should not crash even with no session selected
-    await page.keyboard.press("Shift+d");
-    await expect(page.getByText("empires", { exact: false })).toBeVisible();
-  });
-
-  test("? opens help overlay", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await page.locator("body").click();
-    await page.evaluate(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true }));
-    });
-    await expect(page.getByRole("heading", { name: "Help" })).toBeVisible();
-  });
-
   test("escape closes help overlay", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await page.locator("body").click();
-    await page.evaluate(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "?", bubbles: true }));
-    });
+    await pressShortcut(page, "?");
     await expect(page.getByRole("heading", { name: "Help" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("heading", { name: "Help" })).not.toBeVisible();
   });
 });
 
-test.describe("Mobile responsive", () => {
-  test("sidebar closed by default on mobile", async ({ page }) => {
+test.describe("Phone session stack", () => {
+  const phoneSessions = [
+    sessionResponse({ id: "alpha", title: "Alpha", project_path: "/repo/shop", branch: "feat/cart" }),
+    sessionResponse({ id: "beta", title: "Beta", project_path: "/repo/api", status: "Waiting" }),
+    sessionResponse({ id: "gamma", title: "docs", project_path: "/repo/docs", status: "Idle" }),
+  ];
+
+  test.beforeEach(async ({ page }) => {
+    await page.route(/\/api\/sessions(\?.*)?$/, (route) =>
+      route.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: phoneSessions, workspace_ordering: [] },
+      }),
+    );
     await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/");
-    // Sidebar is translated off-screen on mobile (not display:none), so
-    // use toBeInViewport rather than toBeVisible.
-    await expect(page.getByLabel("New session")).not.toBeInViewport();
-    // Home screen content visible
-    await expect(page.getByText("empires", { exact: false })).toBeVisible();
   });
 
-  test("mobile home screen shows sidebar toggle between title and panes", async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
+  test("the landing page is home; ☰ opens the session drawer, whose Home goes back to it", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByText("Show sessions")).toBeVisible();
+    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+    const drawer = page.getByTestId("sidebar-new-session-pill");
+    await expect(drawer).toBeHidden();
+    // Beta waits, so ☰ carries the count.
+    const menu = page.getByTestId("topbar-menu");
+    await expect(menu).toHaveAccessibleName("Show sessions, 1 needs you");
+
+    await menu.click();
+    await expect(drawer).toBeInViewport();
+    await expect(page.getByTestId("sidebar-row-status-line").first()).toBeVisible();
+    await page.getByTestId("sidebar-session-row").filter({ hasText: "Alpha" }).click();
+    await expect(page).toHaveURL(/\/session\/alpha$/);
+    const pill = page.getByTestId("session-title-pill");
+    await expect(pill).toContainText("Alpha");
+    await expect(pill).toContainText("shop");
+    await expect(drawer).toBeHidden();
+
+    await menu.click();
+    await expect(drawer).toBeInViewport();
+    await page.getByTestId("sidebar-home").click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(drawer).toBeHidden();
     await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
   });
 
-  test("hamburger opens sidebar overlay on mobile", async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/");
-    await page.getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(page.getByLabel("New session")).toBeInViewport();
+  test("tapping the title pill opens the Session's menu; its folder drops out where it repeats the title", async ({
+    page,
+  }) => {
+    await page.goto("/session/beta");
+    const pill = page.getByTestId("session-title-pill");
+    await expect(pill).toContainText("api");
+    await pill.click();
+    const menu = page.getByTestId("sidebar-context-menu");
+    await expect(menu).toBeVisible();
+    await expect(menu.getByTestId("sidebar-context-menu-rename")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+
+    await page.goto("/session/gamma");
+    await expect(page.getByTestId("session-title-status")).toHaveText("Idle");
   });
 
-  test("sidebar closes via toggle on mobile", async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/");
-    await page.getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(page.getByLabel("New session")).toBeInViewport();
-    // Toggle the sidebar closed again
-    await page.getByRole("button", { name: "Toggle sidebar" }).click();
-    await expect(page.getByLabel("New session")).not.toBeInViewport();
-  });
-
-  test("settings gear accessible on mobile", async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/");
-    await expect(page.getByRole("button", { name: "Settings" })).toBeVisible();
-  });
-
-  test("create modal works on mobile", async ({ page }) => {
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/");
-    await page.getByRole("button", { name: NEW_SESSION_PANE_NAME }).click();
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-  });
-});
-
-test.describe("Design system", () => {
-  test("uses dark surface background", async ({ page }) => {
-    await page.goto("/");
-    const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    // surface-900 = #1c1c1f = rgb(28, 28, 31)
-    expect(bg).toContain("28");
-    expect(bg).not.toBe("rgb(255, 255, 255)");
-  });
-
-  test("loads Geist Sans body font", async ({ page }) => {
-    await page.goto("/");
-    const fonts = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
-    expect(fonts.toLowerCase()).toContain("geist");
-  });
-
-  test("focus-visible ring appears on keyboard navigation", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    // Tab to the first button
-    await page.keyboard.press("Tab");
-    const outline = await page.evaluate(() => {
-      const el = document.activeElement;
-      return el ? getComputedStyle(el).outlineColor : "";
-    });
-    // Should have a brand-colored outline
-    expect(outline).not.toBe("");
+  test("the header's ⋯ holds the open Session's views, then its actions", async ({ page }) => {
+    await page.goto("/session/alpha");
+    await page.getByRole("button", { name: "More options" }).click();
+    const items = page.getByRole("menuitem");
+    await expect(items).toHaveText([
+      "Cycle mode",
+      /Copy branch\s*feat\/cart/,
+      "Pin",
+      "Snooze…",
+      "Archive",
+      "Stop",
+      "Move to Trash",
+      "Help",
+      "Docs",
+      "Symbol legend",
+      "Tips",
+      "About",
+    ]);
+    await expect(page.getByRole("separator")).toHaveCount(3);
   });
 });

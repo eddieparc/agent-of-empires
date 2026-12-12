@@ -1,85 +1,149 @@
-//! Agent of Empires - Terminal session manager for AI coding agents
+//! Agent of Empires: terminal session manager for AI coding agents.
 
 use agent_of_empires::cli::{self, Cli, Commands};
 use agent_of_empires::logging::{self, LogConfig, ProcessContext, SubscriberTarget};
 use agent_of_empires::migrations;
 use agent_of_empires::tui;
 use anyhow::Result;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use clap_complete::generate;
+use std::io::{IsTerminal, Write};
 
-/// Did the user invoke `aoe serve`? Feature-gated because `Commands::Serve`
-/// only exists when the `serve` feature is on; in TUI-only builds we
-/// always return false so the tracing-init branch below compiles.
-#[cfg(feature = "serve")]
 fn is_serve_command(cli: &Cli) -> bool {
     matches!(cli.command, Some(Commands::Serve(_)))
 }
 
-#[cfg(not(feature = "serve"))]
-fn is_serve_command(_cli: &Cli) -> bool {
-    false
+/// Seed CityHall before constructing the runtime.
+fn seed_cityhall_env(cli: &Cli) {
+    if let Some(Commands::Serve(args)) = &cli.command {
+        if args.cityhall {
+            // SAFETY: main calls this before any runtime or background work starts.
+            unsafe {
+                std::env::set_var("AOE_CITYHALL_MODE", "1");
+            }
+        }
+    }
 }
 
-/// Did the parent `aoe serve --daemon` spawn this process as the detached
-/// child? Set by `start_daemon()` via the hidden `--daemon-child` flag.
-/// Drives sink resolution: child's stdout/stderr are redirected to the
-/// configured log file, so tracing must also write there (a Stdout sink
-/// would land bytes in the same file via the OS redirect, but mixing two
-/// writers on the same fd hurts ordering, and the configured-sink path
-/// is what the TUI dialog and `aoe logs` tail).
-#[cfg(feature = "serve")]
+/// Hot-path, app-data-free and log-reading commands never open the log file
+/// on their own; `AOE_LOG_LEVEL` still can.
+fn skips_cli_sink(cli: &Cli) -> bool {
+    matches!(
+        cli.command,
+        Some(Commands::Completion { .. })
+            | Some(Commands::Init(_))
+            | Some(Commands::ExtractSessionId(_))
+            | Some(Commands::Tmux { .. })
+            | Some(Commands::Logs(_))
+    )
+}
+
+/// The child's stdio is redirected to the log file, so tracing writes there too.
 fn is_serve_daemon_child(cli: &Cli) -> bool {
     matches!(cli.command, Some(Commands::Serve(ref args)) if args.daemon_child)
 }
 
-#[cfg(not(feature = "serve"))]
-fn is_serve_daemon_child(_cli: &Cli) -> bool {
-    false
+/// Reject disabled Web starts while keeping lifecycle controls available.
+fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
+    if !cli::graft::serve_start_blocked(cli, true) {
+        return None;
+    }
+    let config = agent_of_empires::session::Config::load_or_warn();
+    cli::graft::serve_start_blocked(cli, cli::graft::web_disabled(&config)).then(|| {
+        Cli::command().error(
+            clap::error::ErrorKind::InvalidSubcommand,
+            "unrecognized subcommand 'serve'",
+        )
+    })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> Result<()> {
+    agent_of_empires::build_info::build_version();
+    let mut args = std::env::args();
+    let _ = args.next();
+    let helper = args.next();
+    if helper.as_deref() == Some("__frozen-env") {
+        return agent_of_empires::process::exec_frozen_environment();
+    }
+    if helper.as_deref() == Some("__opencode-yolo") {
+        return agent_of_empires::process::exec_post_login_opencode_yolo();
+    }
+    let mut a = args;
+    if helper.as_deref() == Some("__vt-pipe") {
+        let sock = a.next().unwrap_or_default();
+        return agent_of_empires::tui::run_vt_pipe(&sock).map_err(Into::into);
+    }
 
-    // If the user passed --daemon-url, mirror the value into the env
-    // var so the acp::client::discovery layer (used by both the
-    // remote TUI home and the `aoe acp *` verbs) picks it up
-    // through the same code path the env-only path uses. This avoids a
-    // second "is the flag set?" check in every callsite.
-    if let Some(url) = &cli.daemon_url {
-        // SAFETY: single-threaded at this point — we haven't entered
-        // the tokio runtime's worker pool yet (the runtime is owned by
-        // the `#[tokio::main]` wrapper that called us, and clap's
-        // parsing was synchronous).
-        unsafe {
-            std::env::set_var("AOE_DAEMON_URL", url);
+    // Hidden smart-rename helper bypasses clap.
+    {
+        if helper.as_deref() == Some("__smart-rename") {
+            let mut next = a.next();
+            let force = next.as_deref() == Some("--force");
+            if force {
+                next = a.next();
+            }
+            let profile = next.unwrap_or_default();
+            let session_id = a.next().unwrap_or_default();
+            let _ = tokio::runtime::Runtime::new()?.block_on(
+                agent_of_empires::session::smart_rename::run_smart_rename_now(
+                    &profile,
+                    &session_id,
+                    force,
+                ),
+            );
+            return Ok(());
         }
     }
 
-    // Detect drift between release-build state and dev-build state BEFORE
-    // anything below calls `get_app_dir()` (which would auto-create the dev
-    // dir and silently flip the trigger condition for the rest of this
-    // process). Compiled away in release builds.
+    // Only a parse failure loads the plugin registry to graft plugin commands.
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(_) => {
+            let matches = cli::graft::augmented_command().get_matches();
+            match Cli::from_arg_matches(&matches) {
+                Ok(cli) => cli,
+                Err(_) => return cli::graft::dispatch_plugin_command(&matches),
+            }
+        }
+    };
+
+    cli.command = cli.command.map(Commands::resolve_daemon_alias);
+    if let Some(Commands::PrimeRunner(args)) = cli.command {
+        return tokio::runtime::Runtime::new()?
+            .block_on(agent_of_empires::process::prime::run(args));
+    }
+    let read_source = cli::runtime_read::read_request_source(&cli);
+    if let Some(err) = serve_unavailable_error(&cli) {
+        err.exit();
+    }
+    if let Some(url) = &cli.daemon_url {
+        // SAFETY: no runtime or background work has started.
+        unsafe { agent_of_empires::acp::client::discovery::export_daemon_url(url) };
+    }
+    agent_of_empires::acp::client::daemon_manager::set_autostart_disabled(cli.no_autostart);
+    seed_cityhall_env(&cli);
+    tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
+}
+
+async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource) -> Result<()> {
+    if cli.profile.is_none() {
+        if let Some(profile) = read_source.env_profile.as_deref() {
+            match profile.to_str() {
+                Some(profile) => cli.profile = Some(profile.to_string()),
+                None => Cli::command()
+                    .error(
+                        clap::error::ErrorKind::InvalidValue,
+                        "AGENT_OF_EMPIRES_PROFILE must be valid UTF-8",
+                    )
+                    .exit(),
+            }
+        }
+    }
+
+    // Before anything calls `get_app_dir()`, which would create the dev dir.
     let debug_namespace_drift = agent_of_empires::session::debug_namespace_drift();
 
-    // Lazy holder for the loaded config. Populated by the logging-init block
-    // when it needs the `[logging]` section, and reused by the session-id
-    // poller seed below the early-return command dispatch. Staying lazy here
-    // means commands that don't need app data (`aoe completion`,
-    // `aoe init`, `aoe agents`, `aoe uninstall`, `aoe update`, …) never
-    // call `get_app_dir()` as a side effect. `config_load_attempted` lets
-    // the seed block skip a redundant load (and a redundant error warning)
-    // when the logging block already tried.
-    let mut loaded_config: Option<agent_of_empires::session::Config> = None;
-    let mut config_load_attempted = false;
-
     let mut debug_log_warning: Option<String> = None;
-    // Subscriber installation. One resolver picks the sink based on
-    // `ProcessContext` + `[logging]` config (see `logging::resolve_sink`).
-    // Filter precedence: env (AOE_LOG_LEVEL / AGENT_OF_EMPIRES_DEBUG /
-    // overlay vars) > `[logging]` config > info baseline. See
-    // `docs/development/logging.md` for the sink and filter matrix.
     let env_cfg = LogConfig::from_env();
     let env_filter = env_cfg.filter_string();
     let is_serve = is_serve_command(&cli);
@@ -96,14 +160,19 @@ async fn main() -> Result<()> {
         ProcessContext::OneShotCli
     };
 
-    // One-shot CLI without an env override gets no subscriber: short-lived,
-    // not worth the overhead. Opt in via `AOE_LOG_LEVEL=...`.
+    // `should_init` also decides which config warnings stay on stderr (see `run`).
     let should_init = matches!(
         ctx,
         ProcessContext::Tui | ProcessContext::ServeForeground | ProcessContext::ServeDaemonChild
     ) || env_filter.is_some();
+    // One-shot commands log to the file too, but never create the app dir
+    // (`aoe completion`, `aoe init` on read-only installs).
+    let init_sink = should_init
+        || (ctx == ProcessContext::OneShotCli
+            && !skips_cli_sink(&cli)
+            && agent_of_empires::session::app_dir_exists());
 
-    let (init, log_path_for_msg) = if should_init {
+    let (init, log_path_for_msg) = if init_sink {
         let filter = env_filter
             .clone()
             .or_else(logging::load_persisted_filter)
@@ -111,14 +180,13 @@ async fn main() -> Result<()> {
 
         match agent_of_empires::session::get_app_dir() {
             Ok(app_dir) => {
-                loaded_config = match agent_of_empires::session::load_config() {
+                let loaded_config = match agent_of_empires::session::load_config() {
                     Ok(opt) => opt,
                     Err(e) => {
                         eprintln!("warning: could not load config, using built-in defaults: {e}");
                         None
                     }
                 };
-                config_load_attempted = true;
                 let log_cfg = loaded_config
                     .as_ref()
                     .map(|c| c.logging.clone())
@@ -128,11 +196,6 @@ async fn main() -> Result<()> {
                     SubscriberTarget::File(p, _) => Some(p.clone()),
                     SubscriberTarget::Stdout => None,
                 };
-                // Only the serve daemon multiplexes many sessions, so it is
-                // the one process that tees session-scoped tracing into each
-                // session's acp-workers/<id>.log (#1864). The acp module is
-                // serve-gated, so the tee only exists in serve builds.
-                #[cfg(feature = "serve")]
                 let session_tee = if matches!(
                     ctx,
                     ProcessContext::ServeForeground | ProcessContext::ServeDaemonChild
@@ -141,16 +204,14 @@ async fn main() -> Result<()> {
                 } else {
                     None
                 };
-                #[cfg(not(feature = "serve"))]
-                let session_tee: Option<logging::TeeLayer> = None;
                 let res = logging::init_subscriber_with_options(
                     resolution.target,
                     filter,
                     log_cfg.show_spans,
                     session_tee,
+                    ctx != ProcessContext::OneShotCli,
                 );
                 if let Some(w) = resolution.warning {
-                    // Emit through the subscriber that just came up.
                     tracing::warn!(target: "log.runtime", "{}", w);
                 }
                 (res, path_for_msg)
@@ -194,10 +255,73 @@ async fn main() -> Result<()> {
         tracing::info!(target: "log.runtime", "Debug logging at {} to {}", lvl.as_str(), path.display());
     }
 
-    // CLI invocations get the dev-namespace drift warning on stderr right
-    // away. TUI mode handles it via the existing startup-warning popup
-    // pipeline below — we don't print here for TUI because ratatui's
-    // alt-screen would clobber the message.
+    // `{e:#}` keeps the cause chain on one line for the line-oriented sink. The detached
+    // daemon child skips `eprintln!` because its stderr already goes to the log.
+    let exit = match run(
+        cli,
+        is_daemon_child,
+        should_init,
+        debug_namespace_drift,
+        debug_log_warning,
+        read_source,
+    )
+    .await
+    {
+        Ok(exit) => exit,
+        Err(e) => {
+            if let Some(cli::Exit(code)) = e.downcast_ref::<cli::Exit>() {
+                std::process::exit(*code);
+            }
+            tracing::error!(target: "log.runtime", "fatal: {e:#}");
+            if !is_daemon_child {
+                eprintln!("Error: {e:#}");
+            }
+            std::process::exit(1);
+        }
+    };
+    // The one exit a served read takes, once the preflight has run. Every
+    // other command exits from inside its own handler.
+    if exit != 0 {
+        std::process::exit(exit);
+    }
+
+    Ok(())
+}
+
+/// Print a served read's answer and name the exit code to leave with. Writing
+/// the streams before returning is what lets `run` finish the shared
+/// post-command steps first, so the daemon's bytes and the CLI's own warnings
+/// reach the user in the order they are read.
+fn emit_read_outcome(outcome: cli::runtime_read::ReadOutcome) -> i32 {
+    if let Some(stdout) = outcome.stdout {
+        if std::io::stdout()
+            .lock()
+            .write_all(stdout.as_bytes())
+            .and_then(|()| std::io::stdout().lock().flush())
+            .is_err()
+        {
+            eprint!(
+                "{}",
+                cli::runtime_read::read_sentence(cli::runtime_read::RENDERER_INTERNAL)
+            );
+            return 1;
+        }
+    }
+    if let Some(stderr) = outcome.stderr {
+        let _ = std::io::stderr().lock().write_all(stderr.as_bytes());
+    }
+    outcome.exit
+}
+
+/// Run preflight and dispatch, preserving the runtime read's exit status.
+async fn run(
+    mut cli: Cli,
+    is_daemon_child: bool,
+    should_init: bool,
+    debug_namespace_drift: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    debug_log_warning: Option<String>,
+    read_source: cli::runtime_read::ReadRequestSource,
+) -> Result<i32> {
     if cli.command.is_some() {
         if let Some((release, dev)) = debug_namespace_drift.as_ref() {
             eprintln!(
@@ -207,44 +331,50 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Record which CLI subcommand ran for opt-in telemetry, before dispatch so
-    // early-returning commands (e.g. `aoe update`, `aoe telemetry`) are counted
-    // too. A true no-op unless the install is opted in: `track_cli_command`
-    // gates on a non-creating app-dir check first, so app-data-free commands
-    // (`aoe completion`, `aoe init`, ...) never materialize the app dir and keep
-    // working in read-only / sandboxed (Nix) environments. Skipped for the
-    // detached `--daemon-child` re-exec so `aoe serve --daemon` counts the
-    // user's invocation once, not the machinery fork. The once-per-day flush is
-    // bounded so a dead endpoint can never hang the command.
+    // Settings and MCP commands must resolve migrated configuration.
+    let command_name = cli.command.as_ref().and_then(cli::command_name);
+    if matches!(
+        cli.command,
+        Some(Commands::Settings { .. }) | Some(Commands::Mcp { .. })
+    ) {
+        run_startup_migrations(command_name, is_daemon_child, None).await?;
+    }
+
+    // Skipped for the detached daemon child so a background `aoe serve` counts once.
     if !is_daemon_child {
-        if let Some(name) = cli.command.as_ref().and_then(cli::command_name) {
+        if let Some(name) = command_name {
             agent_of_empires::telemetry::track_cli_command(name).await;
         }
     }
 
-    // Handle commands that don't need app data or migrations.
-    // These work in read-only/sandboxed environments (e.g. Nix builds).
+    // No app data or migrations needed; these work in read-only environments such as Nix builds.
     match cli.command {
         Some(Commands::Completion { shell }) => {
             generate(shell, &mut Cli::command(), "aoe", &mut std::io::stdout());
-            return Ok(());
+            return Ok(0);
         }
-        Some(Commands::Init(args)) => return cli::init::run(args).await,
-        Some(Commands::ExtractSessionId(args)) => return cli::extract_session_id::run(args).await,
+        Some(Commands::Init(args)) => return exit_zero(cli::init::run(args).await),
+        Some(Commands::ExtractSessionId(args)) => {
+            return exit_zero(cli::extract_session_id::run(args).await)
+        }
         Some(Commands::Tmux { command }) => {
             use cli::tmux::TmuxCommands;
-            return match command {
+            return exit_zero(match command {
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
-            };
+            });
         }
-        Some(Commands::Agents) => return cli::agents::run(),
-        Some(Commands::Logs(args)) => return cli::logs::run(args).await,
-        #[cfg(feature = "serve")]
-        Some(Commands::LogLevel(args)) => return cli::log_level::run(args).await,
-        Some(Commands::Sounds { command }) => return cli::sounds::run(command).await,
+        Some(Commands::Agents { command }) => {
+            return exit_zero(match command {
+                None => cli::agents::run(),
+                Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
+            })
+        }
+        Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
+        Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
+        Some(Commands::Sounds { command }) => return exit_zero(cli::sounds::run(command).await),
         Some(Commands::Theme { command }) => {
             use cli::theme::ThemeCommands;
-            return match command {
+            return exit_zero(match command {
                 ThemeCommands::List => {
                     cli::theme::run_list();
                     Ok(())
@@ -253,79 +383,123 @@ async fn main() -> Result<()> {
                     cli::theme::run_export(&name, output.as_deref())
                 }
                 ThemeCommands::Dir => cli::theme::run_dir(),
-            };
+            });
         }
-        Some(Commands::Telemetry { command }) => return cli::telemetry::run(command),
+        Some(Commands::Settings { command }) => return exit_zero(cli::settings::run(command)),
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
-            return cli::mcp::run(&profile, command).await;
+            let explicit = read_source.explicit_profile.is_some();
+            return exit_zero(cli::mcp::run(&profile, explicit, command).await);
         }
-        Some(Commands::Uninstall(args)) => return cli::uninstall::run(args).await,
-        Some(Commands::Update(args)) => return cli::update::run(args).await,
+        // Reads need no app data; writes go through the Daemon, which needs migrated data.
+        Some(Commands::Skill { command }) if !command.writes() => {
+            return exit_zero(cli::skill::run(command).await)
+        }
+        Some(Commands::Uninstall(args)) => return exit_zero(cli::uninstall::run(args).await),
+        Some(Commands::Update(args)) => return exit_zero(cli::update::run(args).await),
+        Some(Commands::Migrate(args)) => return exit_zero(cli::migrate::run(&args).await),
+
+        Some(Commands::Add(args)) => {
+            let profile = cli.profile.as_deref().unwrap_or_default();
+            return exit_zero(cli::add::run(profile, *args).await);
+        }
+        Some(Commands::Group {
+            command: command @ cli::group::GroupCommands::Move(_),
+        }) => {
+            return exit_zero(
+                cli::group::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
+        Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Session {
+            command:
+                command @ (cli::session::SessionCommands::Pin(_)
+                | cli::session::SessionCommands::Unpin(_)
+                | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::SetWorktreeName(_)
+                | cli::session::SessionCommands::Stop(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
+        }
+        Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
+        // Before the startup lock and migrations: see `cli::serve::run_control`.
+        Some(Commands::Serve(ref args)) => {
+            if let Some(result) = cli::serve::run_control(args).await {
+                return exit_zero(result);
+            }
+        }
         _ => {}
     }
 
     let profile_explicit = cli.profile.is_some();
     let profile = cli.profile.unwrap_or_default();
 
-    // Seed the session-id poller cap from persisted config. Reached only
-    // for commands that may spawn sessions (early-return commands above
-    // have already exited). Reuses the config loaded by the logging-init
-    // block when available; otherwise loads now. Skips a redundant load
-    // (and a redundant warning) when the logging block already attempted.
-    let cap_config = if let Some(cfg) = loaded_config.take() {
-        Some(cfg)
-    } else if config_load_attempted {
-        None
-    } else {
-        match agent_of_empires::session::load_config() {
-            Ok(opt) => opt,
-            Err(e) => {
-                eprintln!(
-                    "warning: could not load config to seed session-id poller cap, \
-                     using built-in default of {}: {e}",
-                    agent_of_empires::session::poller::DEFAULT_SESSION_ID_POLLER_MAX_THREADS,
-                );
-                None
-            }
+    let serve_lock = match &mut cli.command {
+        Some(Commands::Serve(args)) => {
+            args.take_cli_secrets()?;
+            cli::serve::lock_for_startup(&profile, args, true).await?
         }
+        _ => None,
     };
-    if let Some(cfg) = cap_config {
-        agent_of_empires::session::poller::set_session_id_poller_max_threads(
-            cfg.session.session_id_poller_max_threads,
+
+    if cli.command.is_some() {
+        run_startup_migrations(command_name, is_daemon_child, serve_lock.as_ref()).await?;
+        agent_of_empires::session::poller::configure_session_id_poller_max_threads(
+            agent_of_empires::session::poller::configured_session_id_poller_max_threads(&profile),
         );
     }
 
-    // TUI mode handles migrations with a spinner; CLI runs them silently
-    if cli.command.is_some() {
-        migrations::run_migrations()?;
+    // Unknown keys are only reported here; parse failures only when no subscriber is up.
+    // Hidden machine-spawned subcommands never print into a worker's redirected stderr.
+    if command_name.is_some() {
+        let warning = if should_init {
+            agent_of_empires::session::collect_startup_ignored_key_warnings(&profile)
+        } else {
+            agent_of_empires::session::collect_startup_config_warnings(&profile)
+        };
+        if let Some(w) = warning {
+            eprintln!("{w}");
+        }
+    }
+    // Shared bootstrap requires the normal preflight migrations to finish first.
+    if let Some(command) = cli::runtime_read::classify(cli.command.as_ref()) {
+        let outcome = cli::runtime_read::run(command, &read_source).await;
+        return Ok(emit_read_outcome(outcome));
     }
 
     let result = match cli.command {
-        Some(Commands::Add(args)) => cli::add::run(&profile, *args).await,
-        Some(Commands::List(args)) => cli::list::run(&profile, args).await,
+        Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args).await,
         Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
-        Some(Commands::Status(args)) => cli::status::run(&profile, args).await,
+        Some(Commands::Suggest(args)) => {
+            cli::suggest::run(args, profile_explicit.then_some(profile.as_str())).await
+        }
+        Some(Commands::Killall(args)) => cli::killall::run(args).await,
         Some(Commands::Session { command }) => cli::session::run(&profile, command).await,
         Some(Commands::Group { command }) => cli::group::run(&profile, command).await,
-        Some(Commands::Profile { command }) => cli::profile::run(command).await,
+        Some(Commands::Plugin { command }) => cli::plugin::run(command).await,
+        Some(Commands::Profile { command }) => cli::profile::run(&profile, command).await,
         Some(Commands::Project { command }) => {
             cli::project::run(&profile, profile_explicit, command).await
         }
         Some(Commands::Worktree { command }) => cli::worktree::run(&profile, command).await,
-        #[cfg(feature = "serve")]
-        Some(Commands::Serve(args)) => cli::serve::run(&profile, args).await,
-        #[cfg(feature = "serve")]
+        Some(Commands::Skill { command }) => cli::skill::run(command).await,
+        Some(Commands::Cityhall { command }) => cli::cityhall::run(command).await,
+        Some(Commands::Telemetry { command }) => {
+            return exit_zero(cli::telemetry::run(command).await)
+        }
+        Some(Commands::Serve(args)) => cli::serve::run(&profile, args, serve_lock).await,
         Some(Commands::Url(args)) => cli::url::run(args),
-        #[cfg(feature = "serve")]
+        Some(Commands::Sandbox { command }) => cli::sandbox::run(&profile, command).await,
+        // Runs after migrations, which run for every command: `approve` writes
+        // state.toml, and on a pre-v021 install v021 strips [app_state] from
+        // config.toml without copying it, dropping every other key.
+        Some(Commands::Hooks { command }) => cli::hooks::run(&profile, command),
         Some(Commands::Acp { command }) => cli::acp::run(command).await,
-        #[cfg(feature = "serve")]
-        Some(Commands::AcpRunner(args)) => agent_of_empires::acp::runner::run(*args).await,
+        Some(Commands::AcpRunner(args)) => agent_of_empires::process::runner::run(*args).await,
         None => {
-            // Fold the drift notice into the existing startup-warning channel
-            // so the TUI surfaces both (debug-log + drift, if both fire) in a
-            // single modal instead of stacking two dialogs.
             let drift_msg = debug_namespace_drift.as_ref().map(|(release, dev)| {
                 agent_of_empires::session::format_debug_namespace_warning(release, dev)
             });
@@ -337,8 +511,38 @@ async fn main() -> Result<()> {
             };
             tui::run(&profile, combined).await
         }
-        _ => unreachable!(),
+        _ => anyhow::bail!("internal error: runtime read reached local dispatch"),
     };
+    exit_zero(result)
+}
 
-    result
+/// Advance the schema, or verify it where migrating is the parent's job.
+///
+/// `is_daemon_child` is the detached background `aoe serve` child: the parent
+/// already ran the migrations and is holding the daemon lifecycle transaction
+/// that this child is about to receive. A migration running here would race
+/// the parent on `.schema_version` and, for the one that writes the launch
+/// record, wait on the very lock the parent holds. Verify the schema instead
+/// of migrating, and fail closed.
+async fn run_startup_migrations(
+    command_name: Option<&str>,
+    is_daemon_child: bool,
+    startup: Option<&cli::serve::ServeStartup>,
+) -> Result<()> {
+    if is_daemon_child {
+        return migrations::assert_schema_current();
+    }
+    let reporter = command_name.is_some().then(cli::migrate::stderr_reporter);
+    match startup {
+        Some(startup) => startup.run_migrations(reporter),
+        None => {
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            cli::migrate::run_offering_restart(reporter, interactive).await
+        }
+    }
+}
+/// Every command above exits from inside its own handler, so completing one
+/// leaves the process with the ordinary success code.
+fn exit_zero(result: Result<()>) -> Result<i32> {
+    result.map(|()| 0)
 }

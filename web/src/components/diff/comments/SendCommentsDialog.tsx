@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Tooltip } from "../../Tooltip";
 import { CommentMarkdown } from "./CommentMarkdown";
 import { buildCommentsMarkdown, buildDiffCommentsPrompt } from "./buildPrompt";
 import type { DiffComment } from "./types";
 import { reportTelemetrySeen } from "../../../lib/api";
+import { hasFinePointer } from "../../../lib/platform";
+import { BUTTON_PRIMARY, INPUT } from "../../../lib/surfaces";
+import { CancelButton, CloseButton, Dialog } from "../../Dialog";
+import { FIELD_LABEL } from "../../../lib/surfaces";
+
+const LABEL = `${FIELD_LABEL} !mb-1`;
+const TEXTAREA = `${INPUT} font-mono resize-y`;
 
 interface Props {
   sessionId: string;
+  delivery: "structured" | "terminal";
   comments: DiffComment[];
   isMultiRepo: boolean;
-  /** Same gate as the banner Send button. Reflects
-   *  `structured_view && acp_worker_state === "running"`. False
-   *  disables the Send button so prompts don't sink when the worker
-   *  isn't ready. */
+  /** False when the session cannot accept a diff-comment prompt. */
   sendEnabled: boolean;
-  sendDisabledReason?: string;
+  /** Cause plus remedy. */
+  sendDisabledReason: string;
   introDraft: string;
   outroDraft: string;
   clearAfterSend: boolean;
@@ -24,13 +31,10 @@ interface Props {
   onSent: () => void;
 }
 
-/** Three-piece compose dialog: editable intro textarea, read-only
- *  preview of the assembled comments markdown, editable outro
- *  textarea. The final prompt is composed at send time so the user's
- *  intro/outro edits don't fall out of sync if comments change
- *  underneath. */
+/** Intro, read-only comments preview, and outro; the prompt is built at send time. */
 export function SendCommentsDialog({
   sessionId,
+  delivery,
   comments,
   isMultiRepo,
   sendEnabled,
@@ -57,6 +61,17 @@ export function SendCommentsDialog({
 
   const preview = useMemo(() => buildCommentsMarkdown(comments, { isMultiRepo }), [comments, isMultiRepo]);
 
+  const sendBlocked = busy || comments.length === 0 || !sendEnabled;
+  // One tooltip covers every disabled reason so it never explains the wrong one.
+  const sendTooltip = !sendEnabled
+    ? sendDisabledReason
+    : comments.length === 0
+      ? "Add at least one diff comment to send."
+      : busy
+        ? "Sending your comments to the agent..."
+        : "Send comments to agent";
+
+  /** Sends the assembled prompt through the selected session transport; failures keep the draft editable. */
   const send = useCallback(async () => {
     if (busy || comments.length === 0 || !sendEnabled) return;
     setBusy(true);
@@ -65,20 +80,34 @@ export function SendCommentsDialog({
       isMultiRepo,
     });
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/prompt/diff-comments`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(built),
-      });
+      const res = await fetch(
+        delivery === "structured"
+          ? `/api/sessions/${encodeURIComponent(sessionId)}/acp/prompt/diff-comments`
+          : `/api/sessions/${encodeURIComponent(sessionId)}/send`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(delivery === "structured" ? built : { message: built.assembledMarkdown }),
+        },
+      );
       if (!res.ok) {
-        const text = (await res.text().catch(() => "")).slice(0, 500);
+        const text = await res.text().catch(() => "");
+        let message: unknown;
+        try {
+          message = JSON.parse(text)?.message;
+        } catch {
+          // Plain-text body: fall through to the status line.
+        }
         if (mountedRef.current) {
-          setError(`Failed to send (${res.status}). ${text}`.trim());
+          setError(
+            typeof message === "string" && message
+              ? message
+              : `Failed to send (${res.status}). ${text.slice(0, 500)}`.trim(),
+          );
         }
         return;
       }
-      // Count each successful diff-comments send (a low-frequency action, so a
-      // count is more useful than a boolean). Only on a confirmed 2xx.
+      // Counted only on a confirmed 2xx.
       reportTelemetrySeen("diff_comments");
       onSent();
     } catch (e) {
@@ -91,11 +120,9 @@ export function SendCommentsDialog({
         setBusy(false);
       }
     }
-  }, [busy, comments, introDraft, outroDraft, isMultiRepo, sendEnabled, sessionId, onSent]);
+  }, [busy, comments, introDraft, outroDraft, isMultiRepo, sendEnabled, sessionId, delivery, onSent]);
 
-  // Trap Esc/Cmd+Enter at the document level so editing in the textareas
-  // doesn't intercept the dialog hotkeys. Esc is blocked while a send
-  // is in flight so the user doesn't dismiss a request mid-flight.
+  // Document-level so textareas do not swallow the hotkeys; Esc is ignored mid-send.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -112,93 +139,86 @@ export function SendCommentsDialog({
   }, [busy, onClose, send]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="bg-surface-900 border border-surface-700 rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col">
-        <div className="px-4 py-3 border-b border-surface-700/60 flex items-center gap-2">
-          <h2 className="text-sm font-semibold text-text-primary">Send diff comments</h2>
-          <span className="text-[11px] text-text-dim">
+    <Dialog
+      id="send-comments"
+      title="Send diff comments"
+      describedBy={false}
+      panelClassName="md:w-[42rem] md:max-h-[90vh]"
+      bodyClassName="space-y-3"
+      onDismiss={onClose}
+      dismissOn="mousedown"
+      headerEnd={
+        <>
+          <span className="shrink-0 text-[13px] md:text-meta text-text-dim">
             {comments.length} comment{comments.length === 1 ? "" : "s"}
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="ml-auto text-text-dim hover:text-text-secondary cursor-pointer"
-          >
-            ×
-          </button>
-        </div>
-        <div className="flex-1 overflow-auto px-4 py-3 space-y-3">
-          <section>
-            <label className="block text-[11px] text-text-dim mb-1">Intro (optional)</label>
-            <textarea
-              value={introDraft}
-              onChange={(e) => onChangeIntro(e.target.value)}
-              placeholder="Anything you want to say before the comments..."
-              rows={2}
-              className="w-full bg-surface-950 border border-surface-700 rounded px-2 py-1.5 text-[12px] font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none resize-y"
-            />
-          </section>
-
-          <section>
-            <div className="text-[11px] text-text-dim mb-1">Comments preview (auto-generated, read-only)</div>
-            <div className="border border-surface-700/60 rounded p-3 bg-surface-950 max-h-72 overflow-auto text-[13px]">
-              {preview ? (
-                <CommentMarkdown text={preview} />
-              ) : (
-                <span className="text-text-dim italic">No comments.</span>
-              )}
-            </div>
-          </section>
-
-          <section>
-            <label className="block text-[11px] text-text-dim mb-1">Outro</label>
-            <textarea
-              value={outroDraft}
-              onChange={(e) => onChangeOutro(e.target.value)}
-              placeholder="Please address these comments."
-              rows={2}
-              className="w-full bg-surface-950 border border-surface-700 rounded px-2 py-1.5 text-[12px] font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none resize-y"
-            />
-          </section>
-
-          {error && <div className="text-[12px] text-status-error bg-status-error/10 rounded p-2">{error}</div>}
-        </div>
-        <div className="px-4 py-3 border-t border-surface-700/60 flex items-center gap-3">
-          <label className="flex items-center gap-1.5 text-[11px] text-text-dim cursor-pointer">
+          <CloseButton onClick={onClose} />
+        </>
+      }
+      footer={
+        <>
+          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-meta text-text-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={clearAfterSend}
               onChange={(e) => onChangeClearAfterSend(e.target.checked)}
-              className="cursor-pointer"
+              className="cursor-pointer accent-brand-600"
             />
             Clear comments after sending
           </label>
-          <div className="ml-auto flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="text-[12px] px-3 py-1.5 rounded text-text-dim hover:text-text-secondary hover:bg-surface-800 cursor-pointer transition-colors"
-            >
-              Cancel
-            </button>
+          <CancelButton onClick={onClose} />
+          {/* Tooltip + `aria-disabled` rather than `title` + `disabled`: neither a `title` nor a focus ring
+              shows on a natively disabled button. `send()` re-checks every condition itself. */}
+          <Tooltip text={sendTooltip} multiline>
             <button
               type="button"
               onClick={() => void send()}
-              disabled={busy || comments.length === 0 || !sendEnabled}
-              title={sendEnabled ? undefined : sendDisabledReason}
-              className="text-[12px] px-3 py-1.5 rounded bg-brand-600 text-white hover:bg-brand-500 disabled:bg-surface-700 disabled:text-text-dim disabled:cursor-not-allowed cursor-pointer transition-colors"
+              aria-disabled={sendBlocked}
+              className={`${BUTTON_PRIMARY} ${sendBlocked ? "opacity-40 !cursor-not-allowed" : ""}`}
             >
               {busy ? "Sending..." : "Send"}
             </button>
-          </div>
+          </Tooltip>
+        </>
+      }
+    >
+      <section>
+        <label className={LABEL}>Intro (optional)</label>
+        <textarea
+          autoFocus={hasFinePointer()}
+          value={introDraft}
+          onChange={(e) => onChangeIntro(e.target.value)}
+          placeholder="Anything you want to say before the comments..."
+          rows={2}
+          className={TEXTAREA}
+        />
+      </section>
+
+      <section>
+        <div className={LABEL}>Comments preview (auto-generated, read-only)</div>
+        <div className="border border-surface-700/60 rounded-lg p-3 bg-surface-950 max-h-72 overflow-auto text-[13px] md:text-body">
+          {preview ? (
+            <CommentMarkdown text={preview} />
+          ) : (
+            <span className="text-text-secondary italic">No comments.</span>
+          )}
         </div>
-      </div>
-    </div>
+      </section>
+
+      <section>
+        <label className={LABEL}>Outro</label>
+        <textarea
+          value={outroDraft}
+          onChange={(e) => onChangeOutro(e.target.value)}
+          placeholder="Please address these comments."
+          rows={2}
+          className={TEXTAREA}
+        />
+      </section>
+
+      {error && (
+        <div className="text-[13px] md:text-body text-status-error bg-status-error/10 rounded-lg p-3">{error}</div>
+      )}
+    </Dialog>
   );
 }

@@ -1,145 +1,156 @@
-# Contributing to aoe
+# Contributing to AoE
 
-Thanks for your interest in contributing to aoe (Agent of Empires)! This document provides guidelines for contributing to the project.
+Search existing [issues](../../issues) and [pull requests](../../pulls) before
+starting. Discuss significant features or architecture changes in an issue.
+All contributions follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Before You Start
+## Contribution scope
 
-- Search existing [issues](../../issues) and [pull requests](../../pulls) to avoid duplicates
-- For significant changes (new features, architectural modifications), please open an issue first to discuss the approach
-- Read the [Code of Conduct](CODE_OF_CONDUCT.md)
+AoE favors a simple, focused core. Explain how a feature fits existing workflows
+and justifies added interface, configuration, and maintenance complexity, not just
+a small diff. Maintainers decide fit; discussion can change that judgment, but
+these guidelines do not guarantee acceptance.
 
-## Development Setup
+- Keep initial feature suggestions brief: explain the user problem, existing
+  workflow's limits, and proposed change. Read and edit your submission yourself,
+  including AI-generated text; respect maintainer reading time.
+- Check assignees and active PRs to avoid duplicate work. Agree on significant
+  designs, acceptance criteria, and non-goals before implementation; an issue
+  alone is not approval. Follow the latest agreed scope or ask to revisit it.
+- Fix the responsible layer, respect user configuration, and keep approved
+  opt-in behavior opt-in. Reuse existing sources of truth; justify new dependencies
+  and explain which build paths need them.
+- Keep unrelated improvements separate. Provide reproducible evidence and show
+  changed behavior working, following the [testing guidance](AGENTS.md).
 
-### Prerequisites
+## Setup
 
-- **Rust**: Install via [rustup](https://rustup.rs/)
-- **tmux**: Required for running the application (`brew install tmux` on macOS, `apt install tmux` on Ubuntu)
-- **Git**: For version control
-- **Node.js + npm** (optional): Only needed for the web dashboard feature (`cargo build --features serve`). Not required for TUI-only development.
-- **[kache](https://github.com/kunobi-ninja/kache)** (optional): An opt-in rustc wrapper that shares dependency builds across worktrees to cut compile time and disk. Not required to build. If you keep several worktrees in flight, see [Faster rebuilds across worktrees](docs/development.md#faster-rebuilds-across-worktrees-kache).
+Install Rust, Git, tmux, and [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`). Node.js and npm are needed only for the web dashboard.
 
-### Quick Start
-
-```bash
-# Fork the repo on GitHub, then clone your fork
+```sh
 git clone https://github.com/YOUR_USERNAME/agent-of-empires.git
 cd agent-of-empires
-
-# Add upstream remote
-git remote add upstream https://github.com/ORIGINAL_OWNER/agent-of-empires.git
-
-# Build and run
-cargo build --release
-cargo run --release
+git remote add upstream https://github.com/agent-of-empires/agent-of-empires.git
+cargo build
+cargo nextest run --workspace
 ```
 
-### Useful Commands
+See [Development](docs/development.md) for local builds, logging, the web dev
+server, and the optional shared build cache.
 
-```bash
-cargo build                    # Debug build
-cargo build --release          # Release build
-cargo build --profile dev-release  # Fast optimized build for local dev
-cargo check                    # Fast type-checking
-cargo test                     # Run tests
-cargo fmt                      # Format code
-cargo clippy                   # Lint
+## Changes
+
+- Use a `feature/`, `fix/`, `docs/`, or `refactor/` branch.
+- Follow the coding and testing rules in [AGENTS.md](AGENTS.md).
+- Format with `cargo fmt` and fix `cargo clippy` warnings.
+- Update the documentation your change makes materially wrong or incomplete in
+  the same PR: `docs/`, `CONTEXT.md`, ADRs, and generated references such as
+  `docs/cli/reference.md`. Do not add docs for unchanged behavior; correcting
+  documentation that is already wrong is in scope for any PR, docs-only ones
+  included.
+- Keep tests deterministic and isolated from user state.
+- Use conventional commit and PR titles, for example
+  `fix: preserve sessions after reconnect`.
+
+`feat`, `fix`, `perf`, `security`, and `revert` changes appear in generated
+release notes. Maintenance types such as `build`, `chore`, `ci`, `docs`,
+`refactor`, `style`, and `test` do not. A web scope follows the same rule, so
+`feat(web)` is visible and `refactor(web)` is not. The PR title check enforces
+`<type>(<scope>)?: <lowercase subject>`. A `!` after the type or scope proposes
+a major release; use it only for breaking changes that warrant one.
+
+## Pull requests
+
+Open the PR against `main` and complete the template. Include:
+
+- what changed and why;
+- how it was tested;
+- related issues.
+
+If it's a UI change, consider attaching screenshot(s), or certainly provide them if requested by the reviewer.
+
+AI agents propose; humans approve scope and implementation, review changes, and
+decide issue disposition or merge. You remain responsible for AI-assisted work:
+disclose tools and use in the [PR template](.github/pull_request_template.md)
+and answer reviewer questions yourself, not with generated replies.
+
+Before requesting review, run:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace
+cargo nextest run --workspace
 ```
 
-For debug logging (writes to `debug.log` in app data dir):
-```bash
-AGENT_OF_EMPIRES_DEBUG=1 cargo run
-```
+Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
 
-## Making Changes
+A skipped macOS check is not coverage. The `macOS gate` job in
+[tests.yml](.github/workflows/tests.yml) runs macOS when a changed file (or
+its old name, for a rename) is on its sensitive-path list, or a changed line
+adds or removes a macOS `cfg`, a portable `aoe-daemon-client` module stops
+being portable, or the PR touches any `aoe-daemon-client` file outside the
+portable list in the gate. It also runs macOS when it cannot inspect the diff: 300 or more
+changed files, or a Rust or TOML file with no patch, by its new or old name.
+`Cargo.lock` is sensitive only in the merge queue, so a lockfile-only PR skips
+macOS and the queue runs it, unless the PR already passed macOS on that head.
+When adding macOS-specific code or tests outside its covered paths, extend the sensitive-file list in
+[macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
+`ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
+macOS when its PR already passed it on the same head, label or not.
 
-### Branch Naming
+On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
+affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
+under both its old and new path. Markdown, `docs/`
+and `website/` files are docs, except Markdown under `.github/`, `web/src/`
+and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
+counts as a web change. Docs-only PRs skip
+every web job and Rust test leg. PRs with no change to a non-Markdown file under `web/` and none under
+`acp-worker/` or `.github/` (Markdown included) skip Vitest, Bundle Analysis
+and mocked Playwright.
+PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
+skip the core-rest and bare-core legs. These skips need the gate to read the
+full file list: a diff of 300 or more files, or a failed gate, runs every job
+(a same-repository `release-plz-` PR skips them either way). The merge queue runs every job.
 
-Use descriptive branch names with prefixes:
-- `feature/...`: New features
-- `fix/...`: Bug fixes
-- `docs/...`: Documentation changes
-- `refactor/...`: Code refactoring
+Releases ship from a release-plz PR, with daily nightlies of `main`.
+Maintainer instructions live in
+[docs/development/releases.md](docs/development/releases.md).
 
-### Code Style
+Merge rules and area owners are in [MAINTAINERS.md](MAINTAINERS.md).
 
-- Run `cargo fmt` before committing
-- Fix `cargo clippy` warnings unless there's a strong reason not to
-- Follow Rust naming conventions: `snake_case` for functions/modules, `CamelCase` for types
-- Keep OS-specific logic in `src/process/{macos,linux}.rs`
+## Review rubric
 
-See [CLAUDE.md](CLAUDE.md) for detailed coding guidelines and project structure.
+Reviewers tag each requested change with a priority:
 
-### Commit Messages
+- **P1**: breaks behavior, security, or stored data. Blocks merge.
+- **P2**: a correctness, test, or maintainability gap this PR should close.
+  Blocks merge if it risks security or data loss, mistakes a migration or
+  stored data, regresses user-visible behavior, or is one of three or more P2s
+  in the review. Otherwise the reviewer approves and lists it as non-blocking.
+- **P3**: a nit or optional improvement. Never blocks merge and needs no
+  follow-up issue; mention it only when useful.
 
-Use conventional commit prefixes:
-- `feat:`: New features
-- `fix:`: Bug fixes
-- `docs:`: Documentation
-- `refactor:`: Code refactoring
-- `test:`: Test changes
-- `chore:`: Build/tooling changes
+Every requested change states what would satisfy it. Documentation a PR leaves
+materially stale counts as a finding: give it the priority its impact warrants
+and name the document that must change. Do not ask for docs describing behavior
+the PR does not change; correcting documentation that is already wrong is in
+scope for any PR.
 
-Example: `feat: add session export command`
+Reviewers also check open issues and epics for architectural or design direction
+before approving. A change that works against an agreed plan, such as adding
+agent-specific code to core where the plan moves that behavior into a plugin
+(#5308, #5289), is a blocking finding even when it is locally correct; name the
+conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
+pane fallback while a plugin can be missing or disabled (#5289), is not blocking
+under this rule.
 
-### Changelog visibility
-
-`CHANGELOG.md` and the GitHub Release body are generated from conventional commit messages on `main` by [git-cliff](https://git-cliff.org/) (config in [`cliff.toml`](cliff.toml)). Squash-merged PR titles are what gets parsed, so PR titles matter.
-
-User-visible prefixes appear in release notes:
-
-- `feat:` new user-visible behavior
-- `fix:` bug fixes that affect users
-- `perf:` performance improvements
-- `security:` security fixes
-- `revert:` reverts of previously released changes
-
-Routine maintenance is intentionally hidden:
-
-- `chore:`, `chore(deps):`, `chore: update Nix npmDepsHash`
-- `build:`, `ci:`
-- `docs:`, `style:`
-- `refactor:`, `test:`
-
-For web-dashboard changes, scope visibility via the prefix: `feat(web): ...` / `fix(web): ...` show up; `refactor(web):` / `chore(web):` / `test(web):` stay out. Same pattern for `acp`, `serve`, `tui`.
-
-A non-conventional PR title no longer disappears silently from the changelog: `cliff.toml`'s catch-all parser routes anything without a recognized prefix into a generic "Other" group, and the release workflow fails if git-cliff still flags a parse-error skip. Even so, the **PR Title Check** workflow runs on every PR and refuses to pass until the title parses as `<type>(<scope>)?: <subject>` with a lowercase subject, so "Other" should only ever catch direct pushes to `main`. Reword titles like "Fix stuff" to `fix: <thing>` before merging.
-
-## Testing
-
-- Run `cargo test` before submitting PRs
-- Tests should be deterministic and clean up after themselves
-- tmux-related tests use unique names prefixed with `aoe_test_*`
-- For TUI changes, test manually in a real terminal
-
-## Submitting Pull Requests
-
-1. Push your branch to your fork
-2. Open a pull request against the `main` branch
-3. Fill out the PR template completely
-4. Ensure CI checks pass
-
-### What to Include
-
-- Clear description of what changed and why
-- How you tested the changes
-- Screenshots/recordings for UI changes
-- Link to related issues
-
-## Releases
-
-`agent-of-empires` releases at least weekly via an automated staging PR (Wednesday 09:00 UTC) that the maintainer reviews and merges. See [`docs/development/releases.md`](docs/development/releases.md) for the full cadence, the post-merge tagger flow, and how emergency releases work.
-
-## Your First Contribution
-
-New to the project? Here are some ways to get started:
-
-- Look for issues labeled `good-first-issue` or `help-wanted`
-- Fix typos or improve documentation
-- Add tests for existing functionality
-- Try the app and report bugs
-
-Don't hesitate to ask questions in issues or PRs. Every contributor started somewhere!
-
-## Questions?
-
-Open a [GitHub Discussion](../../discussions) or file an issue.
+When the findings are few, none blocks under this rubric, and each fix is small,
+the reviewer may push the fixes to the PR branch instead of waiting on the
+contributor. Push a normal commit on top of the branch and say in the review
+what was pushed. If the branch is behind `main` or conflicts, merge `main` into
+it with a merge commit. Never rebase or force-push. Pushing needs the PR's
+"Allow edits by maintainers" setting, which organisation-owned forks lack. For
+those forks, and for contributors on the [exclusion
+list](MAINTAINERS.md#reviewer-push-exclusions), leave the fixes to the
+contributor and apply the rubric as usual.

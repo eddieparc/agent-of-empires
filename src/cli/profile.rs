@@ -2,7 +2,10 @@
 
 use anyhow::{bail, Result};
 use clap::Subcommand;
+use reqwest::Method;
 use std::io::{self, Write};
+
+use crate::daemon::transport::path_segment;
 
 use crate::session;
 
@@ -15,7 +18,8 @@ pub enum ProfileCommands {
     /// Create a new profile
     #[command(alias = "new")]
     Create {
-        /// Profile name
+        /// Profile name: letters, digits, `_` and `-` only, at most 64
+        /// characters; `all` is reserved
         name: String,
     },
 
@@ -31,7 +35,7 @@ pub enum ProfileCommands {
     Rename {
         /// Current profile name
         old_name: String,
-        /// New profile name
+        /// New profile name (same rules as `aoe profile create`)
         new_name: String,
     },
 
@@ -40,12 +44,25 @@ pub enum ProfileCommands {
         /// Profile name (optional, shows current if not provided)
         name: Option<String>,
     },
+
+    /// Show profile-derived values for scripts
+    Show {
+        /// Print the resolved status map for an agent
+        #[arg(long = "status-map", value_name = "AGENT")]
+        status_map: Option<String>,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tracing::instrument(target = "cli.session", skip_all)]
-pub async fn run(command: Option<ProfileCommands>) -> Result<()> {
+pub async fn run(profile: &str, command: Option<ProfileCommands>) -> Result<()> {
     match command {
-        Some(ProfileCommands::List) | None => list_profiles().await,
+        Some(ProfileCommands::List) | None => {
+            bail!("internal error: runtime read reached local dispatch")
+        }
         Some(ProfileCommands::Create { name }) => create_profile(&name).await,
         Some(ProfileCommands::Delete { name }) => delete_profile(&name).await,
         Some(ProfileCommands::Rename { old_name, new_name }) => {
@@ -58,42 +75,23 @@ pub async fn run(command: Option<ProfileCommands>) -> Result<()> {
                 show_default_profile().await
             }
         }
-    }
-}
-
-async fn list_profiles() -> Result<()> {
-    let profiles = session::list_profiles()?;
-
-    if profiles.is_empty() {
-        println!("No profiles found.");
-        println!("Run 'aoe' to create the first profile automatically.");
-        return Ok(());
-    }
-
-    let default_profile = session::config::resolve_default_profile();
-
-    println!("Profiles:");
-    for p in &profiles {
-        if *p == default_profile {
-            println!("  * {} (default)", p);
-        } else {
-            println!("    {}", p);
+        Some(ProfileCommands::Show { status_map, json }) => {
+            show_profile_value(profile, status_map.as_deref(), json).await
         }
     }
-    println!("\nTotal: {} profiles", profiles.len());
-
-    Ok(())
 }
 
 async fn create_profile(name: &str) -> Result<()> {
-    session::create_profile(name)?;
+    let body = serde_json::json!({ "name": name });
+    super::runtime_write(Method::POST, "/api/profiles", Some(body)).await?;
     println!("✓ Created profile: {}", name);
     println!("  Use with: aoe -p {}", name);
     Ok(())
 }
-
 async fn rename_profile(old_name: &str, new_name: &str) -> Result<()> {
-    session::rename_profile(old_name, new_name)?;
+    let path = format!("/api/profiles/{}/rename", path_segment(old_name)?);
+    let body = serde_json::json!({ "new_name": new_name });
+    super::runtime_write(Method::PATCH, &path, Some(body)).await?;
     println!("✓ Renamed profile: {} -> {}", old_name, new_name);
     Ok(())
 }
@@ -113,7 +111,8 @@ async fn delete_profile(name: &str) -> Result<()> {
         return Ok(());
     }
 
-    session::delete_profile(name)?;
+    let path = format!("/api/profiles/{}", path_segment(name)?);
+    super::runtime_write(Method::DELETE, &path, None).await?;
     println!("✓ Deleted profile: {}", name);
     Ok(())
 }
@@ -127,13 +126,26 @@ async fn show_default_profile() -> Result<()> {
 }
 
 async fn set_default_profile(name: &str) -> Result<()> {
-    // Verify profile exists
-    let profiles = session::list_profiles()?;
-    if !profiles.contains(&name.to_string()) {
-        bail!("Profile '{}' does not exist", name);
-    }
-
-    session::set_default_profile(name)?;
+    let body = serde_json::json!({ "name": name });
+    super::runtime_write(Method::PATCH, "/api/default-profile", Some(body)).await?;
     println!("✓ Default profile set to: {}", name);
+    Ok(())
+}
+
+async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool) -> Result<()> {
+    let Some(agent) = status_map else {
+        bail!("nothing to show; pass --status-map <agent>");
+    };
+    let effective_profile = session::resolve_existing_profile(profile)?;
+    let config = session::config::profile_config::resolve_config(&effective_profile)?;
+    let map = crate::agents::effective_status_map(&config, agent)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&map)?);
+    } else {
+        for (event, status) in map {
+            println!("{} = {}", event, status.as_str());
+        }
+    }
     Ok(())
 }

@@ -1,29 +1,16 @@
 //! Handlers for ACP `fs/*` requests delegated by agents.
-//!
-//! ACP defines `fs/read_text_file` and `fs/write_text_file` as agent → client
-//! requests. The agent asks aoe to read or write; aoe enforces sandboxing
-//! and worktree isolation before doing the fs op.
-//!
-//! Important security invariants enforced here:
-//! 1. Reads and writes must resolve to a path inside the session's allowed
-//!    roots (worktree path + any explicit additional dirs from
-//!    `session/new`).
-//! 2. Symlinks are followed but the resolved path must still be inside the
-//!    allowed roots.
-//! 3. Writes outside the allowed roots produce a structured ACP error.
-//! 4. All accesses are logged via `tracing::info!` with the session id.
-//!
-//! Sandbox interaction: when the session runs inside a Docker container,
-//! the agent process lives inside the container; this handler runs in
-//! aoe-host. The unix socket transport (see design v4) is what makes the
-//! request cross the container boundary; once it arrives here, the path is
-//! interpreted in the container's mounted-volume layout.
+//! Every access is opened relative to a session root directory descriptor,
+//! never through a symlink, and is logged.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use nix::errno::Errno;
 use thiserror::Error;
 use tracing::info;
+
+use crate::session::{AnchoredDir, DirectoryIdentity};
 
 #[derive(Debug, Error)]
 pub enum FsError {
@@ -35,18 +22,13 @@ pub enum FsError {
     NotAbsolute(PathBuf),
     #[error("path contains invalid utf-8")]
     NonUtf8Path,
+    #[error("fs root is not the directory the container was created against")]
+    RootIdentityMismatch,
     #[error("refusing to write through symlink: {0}")]
     SymlinkInPath(PathBuf),
 }
 
 /// Host↔container path translation for sandboxed sessions.
-///
-/// When the agent runs inside a Docker container it reports paths in
-/// the container's mount namespace (e.g. `/workspace/proj/foo.rs`).
-/// The daemon's fs handlers run on the host and need the host-side
-/// path (`/Users/.../proj/foo.rs`) to actually read/write. Each entry
-/// is `(container_prefix, host_prefix)` derived from the container's
-/// volume mounts.
 #[derive(Debug, Clone, Default)]
 pub struct SandboxPathMap {
     pub mounts: Vec<(PathBuf, PathBuf)>,
@@ -58,9 +40,7 @@ impl SandboxPathMap {
     }
 
     /// If `path` is rooted at one of the container-side prefixes,
-    /// rewrite it to the matching host-side prefix. Otherwise return
-    /// `path` unchanged. Longest container prefix wins so a nested
-    /// mount doesn't get masked by a shallower one.
+    /// rewrite it to the matching host-side prefix.
     pub fn translate_to_host(&self, path: &Path) -> PathBuf {
         let mut best: Option<(&Path, &Path)> = None;
         for (container, host) in &self.mounts {
@@ -88,56 +68,111 @@ impl SandboxPathMap {
     }
 }
 
-/// Per-session allowed-roots policy. The session's worktree path plus any
-/// additional dirs declared at `session/new` time.
+/// An allowed root opened once, so later renames or symlink swaps of its
+/// pathname cannot change which directory requests resolve against.
+#[derive(Debug, Clone)]
+struct PinnedRoot {
+    canonical: PathBuf,
+    dir: Option<Arc<AnchoredDir>>,
+}
+
+/// Per-session allowed-roots policy.
 #[derive(Debug, Clone)]
 pub struct FsPolicy {
     pub allowed_roots: Vec<PathBuf>,
+    pinned: Vec<PinnedRoot>,
     /// When set, agent-reported paths are translated through this map
-    /// before the inside-roots check. The agent lives inside the
-    /// container; allowed_roots are host paths.
+    /// before the inside-roots check.
     pub sandbox_map: Option<SandboxPathMap>,
 }
 
 impl FsPolicy {
+    /// Pins every root that opens now; build the policy before untrusted
+    /// code can touch the roots.
     pub fn new(roots: Vec<PathBuf>) -> Self {
+        let pinned = roots
+            .iter()
+            .map(|root| {
+                let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+                let dir = AnchoredDir::open_traversal(&canonical).ok().map(Arc::new);
+                PinnedRoot { canonical, dir }
+            })
+            .collect();
         Self {
             allowed_roots: roots,
+            pinned,
             sandbox_map: None,
         }
     }
 
-    pub fn with_sandbox_map(roots: Vec<PathBuf>, map: SandboxPathMap) -> Self {
-        Self {
-            allowed_roots: roots,
-            sandbox_map: Some(map),
+    /// Fails unless the first root's pinned descriptor is `expected`: the pin
+    /// can land on a path swapped before it was taken.
+    pub fn verify_root(&self, expected: &DirectoryIdentity) -> Result<(), FsError> {
+        let pinned = self.pinned.first().ok_or(FsError::RootIdentityMismatch)?;
+        let actual = pinned
+            .dir
+            .as_ref()
+            .and_then(|dir| dir.directory_identity().ok())
+            .ok_or(FsError::RootIdentityMismatch)?;
+        if actual == *expected {
+            Ok(())
+        } else {
+            Err(FsError::RootIdentityMismatch)
         }
     }
 
-    /// Returns the path canonicalized iff it is inside one of the allowed
-    /// roots. Symlinks are resolved before the inside-roots check.
-    ///
-    /// For non-existent paths (writes that create new files) we
-    /// canonicalize the parent and reattach the literal `file_name`. We
-    /// then `symlink_metadata` the assembled path: if the leaf already
-    /// exists as a symlink, we refuse the operation so a write can't
-    /// follow the symlink to a target outside the allowed roots. This
-    /// closes the TOCTOU between policy check and the actual `write`
-    /// (which follows symlinks by default).
-    pub fn resolve_inside(&self, path: &Path) -> Result<PathBuf, FsError> {
+    pub fn with_map(mut self, map: SandboxPathMap) -> Self {
+        self.sandbox_map = Some(map);
+        self
+    }
+
+    fn translate(&self, path: &Path) -> Result<PathBuf, FsError> {
         if !path.is_absolute() {
             return Err(FsError::NotAbsolute(path.to_path_buf()));
         }
-        // Sandboxed structured view: agent sees container paths; rewrite to the
-        // host-side equivalent before canonicalization so the existing
-        // roots check (host-rooted) keeps working.
-        let translated: PathBuf;
-        let path = if let Some(map) = &self.sandbox_map {
-            translated = map.translate_to_host(path);
-            translated.as_path()
-        } else {
-            path
-        };
+        Ok(match &self.sandbox_map {
+            Some(map) => map.translate_to_host(path),
+            None => path.to_path_buf(),
+        })
+    }
+
+    /// Return the pinned root holding `path` and the path relative to it.
+    /// Opens walk that relative path with `O_NOFOLLOW` per component, so a
+    /// swapped directory cannot redirect them.
+    fn anchor(&self, path: &Path) -> Result<(Arc<AnchoredDir>, PathBuf), FsError> {
+        let mut normal = PathBuf::new();
+        for component in self.translate(path)?.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normal.pop() {
+                        return Err(FsError::OutsideRoots(path.to_path_buf()));
+                    }
+                }
+                other => normal.push(other),
+            }
+        }
+        for (root, pinned) in self.allowed_roots.iter().zip(&self.pinned) {
+            for prefix in [root.as_path(), pinned.canonical.as_path()] {
+                if let Ok(relative) = normal.strip_prefix(prefix) {
+                    let dir = pinned.dir.clone().ok_or_else(|| {
+                        FsError::Io(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("session root was not available: {}", root.display()),
+                        ))
+                    })?;
+                    return Ok((dir, relative.to_path_buf()));
+                }
+            }
+        }
+        Err(FsError::OutsideRoots(normal))
+    }
+
+    /// Returns the path canonicalized iff it is inside one of the allowed
+    /// roots. A check only: it does not protect a later open of the path.
+    pub fn resolve_inside(&self, path: &Path) -> Result<PathBuf, FsError> {
+        let translated = self.translate(path)?;
+        let path = translated.as_path();
         let canonical = if path.exists() {
             path.canonicalize()?
         } else if let Some(parent) = path.parent() {
@@ -151,20 +186,15 @@ impl FsPolicy {
         };
 
         // If the leaf exists as a symlink (even when the symlink target
-        // doesn't), reject. The agent gets a structured error and can
-        // ask the user for a different path. This is the primary
-        // sandbox-escape we close: an agent could otherwise place a
-        // symlink in the allowed root pointing outside, then ask aoe
-        // to write through it.
+        // doesn't), reject.
         if let Ok(meta) = std::fs::symlink_metadata(&canonical) {
             if meta.file_type().is_symlink() {
                 return Err(FsError::SymlinkInPath(canonical));
             }
         }
 
-        for root in &self.allowed_roots {
-            let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-            if canonical.starts_with(&root_canonical) {
+        for pinned in &self.pinned {
+            if canonical.starts_with(&pinned.canonical) {
                 return Ok(canonical);
             }
         }
@@ -172,10 +202,22 @@ impl FsPolicy {
     }
 }
 
+fn anchored_error(error: anyhow::Error, path: &Path) -> FsError {
+    match error.downcast_ref::<Errno>() {
+        Some(Errno::ELOOP) => FsError::SymlinkInPath(path.to_path_buf()),
+        Some(errno) => FsError::Io(io::Error::from(*errno)),
+        None => FsError::Io(io::Error::other(format!("{error:#}"))),
+    }
+}
+
 /// Implementation of ACP `fs/read_text_file`.
 pub fn handle_read(policy: &FsPolicy, session_id: &str, path: &Path) -> Result<String, FsError> {
-    let resolved = policy.resolve_inside(path)?;
-    let text = read_no_follow(&resolved)?;
+    let (root, relative) = policy.anchor(path)?;
+    let resolved = root.path().join(&relative);
+    let mut text = String::new();
+    root.open_file(&relative, false)
+        .map_err(|e| anchored_error(e, &resolved))?
+        .read_to_string(&mut text)?;
     info!(target: "acp.fs", session = %session_id, path = %resolved.display(), bytes = text.len(), "fs/read");
     Ok(text)
 }
@@ -187,11 +229,12 @@ pub fn handle_write(
     path: &Path,
     contents: &str,
 ) -> Result<(), FsError> {
-    let resolved = policy.resolve_inside(path)?;
-    if let Some(parent) = resolved.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    write_no_follow(&resolved, contents)?;
+    use std::io::Write;
+    let (root, relative) = policy.anchor(path)?;
+    let resolved = root.path().join(&relative);
+    root.open_file(&relative, true)
+        .map_err(|e| anchored_error(e, &resolved))?
+        .write_all(contents.as_bytes())?;
     info!(
         target: "acp.fs",
         session = %session_id,
@@ -202,141 +245,252 @@ pub fn handle_write(
     Ok(())
 }
 
-/// Open with `O_NOFOLLOW` so the kernel itself refuses to follow a
-/// symlink at the leaf. Pairs with `FsPolicy::resolve_inside` to close
-/// the TOCTOU window between the policy check and the actual I/O.
-#[cfg(unix)]
-fn read_no_follow(path: &Path) -> io::Result<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)?;
-    Ok(buf)
-}
-
-#[cfg(not(unix))]
-fn read_no_follow(path: &Path) -> io::Result<String> {
-    std::fs::read_to_string(path)
-}
-
-#[cfg(unix)]
-fn write_no_follow(path: &Path, contents: &str) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    file.write_all(contents.as_bytes())?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_no_follow(path: &Path, contents: &str) -> io::Result<()> {
-    std::fs::write(path, contents)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
-    fn resolve_inside_allowed_root() {
+    fn resolve_inside_accepts_roots_and_mapped_paths_only() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
-        fs::write(root.join("file.txt"), "hello").unwrap();
-        let policy = FsPolicy::new(vec![root.clone()]);
-        let resolved = policy
-            .resolve_inside(&root.join("file.txt"))
-            .expect("should resolve inside root");
-        assert!(resolved.starts_with(root.canonicalize().unwrap()));
-    }
-
-    #[test]
-    fn rejects_path_outside_roots() {
-        let temp = tempfile::tempdir().unwrap();
-        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
+        std::fs::write(root.join("file.txt"), "hello").unwrap();
+        let canonical = root.canonicalize().unwrap();
+        let map = SandboxPathMap::new(vec![(PathBuf::from("/workspace/proj"), root.clone())]);
+        let policy = FsPolicy::new(vec![root.clone()]).with_map(map);
+        for inside in [
+            root.join("file.txt"),
+            PathBuf::from("/workspace/proj/file.txt"),
+        ] {
+            let resolved = policy
+                .resolve_inside(&inside)
+                .expect("resolves inside root");
+            assert!(resolved.starts_with(&canonical), "{inside:?}");
+        }
         let outside = std::env::temp_dir().join("definitely-not-in-temp-dir-of-test");
-        let result = policy.resolve_inside(&outside);
-        assert!(matches!(result, Err(FsError::OutsideRoots(_))));
+        assert!(matches!(
+            policy.resolve_inside(&outside),
+            Err(FsError::OutsideRoots(_))
+        ));
+        assert!(matches!(
+            policy.resolve_inside(Path::new("relative/file.txt")),
+            Err(FsError::NotAbsolute(_))
+        ));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_relative_path() {
-        let policy = FsPolicy::new(vec![PathBuf::from("/tmp")]);
-        let result = policy.resolve_inside(Path::new("relative/file.txt"));
-        assert!(matches!(result, Err(FsError::NotAbsolute(_))));
+    fn verify_root_refuses_a_root_that_is_not_the_recorded_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let root = parent.join("wt");
+        std::fs::create_dir(&root).unwrap();
+        let recorded = AnchoredDir::open_traversal(&root)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+
+        FsPolicy::new(vec![root.clone()])
+            .verify_root(&recorded)
+            .unwrap();
+
+        // Swapped before the pin: the path opens a different directory.
+        std::fs::rename(&root, parent.join("moved")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let swapped = FsPolicy::new(vec![root.clone()]);
+        assert!(matches!(
+            swapped.verify_root(&recorded),
+            Err(FsError::RootIdentityMismatch)
+        ));
+
+        // A recorded identity with a root that no longer opens also fails.
+        std::fs::remove_dir(&root).unwrap();
+        assert!(FsPolicy::new(vec![root]).verify_root(&recorded).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn read_and_write_roundtrip() {
+    fn read_write_refuse_symlink_leaves() {
         let temp = tempfile::tempdir().unwrap();
         let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
         let path = temp.path().join("hello.txt");
         handle_write(&policy, "s-1", &path, "hi there").unwrap();
-        let read = handle_read(&policy, "s-1", &path).unwrap();
-        assert_eq!(read, "hi there");
-    }
+        assert_eq!(handle_read(&policy, "s-1", &path).unwrap(), "hi there");
 
-    /// Symlink whose target exists outside the allowed root: the
-    /// canonicalize-and-check path catches it as `OutsideRoots`. The
-    /// outside file must remain untouched.
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_leaf_pointing_outside_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
-        let outside = std::env::temp_dir().join("aoe-fs-handler-symlink-target");
-        let _ = std::fs::remove_file(&outside);
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("symlink-target");
         std::fs::write(&outside, "secret").unwrap();
-        let symlink_in_root = temp.path().join("escape");
-        std::os::unix::fs::symlink(&outside, &symlink_in_root).unwrap();
+        let escape = temp.path().join("escape");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        assert!(matches!(
+            handle_read(&policy, "s-1", &escape),
+            Err(FsError::SymlinkInPath(_))
+        ));
+        assert!(matches!(
+            handle_write(&policy, "s-1", &escape, "owned"),
+            Err(FsError::SymlinkInPath(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
 
-        let read_result = handle_read(&policy, "s-1", &symlink_in_root);
-        assert!(matches!(read_result, Err(FsError::OutsideRoots(_))));
-
-        let write_result = handle_write(&policy, "s-1", &symlink_in_root, "owned");
-        assert!(matches!(write_result, Err(FsError::OutsideRoots(_))));
-
-        let target_after = std::fs::read_to_string(&outside).unwrap();
-        assert_eq!(target_after, "secret", "outside file must remain untouched");
-        let _ = std::fs::remove_file(outside);
-    }
-
-    /// Dangling symlink (target does not exist) inside the allowed root.
-    /// `path.exists()` returns false because it follows symlinks; the
-    /// fallback parent-canonicalize branch catches the leaf as a
-    /// symlink and rejects with `SymlinkInPath`.
-    #[cfg(unix)]
-    #[test]
-    fn rejects_dangling_symlink_leaf() {
-        let temp = tempfile::tempdir().unwrap();
-        let policy = FsPolicy::new(vec![temp.path().to_path_buf()]);
         let dangling = temp.path().join("dangling");
         std::os::unix::fs::symlink("/no/such/path", &dangling).unwrap();
-        let result = handle_write(&policy, "s-1", &dangling, "x");
-        assert!(matches!(result, Err(FsError::SymlinkInPath(_))));
+        assert!(matches!(
+            handle_write(&policy, "s-1", &dangling, "x"),
+            Err(FsError::SymlinkInPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directories_are_refused_even_inside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let policy = FsPolicy::new(vec![root.clone()]);
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/f.txt"), "in").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        assert!(handle_read(&policy, "s", &root.join("link/f.txt")).is_err());
+        assert!(handle_write(&policy, "s", &root.join("link/f.txt"), "x").is_err());
+        assert!(handle_write(&policy, "s", &root.join("link/new/f.txt"), "x").is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/f.txt")).unwrap(),
+            "in"
+        );
+        assert!(!root.join("real/new").exists());
+
+        handle_write(&policy, "s", &root.join("a/./b/../c/f.txt"), "ok").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/c/f.txt")).unwrap(),
+            "ok"
+        );
+        assert!(matches!(
+            handle_read(&policy, "s", &root.join("../outside.txt")),
+            Err(FsError::OutsideRoots(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_root_after_the_policy_is_built_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let root = parent.join("wt");
+        let moved = parent.join("moved");
+        let outside = parent.join("outside");
+        for dir in [&root, &outside] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(root.join("f.txt"), "in").unwrap();
+        std::fs::write(outside.join("f.txt"), "secret").unwrap();
+        let policy = FsPolicy::new(vec![root.clone()]);
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+        assert_eq!(
+            handle_read(&policy, "s", &root.join("f.txt")).unwrap(),
+            "in"
+        );
+        handle_write(&policy, "s", &root.join("f.txt"), "new").unwrap();
+        handle_write(&policy, "s", &root.join("d/g.txt"), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(moved.join("f.txt")).unwrap(), "new");
+        assert!(moved.join("d/g.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("f.txt")).unwrap(),
+            "secret"
+        );
+        assert!(!outside.join("d").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_compares_against_the_pinned_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let (root, outside) = (parent.join("wt"), parent.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(root.join("f.txt"), "in").unwrap();
+        std::fs::write(outside.join("f.txt"), "secret").unwrap();
+        let policy = FsPolicy::new(vec![root.clone()]);
+        assert!(policy.resolve_inside(&root.join("f.txt")).is_ok());
+
+        std::fs::rename(&root, parent.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+        assert!(matches!(
+            policy.resolve_inside(&root.join("f.txt")),
+            Err(FsError::OutsideRoots(_))
+        ));
+    }
+
+    /// Supplemental: a directory flipping to a symlink to an outside
+    /// directory while writes run must never redirect a write there.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_a_directory_for_a_symlink_never_escapes_the_root() {
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        const CYCLES: usize = 20;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().to_path_buf();
+        let policy = FsPolicy::new(vec![root.clone()]);
+        fs::create_dir(root.join("a")).unwrap();
+
+        // Phase A: no swapper, `a` is a real directory.
+        handle_write(&policy, "s", &root.join("a/f.txt"), "in").unwrap();
+        handle_write(&policy, "s", &root.join("a/d/f.txt"), "in").unwrap();
+
+        // Phase B: writes race the swapper.
+        let done = AtomicBool::new(false);
+        let (cycle_tx, cycle_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (a, a_real) = (root.join("a"), root.join("a_real"));
+                while !done.load(Ordering::SeqCst) {
+                    let cycle = fs::rename(&a, &a_real)
+                        .and_then(|()| std::os::unix::fs::symlink(&outside, &a))
+                        .and_then(|()| fs::remove_file(&a))
+                        .and_then(|()| fs::rename(&a_real, &a));
+                    if cycle.is_ok() {
+                        let _ = cycle_tx.send(());
+                        continue;
+                    }
+                    // A writer may have recreated `a` mid-cycle: drop any stray
+                    // symlink or writer-made dir so `a_real` moves back.
+                    if a.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                        let _ = fs::remove_file(&a);
+                    }
+                    if a_real.exists() {
+                        let _ = fs::remove_dir_all(&a);
+                        let _ = fs::rename(&a_real, &a);
+                    }
+                    let _ = fs::create_dir(&a);
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut cycles = 0;
+            while cycles < CYCLES {
+                if Instant::now() > deadline {
+                    done.store(true, Ordering::SeqCst);
+                    panic!("swapper completed {cycles}/{CYCLES} cycles within 30s");
+                }
+                while cycle_rx.try_recv().is_ok() {
+                    cycles += 1;
+                }
+                let _ = handle_write(&policy, "s", &root.join("a/f.txt"), "pwn");
+                let _ = handle_write(&policy, "s", &root.join("a/d/f.txt"), "pwn");
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]
-    fn sandbox_path_map_translates_root_mount() {
-        let map = SandboxPathMap::new(vec![(
-            PathBuf::from("/workspace/proj"),
-            PathBuf::from("/Users/me/proj"),
-        )]);
-        let translated = map.translate_to_host(Path::new("/workspace/proj/src/main.rs"));
-        assert_eq!(translated, PathBuf::from("/Users/me/proj/src/main.rs"));
-    }
-
-    #[test]
-    fn sandbox_path_map_picks_longest_prefix() {
+    fn sandbox_path_map_translates_on_the_longest_matching_mount() {
         let map = SandboxPathMap::new(vec![
             (PathBuf::from("/workspace"), PathBuf::from("/Users/me/all")),
             (
@@ -344,52 +498,48 @@ mod tests {
                 PathBuf::from("/Users/me/proj"),
             ),
         ]);
-        let translated = map.translate_to_host(Path::new("/workspace/proj/src/main.rs"));
-        assert_eq!(translated, PathBuf::from("/Users/me/proj/src/main.rs"));
+        // (container path, host path)
+        let cases = [
+            ("/workspace/proj/src/main.rs", "/Users/me/proj/src/main.rs"),
+            ("/workspace/other/x", "/Users/me/all/other/x"),
+            // Unmatched paths pass through untouched.
+            ("/etc/hosts", "/etc/hosts"),
+        ];
+        for (container, host) in cases {
+            assert_eq!(
+                map.translate_to_host(Path::new(container)),
+                PathBuf::from(host),
+                "{container}"
+            );
+        }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn sandbox_path_map_passes_through_unmatched() {
-        let map = SandboxPathMap::new(vec![(
-            PathBuf::from("/workspace/proj"),
-            PathBuf::from("/Users/me/proj"),
-        )]);
-        let translated = map.translate_to_host(Path::new("/etc/hosts"));
-        assert_eq!(translated, PathBuf::from("/etc/hosts"));
-    }
+    fn search_only_root_or_parent_is_readable() {
+        use std::os::unix::fs::PermissionsExt;
 
-    /// FsPolicy with a sandbox path map: agent reports container paths;
-    /// the policy must rewrite to the host side before the inside-roots
-    /// check (host-rooted).
-    #[test]
-    fn fs_policy_resolves_container_path_via_sandbox_map() {
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
-        let host_root = temp.path().to_path_buf();
-        std::fs::write(host_root.join("file.txt"), "ok").unwrap();
-        let map = SandboxPathMap::new(vec![(PathBuf::from("/workspace/proj"), host_root.clone())]);
-        let policy = FsPolicy::with_sandbox_map(vec![host_root.clone()], map);
-        let resolved = policy
-            .resolve_inside(Path::new("/workspace/proj/file.txt"))
-            .expect("should resolve via sandbox map");
-        assert!(resolved.starts_with(host_root.canonicalize().unwrap()));
-    }
-
-    /// Belt-and-suspenders: even if a symlink races into place between
-    /// the policy check and the open, `O_NOFOLLOW` makes the kernel
-    /// refuse the open (ELOOP on Linux, EMLINK on some BSDs). This
-    /// closes the TOCTOU window between `resolve_inside` and the
-    /// actual read/write.
-    #[cfg(unix)]
-    #[test]
-    fn open_with_nofollow_rejects_symlink_leaf() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("real");
-        std::fs::write(&target, "ok").unwrap();
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(
-            read_no_follow(&link).is_err(),
-            "O_NOFOLLOW must refuse a symlinked leaf"
-        );
+        let parent = temp.path().join("parent");
+        let root = parent.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f.txt"), "hello").unwrap();
+        for search_only in [root.clone(), parent.clone()] {
+            let _restore = Restore(search_only.clone());
+            std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o100)).unwrap();
+            let policy = FsPolicy::new(vec![root.clone()]);
+            let text = handle_read(&policy, "s", &root.join("f.txt")).unwrap();
+            assert_eq!(text, "hello", "search-only {search_only:?}");
+        }
     }
 }

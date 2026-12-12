@@ -1,24 +1,17 @@
-// Recognise Claude memory-system file ops so the structured view can render them
-// as a dedicated MemoryCard rather than a generic Read/Edit/Write card.
-//
-// Memory lives under `~/.claude/projects/<slug>/memory/*.md` and is
-// touched via the standard Read/Edit/Write tools, so the file path is
-// the only reliable signal. See issue #1071.
+// Recognise an agent's memory file ops by the profile's `memory_path_regex`, for the MemoryCard.
 
 import { parseJsonObject, pickFirst, pickStr } from "./acpArgs";
 import type { ToolCall } from "./acpTypes";
+import type { AgentProfile } from "./agentProfile";
 
 export type MemoryVerb = "recalled" | "saved" | "updated";
 
 export interface MemoryHit {
   isMemory: true;
-  /** Full absolute path captured from the tool args. */
   path: string;
-  /** Filename including extension, e.g. `feedback_testing.md`. */
   basename: string;
-  /** Verb keyed off the underlying tool: Read/Edit/Write. */
   verb: MemoryVerb;
-  /** True when the path's basename is `MEMORY.md`, the user-facing index. */
+  /** The `MEMORY.md` index. */
   isIndex: boolean;
 }
 
@@ -26,12 +19,30 @@ export interface NotMemory {
   isMemory: false;
 }
 
-/** A path is a memory file when it sits inside Claude's per-project
- *  memory directory and ends with `.md`. The full segment match keeps
- *  unrelated paths that merely contain `memory` from triggering. */
-export function isMemoryPath(path: string): boolean {
-  if (!path.endsWith(".md")) return false;
-  return /\/\.claude\/projects\/[^/]+\/memory\//.test(path);
+// Compiled once per profile object; null for no regex or an invalid one.
+const compiled = new WeakMap<AgentProfile, RegExp | null>();
+
+function memoryRegex(profile: AgentProfile): RegExp | null {
+  if (compiled.has(profile)) return compiled.get(profile)!;
+  let re: RegExp | null = null;
+  if (profile.memory_path_regex) {
+    try {
+      re = new RegExp(profile.memory_path_regex);
+    } catch {
+      // An invalid regex means no memory files.
+    }
+  }
+  compiled.set(profile, re);
+  return re;
+}
+
+// A plugin regex runs in the browser, so a path over this length is not matched (a built-in
+// regex is not bounded, so a long valid path keeps its card).
+const MAX_PLUGIN_MEMORY_PATH = 1024;
+
+export function isMemoryPath(path: string, profile: AgentProfile): boolean {
+  if (profile.memory_path_bounded && path.length > MAX_PLUGIN_MEMORY_PATH) return false;
+  return memoryRegex(profile)?.test(path) ?? false;
 }
 
 function basenameOf(path: string): string {
@@ -49,11 +60,11 @@ function verbFor(tool: ToolCall): MemoryVerb | null {
   return null;
 }
 
-export function classifyMemory(tool: ToolCall): MemoryHit | NotMemory {
+export function classifyMemory(tool: ToolCall, profile: AgentProfile): MemoryHit | NotMemory {
   const args = parseJsonObject(tool.args_preview);
   const argPath = pickStr(args, "path", "file_path", "filePath", "filename");
   const path = pickFirst(argPath);
-  if (!path || !isMemoryPath(path)) return { isMemory: false };
+  if (!path || !isMemoryPath(path, profile)) return { isMemory: false };
   const verb = verbFor(tool);
   if (!verb) return { isMemory: false };
   const basename = basenameOf(path);
@@ -73,12 +84,7 @@ export interface ParsedMemory {
   body: string;
 }
 
-/** Lightweight frontmatter parser for memory files. Handles the
- *  `---`-delimited YAML-ish header documented in the memory-system
- *  prompt (`name`, `description`, `type`); any other fields are
- *  ignored. Fails soft: a file with no frontmatter (or malformed
- *  frontmatter) parses to a null header and the full text as body, so
- *  the card still renders something useful. */
+/** `name`/`description`/`type` frontmatter; without a valid header the whole text is the body. */
 export function parseMemoryFrontmatter(content: string): ParsedMemory {
   const empty: ParsedMemory = {
     name: null,
@@ -120,4 +126,12 @@ export function parseMemoryFrontmatter(content: string): ParsedMemory {
     type: fields.type ?? null,
     body,
   };
+}
+
+/** Strip the `<system-reminder>` envelope and tab-separated `cat -n` prefixes from recalled memory. */
+export function cleanRecalledMemory(text: string): string {
+  return text
+    .replace(/<\/?system-reminder>/g, "")
+    .replace(/^[ \t]*\d+\t/gm, "")
+    .trim();
 }

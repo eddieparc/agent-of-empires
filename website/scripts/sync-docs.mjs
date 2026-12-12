@@ -4,6 +4,7 @@
 // Single source of truth: docs/ contains the canonical markdown.
 // This script strips the # Title line, rewrites relative links for the
 // website URL scheme, and prepends Astro frontmatter.
+// It also writes raw markdown copies, llms.txt and llms-full.txt to public/.
 //
 // Generated files are .gitignored; do NOT edit them by hand.
 
@@ -14,6 +15,8 @@ import { fileURLToPath } from "url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..", "..");
 const PAGES_DIR = join(__dirname, "..", "src", "pages");
+const PUBLIC_DIR = join(__dirname, "..", "public");
+const SITE = "https://www.agent-of-empires.com";
 
 // All pages to sync. "source" is relative to repo root, "dest" is relative
 // to website/src/pages/. Layout path is computed from dest depth.
@@ -31,7 +34,7 @@ const PAGES = [
     dest: "guides/diff-view.md",
     title: "Diff View",
     description:
-      "Review git changes and edit files directly from the Agent of Empires TUI.",
+      "Review a session's changes in the TUI and the web dashboard: split view, inline comments, and the per-repo base override.",
   },
   {
     source: "docs/guides/repo-config.md",
@@ -48,11 +51,25 @@ const PAGES = [
       "Forward configured MCP servers to structured-view agents via mcp.json.",
   },
   {
+    source: "docs/guides/mcp-control.md",
+    dest: "guides/mcp-control.md",
+    title: "Controlling AoE over MCP",
+    description:
+      "Connect an agent to Agent of Empires sessions through the daemon's MCP server.",
+  },
+  {
     source: "docs/guides/sandbox.md",
     dest: "guides/sandbox.md",
-    title: "Docker Sandbox: Quick Reference",
+    title: "Container Sandbox",
     description:
-      "Run AI coding agents in isolated Docker containers with Agent of Empires.",
+      "Run AI coding agents in isolated containers with Agent of Empires: Docker, Podman, or Apple Container.",
+  },
+  {
+    source: "docs/guides/otari-telemetry.md",
+    dest: "guides/otari-telemetry.md",
+    title: "Claude Code Telemetry to Otari",
+    description:
+      "Export Claude Code usage from host and AoE sandbox sessions to a self-hosted Otari gateway.",
   },
   {
     source: "docs/guides/tmux-status-bar.md",
@@ -64,23 +81,16 @@ const PAGES = [
   {
     source: "docs/guides/web-dashboard.md",
     dest: "guides/web-dashboard.md",
-    title: "Web Dashboard (Experimental)",
+    title: "Web Dashboard",
     description:
       "Remote access to AI coding agent sessions from any browser with Agent of Empires.",
-  },
-  {
-    source: "docs/guides/remote-phone-access.md",
-    dest: "guides/remote-phone-access.md",
-    title: "Remote Access from Your Phone",
-    description:
-      "Access your Agent of Empires sessions from your phone via Tailscale Funnel or Cloudflare Tunnel with QR pairing.",
   },
   {
     source: "docs/guides/web/dashboard.md",
     dest: "guides/web/dashboard.md",
     title: "Dashboard & Workspaces",
     description:
-      "The web dashboard layout: workspace sidebar, status glyphs, the session-creation wizard, command palette, sidebar sort, and triage.",
+      "The web dashboard layout: workspace sidebar, session wizard, command palette, sort and grouping, triage, settings, and profiles.",
   },
   {
     source: "docs/guides/web/terminal.md",
@@ -90,20 +100,6 @@ const PAGES = [
       "The browser agent and paired terminals: PTY relay, scrollback, reconnect behavior, WebSocket close codes, and read-only mode.",
   },
   {
-    source: "docs/guides/web/diff.md",
-    dest: "guides/web/diff.md",
-    title: "Web Diff View",
-    description:
-      "Review a session's changes from the browser: the flat / tree changed-files list, per-session base override, and inline review comments.",
-  },
-  {
-    source: "docs/guides/web/settings.md",
-    dest: "guides/web/settings.md",
-    title: "Settings & Profiles",
-    description:
-      "The web settings tabs, the profile picker, connected-device tracking, and the step-up elevation gate for persisted config edits.",
-  },
-  {
     source: "docs/guides/worktrees.md",
     dest: "guides/worktrees.md",
     title: "Worktrees Reference",
@@ -111,18 +107,11 @@ const PAGES = [
       "Git worktree commands and configuration reference for Agent of Empires.",
   },
   {
-    source: "docs/guides/agent-override.md",
-    dest: "guides/agent-override.md",
-    title: "Agent Command Overrides",
-    description:
-      "Override agent commands with custom scripts or sandboxed wrappers in Agent of Empires.",
-  },
-  {
     source: "docs/guides/session-resume.md",
     dest: "guides/session-resume.md",
-    title: "Session Resume (Claude)",
+    title: "Session Resume & Forking",
     description:
-      "Persist and resume Claude Code conversations across reboots, upgrades, and runtime rotations.",
+      "Persist, resume, fork, and import agent conversations across reboots, upgrades, and runtime rotations.",
   },
   {
     source: "docs/guides/multi-repo-workspaces.md",
@@ -139,6 +128,13 @@ const PAGES = [
       "Launch a session in a fresh scratch directory under ~/.agent-of-empires/scratch/ with no project path. The directory is removed when the session is deleted.",
   },
   {
+    source: "docs/guides/suggested-sessions.md",
+    dest: "guides/suggested-sessions.md",
+    title: "Suggested Sessions",
+    description:
+      "Start sessions from suggestions published by plugins, in the web dashboard or the TUI: set up, start, dismiss, templates and project mapping.",
+  },
+  {
     source: "docs/guides/live-mode.md",
     dest: "guides/live-mode.md",
     title: "Live Mode",
@@ -152,7 +148,14 @@ const PAGES = [
     dest: "docs/index.md",
     title: "Agent of Empires",
     description:
-      "Terminal session manager for AI coding agents on Linux and macOS, built on tmux and written in Rust.",
+      "An AI coding agent orchestrator with the building blocks for your own software factory: persistent sessions, worktrees and sandboxes, running locally on Linux and macOS.",
+  },
+  {
+    source: "docs/plugins.md",
+    dest: "docs/plugins.md",
+    title: "Plugins",
+    description:
+      "Enable, disable, install, and update plugins from the CLI, TUI, or web dashboard; capability approvals, bundled plugins, and writing your own.",
   },
   {
     source: "docs/installation.md",
@@ -162,11 +165,18 @@ const PAGES = [
       "Install Agent of Empires on Linux or macOS via the install script, Homebrew, or from source.",
   },
   {
+    source: "docs/upgrading.md",
+    dest: "docs/upgrading.md",
+    title: "Upgrades and Recovery",
+    description:
+      "Schema upgrades and the Daemon, directory permissions, downgrade backups, and ownership recovery for Agent of Empires.",
+  },
+  {
     source: "docs/quick-start.md",
     dest: "docs/quick-start.md",
     title: "Quick Start",
     description:
-      "Get up and running with Agent of Empires in minutes. Create sessions, attach to agents, and use worktrees.",
+      "Assemble Agent of Empires step by step: a first session, worktrees, sandboxes, suggested sessions and the web dashboard.",
   },
   {
     source: "docs/development.md",
@@ -189,32 +199,11 @@ const PAGES = [
       "How to add a configuration setting with the single-source schema that drives the TUI, web dashboard, and server.",
   },
   {
-    source: "docs/development/logging.md",
-    dest: "docs/development/logging.md",
-    title: "Logging",
-    description:
-      "Logging targets, env-var matrix, runtime control endpoint, and browser-side error relay for Agent of Empires.",
-  },
-  {
-    source: "docs/development/playwright.md",
-    dest: "docs/development/playwright.md",
-    title: "Playwright + Vitest testing",
-    description:
-      "Long-form reference for the web dashboard test pipeline: mocked vs live Playwright, Vitest contract tests, fake ACP agent, coverage matrix, coverage reports.",
-  },
-  {
     source: "docs/development/releases.md",
     dest: "docs/development/releases.md",
     title: "Releases",
     description:
-      "Weekly release cadence, automated staging PR, post-merge tagger, and emergency-release path for Agent of Empires maintainers.",
-  },
-  {
-    source: "docs/development/web-dashboard.md",
-    dest: "docs/development/web-dashboard.md",
-    title: "Web Dashboard Development",
-    description:
-      "Build the web dashboard from source, run the frontend dev workflow (cargo xtask dev and manual Vite + VITE_PROXY), and the server architecture.",
+      "Release-plz release PRs, the release pipeline, and the nightly channel for Agent of Empires maintainers.",
   },
   {
     source: "docs/development/internals/structured-view.md",
@@ -224,18 +213,18 @@ const PAGES = [
       "Contributor reference for the ACP subsystem: worker lifecycle and persistence, stuck-turn watchdogs, rate-limit handling, agent profiles, and the security model.",
   },
   {
-    source: "docs/development/internals/sandbox.md",
-    dest: "docs/development/internals/sandbox.md",
-    title: "Sandbox Internals",
+    source: "docs/development/internals/plugin-system.md",
+    dest: "docs/development/internals/plugin-system.md",
+    title: "Plugin System Internals",
     description:
-      "Contributor reference for Docker sandbox internals: shared agent credential sync, the container lifecycle, Vertex AI wiring, and GH_TOKEN forwarding.",
+      "Code-level design for the plugin system: subprocess JSON-RPC runtime, event bus, contribution registries, and capability model.",
   },
   {
-    source: "docs/development/internals/sessions.md",
-    dest: "docs/development/internals/sessions.md",
-    title: "Session & Worktree Internals",
+    source: "docs/development/writing-plugins.md",
+    dest: "docs/development/writing-plugins.md",
+    title: "Writing Plugins",
     description:
-      "Contributor reference for the session layer: Claude conversation resume, worktree creation, scratch-session cleanup, and MCP server forwarding.",
+      "Build an Agent of Empires plugin end to end: scaffold from the template, declare the manifest, write the JSON-RPC worker, install locally, and publish.",
   },
   {
     source: "docs/sounds.md",
@@ -250,34 +239,6 @@ const PAGES = [
     title: "Push Notifications",
     description:
       "Browser and PWA push notifications for Agent of Empires session status changes and structured view approvals.",
-  },
-  {
-    source: "docs/features.md",
-    dest: "docs/features.md",
-    title: "Features",
-    description:
-      "Canonical inventory of every Agent of Empires feature, grouped by surface and capability, with links to each guide.",
-  },
-  {
-    source: "docs/github-integration.md",
-    dest: "docs/github-integration.md",
-    title: "GitHub Integration",
-    description:
-      "How Agent of Empires resolves a GitHub token, the per-failure hints it shows, and what is deferred to follow-ups.",
-  },
-  {
-    source: "docs/guides/podman.md",
-    dest: "guides/podman.md",
-    title: "Podman",
-    description:
-      "Run Agent of Empires sandboxes on Podman, a daemonless and rootless Docker alternative.",
-  },
-  {
-    source: "docs/guides/apple-containers.md",
-    dest: "guides/apple-containers.md",
-    title: "Apple Containers",
-    description:
-      "Run Agent of Empires sandboxes on Apple's native macOS container runtime on Apple silicon.",
   },
   {
     source: "docs/guides/configuration.md",
@@ -296,9 +257,16 @@ const PAGES = [
   {
     source: "docs/structured-view.md",
     dest: "docs/structured-view.md",
-    title: "Structured View (Web Dashboard)",
+    title: "Structured View",
     description:
-      "The web dashboard's default structured view: native rendering of AI agent state via the Agent Client Protocol (ACP). Plan panels, tool-call cards, swipe-to-approve, multi-provider support.",
+      "The web dashboard's default structured view: native rendering of AI agent state via the Agent Client Protocol (ACP). Plan panels, tool-call cards, approval cards, multi-provider support.",
+  },
+  {
+    source: "docs/structured-view/quickstart.md",
+    dest: "docs/structured-view/quickstart.md",
+    title: "Structured View Quickstart",
+    description:
+      "The default structured view in one command: the bundled aoe-agent adapter, structured view as the new-session default, Otari account and key setup, and the model id forms.",
   },
   {
     source: "docs/structured-view/interface.md",
@@ -319,7 +287,7 @@ const PAGES = [
     dest: "docs/structured-view/troubleshooting.md",
     title: "Structured View Troubleshooting",
     description:
-      "The structured view security model plus a field guide to every failure mode: doctor errors, spawn failures, rate limits, stuck turns, and the watchdog.",
+      "A field guide to every structured view failure mode: doctor errors, spawn failures, rate limits, stuck turns, and the watchdog.",
   },
   {
     source: "docs/guides/tool-sessions.md",
@@ -336,6 +304,13 @@ const PAGES = [
       "REST endpoints for driving Agent of Empires sessions from external orchestrators.",
   },
   {
+    source: "docs/plugin-api.md",
+    dest: "docs/plugin-api.md",
+    title: "Plugin API Reference",
+    description:
+      "Field-by-field reference for the aoe-plugin.toml manifest: identity, capabilities, commands, settings, UI slots, status, screenshots, and runtime.",
+  },
+  {
     source: "docs/telemetry.md",
     dest: "docs/telemetry.md",
     title: "Telemetry",
@@ -344,57 +319,14 @@ const PAGES = [
   },
 ];
 
-// Every known docs path → website URL, used for link rewriting.
-const URL_MAP = {
-  // Docs pages
-  "docs/index.md": "/docs/",
-  "docs/installation.md": "/docs/installation/",
-  "docs/quick-start.md": "/docs/quick-start/",
-  "docs/sounds.md": "/docs/sounds/",
-  "docs/push-notifications.md": "/docs/push-notifications/",
-  "docs/features.md": "/docs/features/",
-  "docs/github-integration.md": "/docs/github-integration/",
-  "docs/development.md": "/docs/development/",
-  "docs/development/adding-agents.md": "/docs/development/adding-agents/",
-  "docs/development/adding-settings.md": "/docs/development/adding-settings/",
-  "docs/development/logging.md": "/docs/development/logging/",
-  "docs/development/playwright.md": "/docs/development/playwright/",
-  "docs/development/releases.md": "/docs/development/releases/",
-  "docs/development/web-dashboard.md": "/docs/development/web-dashboard/",
-  "docs/development/internals/structured-view.md": "/docs/development/internals/structured-view/",
-  "docs/development/internals/sandbox.md": "/docs/development/internals/sandbox/",
-  "docs/development/internals/sessions.md": "/docs/development/internals/sessions/",
-  "docs/guides/configuration.md": "/docs/guides/configuration/",
-  "docs/cli/reference.md": "/docs/cli/reference/",
-  "docs/structured-view.md": "/docs/structured-view/",
-  "docs/structured-view/interface.md": "/docs/structured-view/interface/",
-  "docs/structured-view/controls.md": "/docs/structured-view/controls/",
-  "docs/structured-view/troubleshooting.md": "/docs/structured-view/troubleshooting/",
-  "docs/api.md": "/docs/api/",
-  "docs/telemetry.md": "/docs/telemetry/",
-  // Guides
-  "docs/guides/shell-completions.md": "/guides/shell-completions/",
-  "docs/guides/diff-view.md": "/guides/diff-view/",
-  "docs/guides/repo-config.md": "/guides/repo-config/",
-  "docs/guides/mcp-servers.md": "/guides/mcp-servers/",
-  "docs/guides/sandbox.md": "/guides/sandbox/",
-  "docs/guides/tmux-status-bar.md": "/guides/tmux-status-bar/",
-  "docs/guides/web-dashboard.md": "/guides/web-dashboard/",
-  "docs/guides/web/dashboard.md": "/guides/web/dashboard/",
-  "docs/guides/web/terminal.md": "/guides/web/terminal/",
-  "docs/guides/web/diff.md": "/guides/web/diff/",
-  "docs/guides/web/settings.md": "/guides/web/settings/",
-  "docs/guides/remote-phone-access.md": "/guides/remote-phone-access/",
-  "docs/guides/worktrees.md": "/guides/worktrees/",
-  "docs/guides/agent-override.md": "/guides/agent-override/",
-  "docs/guides/session-resume.md": "/guides/session-resume/",
-  "docs/guides/multi-repo-workspaces.md": "/guides/multi-repo-workspaces/",
-  "docs/guides/scratch-sessions.md": "/guides/scratch-sessions/",
-  "docs/guides/live-mode.md": "/guides/live-mode/",
-  "docs/guides/tool-sessions.md": "/guides/tool-sessions/",
-  "docs/guides/podman.md": "/guides/podman/",
-  "docs/guides/apple-containers.md": "/guides/apple-containers/",
-};
+function pageUrl(dest) {
+  return "/" + dest.replace(/\.md$/, "/").replace(/\/index\/$/, "/");
+}
+
+// Every synced docs path → website URL, used for link rewriting.
+const URL_MAP = Object.fromEntries(PAGES.map((p) => [p.source, pageUrl(p.dest)]));
+// Website URL → raw markdown copy, so llms.txt readers stay on markdown.
+const MD_URL_MAP = Object.fromEntries(PAGES.map((p) => [pageUrl(p.dest), `/${p.dest}`]));
 
 const GITHUB_BASE =
   "https://github.com/agent-of-empires/agent-of-empires/blob/main/";
@@ -475,6 +407,7 @@ function escapeYaml(str) {
 
 console.log("Syncing docs to website...");
 
+const fullDocs = [];
 for (const page of PAGES) {
   const sourcePath = join(ROOT, page.source);
   let content = readFileSync(sourcePath, "utf8");
@@ -502,8 +435,43 @@ for (const page of PAGES) {
   mkdirSync(dirname(destPath), { recursive: true });
   writeFileSync(destPath, frontmatter + content);
 
+  const mdContent = content
+    .replace(/\]\((\/[^)#\s]*)/g, (m, url) =>
+      MD_URL_MAP[url] ? `](${MD_URL_MAP[url]}` : m,
+    )
+    .replace(/href="(\/[^"#]*)/g, (m, url) =>
+      MD_URL_MAP[url] ? `href="${MD_URL_MAP[url]}` : m,
+    );
+  const markdown = `# ${page.title}\n\n${mdContent.trim()}\n`;
+  const publicPath = join(PUBLIC_DIR, page.dest);
+  mkdirSync(dirname(publicPath), { recursive: true });
+  writeFileSync(publicPath, markdown);
+  fullDocs.push(markdown);
+
   console.log(`  ${page.source} -> ${page.dest}`);
 }
+
+const llmsSection = (heading, prefix) =>
+  [
+    `## ${heading}`,
+    "",
+    ...PAGES.filter((p) => p.dest.startsWith(prefix)).map(
+      (p) => `- [${p.title}](${SITE}/${p.dest}): ${p.description}`,
+    ),
+  ].join("\n");
+const llmsTxt = [
+  "# Agent of Empires",
+  "",
+  "> An AI coding agent orchestrator with the building blocks for your own software factory, on Linux and macOS. It runs agents in tmux, isolates them with git worktrees and container sandboxes, and controls them from a TUI, CLI, or web dashboard.",
+  "",
+  llmsSection("Docs", "docs/"),
+  "",
+  llmsSection("Guides", "guides/"),
+  "",
+].join("\n");
+writeFileSync(join(PUBLIC_DIR, "llms.txt"), llmsTxt);
+writeFileSync(join(PUBLIC_DIR, "llms-full.txt"), fullDocs.join("\n"));
+console.log("  llms.txt, llms-full.txt");
 
 // Verify every synced page appears in docsNav.ts
 const navPath = join(__dirname, "..", "src", "data", "docsNav.ts");
@@ -511,7 +479,7 @@ const navSource = readFileSync(navPath, "utf8");
 const navHrefs = new Set([...navSource.matchAll(/href:\s*"([^"]+)"/g)].map((m) => m[1]));
 let missing = 0;
 for (const page of PAGES) {
-  const url = "/" + page.dest.replace(/\.md$/, "/").replace(/\/index\/$/, "/");
+  const url = pageUrl(page.dest);
   if (!navHrefs.has(url)) {
     console.error(`  WARNING: ${url} (from ${page.source}) is not in docsNav.ts`);
     missing++;

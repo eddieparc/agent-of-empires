@@ -1,29 +1,32 @@
 /* eslint-disable react-refresh/only-export-components */
-// React context exposing the active session's AgentProfile to the
-// structured view's deeply-nested renderers. The wizard's `tool` field flows
-// into `SessionResponse.tool`, which the structured view reads at view-mount
-// time and feeds to the provider; classifiers in ToolCards consume it
-// via `useAgentProfile()`.
-//
-// Default value is `DEFAULT_AGENT_PROFILE` so a stray render outside
-// the provider keeps the generic-tool dispatch working rather than
-// throwing.
+// The active session's AgentProfile for deep structured view renderers. Outside a provider it defaults to the generic profile.
 
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 
-import { DEFAULT_AGENT_PROFILE, resolveAgentProfile, type AgentProfile } from "./agentProfiles";
+import { DEFAULT_AGENT_PROFILE, usableAgentProfile, type AgentProfile } from "./agentProfile";
 
 const AgentProfileContext = createContext<AgentProfile>(DEFAULT_AGENT_PROFILE);
 
+/** An unknown `v` falls back to the default; equal content keeps the previous object, as the session poll
+ *  deserializes a fresh one each time. */
+export function useStableAgentProfile(profile: AgentProfile | null | undefined): AgentProfile {
+  const usable = usableAgentProfile(profile);
+  const json = JSON.stringify(usable);
+  const [held, setHeld] = useState({ json, profile: usable });
+  if (held.json === json) return held.profile;
+  setHeld({ json, profile: usable });
+  return usable;
+}
+
 export function AgentProfileProvider({
-  toolKey,
+  profile,
   children,
 }: {
-  toolKey: string | null | undefined;
+  profile: AgentProfile | null | undefined;
   children: ReactNode;
 }) {
-  const profile = resolveAgentProfile(toolKey);
-  return <AgentProfileContext.Provider value={profile}>{children}</AgentProfileContext.Provider>;
+  const stable = useStableAgentProfile(profile);
+  return <AgentProfileContext.Provider value={stable}>{children}</AgentProfileContext.Provider>;
 }
 
 export function useAgentProfile(): AgentProfile {

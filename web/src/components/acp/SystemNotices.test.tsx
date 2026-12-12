@@ -1,105 +1,101 @@
 // @vitest-environment jsdom
-//
-// Wiring contract for the rate-limit recovery handoff button. StructuredView
-// passes `onSwitchAgent={() => setRecoveryOpen(true)}` and the only way
-// the user reaches the SwitchAgentModal from here is by clicking the button
-// SystemNotices conditionally renders below the rate-limit banner. This
-// test pins:
-//   1. The button shows up exactly when both `rateLimit` and
-//      `onSwitchAgent` are present (the modal-trigger path).
-//   2. Clicking it invokes the handler with no args.
-//   3. The button stays hidden when rateLimit is null or onSwitchAgent
-//      is undefined, so a plain reconnect banner does not gain a
-//      dangling "Continue in another agent" affordance.
-
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 
-import { SystemNotices } from "./StructuredView";
+import { SystemNotices } from "./SystemNotices";
+import { emptyAcpState } from "../../lib/acpTypes";
+import { isNewSessionStarting } from "./startupWait";
+import { setServerDown } from "../../lib/connectionState";
 
 afterEach(() => {
   cleanup();
 });
 
-function mount(overrides?: Partial<React.ComponentProps<typeof SystemNotices>>) {
-  const manualReconnect = vi.fn();
-  const props: React.ComponentProps<typeof SystemNotices> = {
+type NoticeProps = React.ComponentProps<typeof SystemNotices>;
+
+function noticeProps(overrides?: Partial<NoticeProps>): NoticeProps {
+  return {
     status: "open",
     lagged: false,
-    rateLimit: null,
+    rateLimitRetriesExhausted: false,
     hasEverOpened: true,
     reconnecting: false,
     retryCount: 0,
-    retryCountdown: 0,
     maxRetries: 7,
-    manualReconnect,
+    manualReconnect: vi.fn(),
     ...overrides,
   };
-  return { manualReconnect, ...render(<SystemNotices {...props} />) };
 }
 
-describe("SystemNotices rate-limit handoff", () => {
-  it("renders the switch-agent button only when rateLimit + handler are set", () => {
-    const onSwitchAgent = vi.fn();
-    const { getByRole, queryByRole, rerender } = mount({
-      rateLimit: {
-        status: "limited",
-        resets_at: "2099-01-01T00:00:00Z",
-        kind: "rate_limit",
-      },
-      onSwitchAgent,
-    });
-    const button = getByRole("button", { name: /continue in another agent/i });
-    expect(button).toBeDefined();
+const mount = (overrides?: Partial<NoticeProps>) => render(<SystemNotices {...noticeProps(overrides)} />);
 
-    // Re-render with onSwitchAgent unset; button should disappear.
-    rerender(
-      <SystemNotices
-        status="open"
-        lagged={false}
-        rateLimit={{
-          status: "limited",
-          resets_at: "2099-01-01T00:00:00Z",
-          kind: "rate_limit",
-        }}
-        hasEverOpened
-        reconnecting={false}
-        retryCount={0}
-        retryCountdown={0}
-        maxRetries={7}
-        manualReconnect={vi.fn()}
-      />,
-    );
-    expect(queryByRole("button", { name: /continue in another agent/i })).toBeNull();
+describe("SystemNotices", () => {
+  afterEach(() => {
+    act(() => setServerDown(false));
+    vi.useRealTimers();
   });
 
-  it("hides the switch-agent button when rateLimit is null", () => {
-    const { queryByRole } = mount({
-      reconnecting: true,
-      status: "connecting",
-      retryCount: 1,
-      retryCountdown: 3,
-      onSwitchAgent: vi.fn(),
-    });
-    expect(queryByRole("button", { name: /continue in another agent/i })).toBeNull();
+  // (label, props, what shows at once, what shows once a drop outlasts the grace)
+  it.each<[string, Partial<NoticeProps>, string, string]>([
+    ["first connect while starting", { status: "connecting", hasEverOpened: false, newSessionStarting: true }, "", ""],
+    [
+      "a first-connection retry while starting",
+      { status: "error", reconnecting: true, retryCount: 1, hasEverOpened: false, newSessionStarting: true },
+      "",
+      "",
+    ],
+    [
+      "a first connection",
+      { status: "connecting", hasEverOpened: false },
+      "Starting structured view…",
+      "Starting structured view…",
+    ],
+    [
+      "a drop once the Session has connected",
+      { status: "error", reconnecting: true, retryCount: 1, hasEverOpened: true },
+      "",
+      "Reconnecting… new messages wait until it is back.",
+    ],
+    [
+      "a drop while replay still delivers events",
+      { status: "closed", reconnecting: true, retryCount: 2, hasEverOpened: true, replayedWhileDown: true },
+      "",
+      "Reconnecting… showing history fetched meanwhile; new messages wait until it is back.",
+    ],
+    [
+      "a cap park with no limit snapshot",
+      { rateLimitRetriesExhausted: true },
+      "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt.",
+      "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt.",
+    ],
+  ])("%s", (_label, overrides, atOnce, afterGrace) => {
+    vi.useFakeTimers();
+    const { container } = mount(overrides);
+    expect(container.textContent).toBe(atOnce);
+    act(() => vi.advanceTimersByTime(2000));
+    expect(container.textContent).toBe(afterGrace);
+    // No attempt count or countdown: neither says anything a user can act on.
+    expect(container.textContent).not.toMatch(/\d+\/\d+|in \d+s/);
   });
 
-  it("invokes onSwitchAgent on click", () => {
-    const onSwitchAgent = vi.fn();
-    const { getByRole } = mount({
-      rateLimit: {
-        status: "limited",
-        resets_at: "2099-01-01T00:00:00Z",
-        kind: "rate_limit",
-      },
-      onSwitchAgent,
-    });
-    fireEvent.click(getByRole("button", { name: /continue in another agent/i }));
-    expect(onSwitchAgent).toHaveBeenCalledTimes(1);
+  it("keeps quiet while the Daemon banner already says the connection is down", () => {
+    vi.useFakeTimers();
+    act(() => setServerDown(true));
+    const { container } = mount({ status: "error", reconnecting: true, retryCount: 1, hasEverOpened: true });
+    act(() => vi.advanceTimersByTime(2000));
+    expect(container.textContent).toBe("");
+    cleanup();
+    const stopped = mount({ status: "closed", hasEverOpened: true, retryCount: 7 });
+    expect(stopped.container.textContent).toBe("");
   });
 
-  it("renders nothing for a healthy session", () => {
-    const { container } = mount();
-    expect(container.firstChild).toBeNull();
+  it.each([false, true])("offers recovery after retry exhaustion (previously connected: %s)", (hasEverOpened) => {
+    const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
+    const starting = isNewSessionStarting(emptyAcpState(), props, "resuming", false);
+    const { getByRole, queryByText } = render(<SystemNotices {...props} newSessionStarting={starting} />);
+    expect(starting).toBe(false);
+    expect(queryByText(hasEverOpened ? "Connection lost." : "Could not connect.")).not.toBeNull();
+    fireEvent.click(getByRole("button", { name: "Reconnect" }));
+    expect(props.manualReconnect).toHaveBeenCalledTimes(1);
   });
 });

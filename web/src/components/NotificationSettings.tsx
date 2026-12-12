@@ -1,12 +1,15 @@
 import { usePushSubscription } from "../hooks/usePushSubscription";
+import { CARD, CAPTION } from "../lib/surfaces";
 
-// Push-notifications settings section. Rendered inside SettingsView.
-// State machine lives in usePushSubscription; this component is a view
-// on top of it with a single Enable/Disable primary action and a
-// secondary test-send button when enabled.
+import { installHint } from "../lib/platform";
+import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
+import { INSTALL_STEPS } from "../lib/installSteps";
+
+// Push-notifications settings section.
 
 export function NotificationSettings() {
-  const { state, enable, disable, sendTest, resubscribe } = usePushSubscription();
+  const { state, health, enable, disable, sendTest } = usePushSubscription();
+  const hint = installHint();
 
   const isBusy =
     state.kind === "asking" ||
@@ -16,47 +19,50 @@ export function NotificationSettings() {
     state.kind === "loading";
 
   return (
-    <section className="rounded-lg border border-surface-700/50 bg-surface-900 p-4">
-      <h3 className="font-mono text-sm uppercase tracking-widest text-text-muted mb-3">Notifications</h3>
+    <section>
+      <h3 className={CAPTION}>This device</h3>
+      <div className={`${CARD} py-4`}>
+        <StatusRow state={state} />
+        <HealthRow health={health} />
 
-      <StatusRow state={state} />
+        <div className="mt-4 flex flex-wrap gap-2">
+          {(state.kind === "off" || state.kind === "denied" || state.kind === "error") && (
+            <button
+              onClick={enable}
+              disabled={isBusy}
+              className="px-3 py-2 rounded-md bg-brand-600 hover:bg-brand-500 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-surface-950 transition-colors"
+            >
+              {isBusy ? "Working..." : "Enable notifications"}
+            </button>
+          )}
+          {state.kind === "enabled" && (
+            <>
+              <button
+                onClick={sendTest}
+                className="px-3 py-2 rounded-md bg-surface-700 hover:bg-surface-700/70 text-sm font-medium text-text-primary transition-colors"
+              >
+                Send test notification
+              </button>
+              <button
+                onClick={enable}
+                title="Re-register this device. Use after changing the server port or hostname so notifications open the right URL."
+                className="px-3 py-2 rounded-md border border-surface-700 hover:bg-surface-700/40 text-sm font-medium text-text-secondary transition-colors"
+              >
+                Re-subscribe
+              </button>
+              <button
+                onClick={disable}
+                className="px-3 py-2 rounded-md border border-surface-700 hover:bg-surface-700/40 text-sm font-medium text-text-secondary transition-colors"
+              >
+                Turn off
+              </button>
+            </>
+          )}
+        </div>
 
-      <div className="mt-4 flex flex-wrap gap-2">
-        {(state.kind === "off" || state.kind === "denied" || state.kind === "error") && (
-          <button
-            onClick={enable}
-            disabled={isBusy}
-            className="px-3 py-2 rounded-md bg-brand-600 hover:bg-brand-500 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-surface-950 transition-colors"
-          >
-            {isBusy ? "Working..." : "Enable notifications"}
-          </button>
-        )}
-        {state.kind === "enabled" && (
-          <>
-            <button
-              onClick={sendTest}
-              className="px-3 py-2 rounded-md bg-surface-700 hover:bg-surface-700/70 text-sm font-medium text-text-primary transition-colors"
-            >
-              Send test notification
-            </button>
-            <button
-              onClick={resubscribe}
-              title="Re-register this device. Use after changing the server port or hostname so notifications open the right URL."
-              className="px-3 py-2 rounded-md border border-surface-700 hover:bg-surface-700/40 text-sm font-medium text-text-secondary transition-colors"
-            >
-              Re-subscribe
-            </button>
-            <button
-              onClick={disable}
-              className="px-3 py-2 rounded-md border border-surface-700 hover:bg-surface-700/40 text-sm font-medium text-text-secondary transition-colors"
-            >
-              Turn off
-            </button>
-          </>
-        )}
+        {/* The install banner's × promises these steps here, so the platform decides them, not the push state. */}
+        {(hint === "ios" || hint === "other") && <InstallHelp hint={hint} />}
       </div>
-
-      {state.kind === "unsupported" && state.reason === "ios-not-standalone" && <IOSInstallHelp />}
     </section>
   );
 }
@@ -115,8 +121,15 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
       if (state.reason === "ios-not-standalone") {
         return (
           <p className="text-sm text-text-secondary">
-            Push notifications on iPhone require the app to be installed from Safari via Share, then Add to Home Screen.
-            Open the installed app to enable.
+            Push notifications on iPhone and iPad require the app to be installed from Safari via Share, then Add to
+            Home Screen. Open the installed app to enable.
+          </p>
+        );
+      }
+      if (installHint() === "other") {
+        return (
+          <p className="text-sm text-text-secondary">
+            Push notifications in this browser need AoE installed. Install it, then turn them on from the installed app.
           </p>
         );
       }
@@ -126,17 +139,29 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
   }
 }
 
-function IOSInstallHelp() {
+/** Why a device that asked for notifications is not getting them. */
+function HealthRow({ health }: { health: PushHealth }) {
+  const message = {
+    revoked: "Notifications stopped: this device dropped its subscription. Enable notifications again.",
+    "key-mismatch":
+      "Notifications stopped: this device is registered with an old server key. Enable notifications again.",
+    "delivery-failed": "The push service refused the last notification for this device. Enable notifications again.",
+    "permission-denied": deniedGuidance(),
+  }[health as string];
+  if (!message) return null;
+  return <p className="mt-2 text-sm text-status-waiting">{message}</p>;
+}
+
+function InstallHelp({ hint }: { hint: "ios" | "other" }) {
   return (
     <details className="mt-3 text-sm text-text-secondary">
-      <summary className="cursor-pointer select-none">How to install on iPhone</summary>
+      <summary className="cursor-pointer select-none">
+        {hint === "ios" ? "How to install on iPhone or iPad" : "How to install"}
+      </summary>
       <ol className="mt-2 ml-5 list-decimal space-y-1">
-        <li>Tap the Share icon at the bottom of Safari.</li>
-        <li>
-          Scroll down and tap <em>Add to Home Screen</em>.
-        </li>
-        <li>Open the app from your Home Screen (not Safari), then come back to this page.</li>
-        <li>Tap Enable notifications.</li>
+        {INSTALL_STEPS[hint].settings.map((step) => (
+          <li key={step}>{step}</li>
+        ))}
       </ol>
     </details>
   );

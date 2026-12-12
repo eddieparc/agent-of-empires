@@ -1,1174 +1,341 @@
-// Structured view subscription hook.
-//
-// Connects to /sessions/{id}/acp/ws, receives AcpBroadcastFrame
-// JSON, and reduces them into a AcpState. On `lagged` notices the
-// hook hits the snapshot endpoint to recover any missed frames before
-// resuming live broadcast. Errors from sendPrompt / resolveApproval /
-// cancelPrompt are surfaced via state.lastError so the user gets a
-// dismissible banner instead of a silently-lost action.
+// Structured view session: reduces the ACP stream into AcpState and exposes the user's actions.
+// Failed actions surface through `state.lastError` rather than being silently lost.
 
-import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, type Dispatch } from "react";
 import {
-  applyEvent,
   emptyAcpState,
-  isTurnActive,
-  normaliseTurnCounters,
-  setActivityLimit,
-  type ApprovalDecision,
+  SANDBOX_LOGIN_REQUIRED_CODE,
   type AcpAttachment,
-  type AcpFrame,
   type AcpState,
+  type ApprovalDecision,
   type ElicitationResolution,
   type PromptAttachmentInput,
   type QueuedPrompt,
+  type RejectedPrompt,
+  type StartupCause,
 } from "../lib/acpTypes";
-import { useAcpPrefs } from "../lib/acpPrefs";
-import { isClearAlias } from "../lib/agentProfiles";
-import { useAgentProfile } from "../lib/agentProfileContext";
-import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
-import { safeSetItem } from "../lib/safeStorage";
 import {
-  STORAGE_KEY_PREFIX,
-  STATE_TTL_MS,
-  clearQueueCount,
-  setQueueCount,
-  setRateLimit,
-  type PersistedEntry,
-} from "../lib/acpStateStorage";
-import { getToken } from "../lib/token";
-import { reportAcpInteraction, setSessionArchive, setSessionSnooze } from "../lib/api";
+  cancelSubagent,
+  clearServerQueue,
+  editServerQueuedPrompt,
+  enqueueServerPrompt,
+  listServerQueue,
+  loadStoredAttachment,
+  removeServerQueuedPrompt,
+  reportAcpInteraction,
+  setSessionSnooze,
+  type ServerQueuedPrompt,
+} from "../lib/api";
+import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
+import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
+import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
+import { setLiveQueueCount } from "../lib/acpStateStorage";
+import { newRandomId } from "../lib/randomId";
+import { useLatestRef } from "./useLatestRef";
 
-/** Outcome of an immediate prompt POST, used by the drain effect to
- *  decide whether to retire queued items (delivered or permanently
- *  rejected) or keep them for a later retry (transient failure). */
-type PromptSendResult = "ok" | "retryable_failure" | "non_retryable_failure";
+export { reducer, transcriptDeltaAction, type Action } from "./acpSession/reducer";
+export {
+  clearAcpCache,
+  useActivity,
+  useBackgroundAgents,
+  useBackgroundTasks,
+  useSubagents,
+  useLifecycleRuns,
+  useWorkflowRuns,
+} from "./acpSession/stateCache";
 
-export type Action =
-  | { kind: "frame"; frame: AcpFrame }
-  | { kind: "frames"; frames: AcpFrame[] }
-  | { kind: "lagged"; skipped: number }
-  | { kind: "user_prompt"; text: string; attachments?: AcpAttachment[] }
-  | { kind: "prompt_send_rejected" }
-  | { kind: "error"; message: string }
-  | { kind: "clear_error" }
-  | { kind: "approval_resolved_locally"; nonce: string }
-  | { kind: "elicitation_resolved_locally"; nonce: string }
-  | { kind: "lagged_resolved" }
-  | { kind: "reset" }
-  | { kind: "hydrate"; state: AcpState }
-  | {
-      kind: "enqueue_prompt";
-      text: string;
-      attachments?: PromptAttachmentInput[];
-    }
-  | { kind: "dequeue_prompt"; id: string }
-  | { kind: "dequeue_prompts_by_id"; ids: string[] }
-  | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue" }
-  | { kind: "dismiss_primer" }
-  | { kind: "dismiss_rejected_prompt"; id: string }
-  | { kind: "dismiss_mode_switch_failed" }
-  | { kind: "set_pending_config_option"; configId: string; value: string }
-  | { kind: "clear_pending_config_option" }
-  | {
-      /** Clear pendingConfigOption only when it still matches the
-       *  (configId, value) pair of the failed request. Prevents a
-       *  stale request A from wiping a newer request B's pending
-       *  state after the user clicked a second option mid-flight.
-       *  See #1403 (review feedback). */
-      kind: "clear_pending_config_option_if_match";
-      configId: string;
-      value: string;
-    }
-  | { kind: "dismiss_config_option_switch_failed" };
+type PromptSendResult =
+  | { kind: "dispatched" }
+  | { kind: "queued"; queuedId: string }
+  /** 503 `worker_not_ready`: the daemon resumed, the worker did not arrive, and nothing was
+   *  published. The caller owns the text and must re-queue it. */
+  | { kind: "worker_not_ready" }
+  /** 409 `queued_prompt_gone`: the drain or another tab already delivered the named queue row. */
+  | { kind: "queued_gone" }
+  | { kind: "retryable_failure" }
+  | { kind: "non_retryable_failure" };
 
-// LRU-capped module cache keyed by structured view session id. Mirrors the
-// per-session AcpState into `localStorage` under
-// `aoe:acp-state:v1:<id>` so a full page reload (mobile OS evicts
-// the tab, user pulls down a Cloudflare re-auth, PWA cold start)
-// hydrates the reducer from the last-known state and only fetches
-// the seq-delta from the server instead of replaying the entire
-// transcript through the typewriter. See #1132.
-//
-// Versioned key prefix lets us invalidate stored entries when the
-// reducer schema changes meaningfully (bump to `v2:`); a TTL sweep
-// on first mount prunes entries older than STATE_TTL_MS so abandoned
-// sessions don't squat on the per-origin quota forever.
-//
-// The cap prevents long-running dashboards from accumulating state
-// for every structured view session ever opened (Map.set with an existing
-// key is a no-op for ordering, so we delete-then-set to refresh the
-// LRU position). `clearAcpCache(id?)` is exported so the
-// session-delete handler and logout flow can drop stale entries
-// instead of waiting for them to age out.
-const STATE_CACHE_CAP = 32;
-const stateCache = new Map<string, AcpState>();
-
-function storageKey(sessionId: string): string {
-  return STORAGE_KEY_PREFIX + sessionId;
+/** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
+interface PromptDispatchBody {
+  disposition?: "sent" | "steered" | "queued";
+  queued_id?: string;
 }
 
-// Walk `aoe:acp-state:v1:*` keys and remove the single oldest one
-// (by `savedAt`), preferring corrupt entries when present. Returns true
-// when an entry was removed so the caller can retry the write. The
-// whitelist filter is load-bearing: it must never touch `acp:draft:*`
-// or any unrelated key. Drafts are authoritative client-side state and
-// cross-tab subscribers observe their removal immediately, so silently
-// evicting them would be data loss (see #1345 debate).
-function evictOldestPersistedAcpState(currentKey: string): boolean {
-  if (typeof window === "undefined") return false;
+function initialState(sessionId: string | null): AcpState {
+  return (sessionId ? cacheGet(sessionId) : undefined) ?? emptyAcpState();
+}
+
+function acpUrl(sessionId: string, path: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/acp/${path}`;
+}
+
+function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestInit {
+  return { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) };
+}
+
+/** Self-identifies the dashboard to the daemon, which records it as the prompt's origin. */
+const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
+
+async function safeText(res: Response, limit = 200): Promise<string> {
   try {
-    let oldestKey: string | null = null;
-    let oldestTime = Infinity;
-    let firstCorruptKey: string | null = null;
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const k = window.localStorage.key(i);
-      if (!k || !k.startsWith(STORAGE_KEY_PREFIX)) continue;
-      if (k === currentKey) continue;
-      const raw = window.localStorage.getItem(k);
-      if (raw === null) continue;
-      try {
-        const parsed = JSON.parse(raw) as PersistedEntry | null;
-        if (!parsed || typeof parsed.savedAt !== "number" || Number.isNaN(parsed.savedAt)) {
-          if (firstCorruptKey === null) firstCorruptKey = k;
-          continue;
-        }
-        if (parsed.savedAt < oldestTime) {
-          oldestTime = parsed.savedAt;
-          oldestKey = k;
-        }
-      } catch {
-        if (firstCorruptKey === null) firstCorruptKey = k;
-      }
-    }
-    const victim = firstCorruptKey ?? oldestKey;
-    if (!victim) return false;
-    window.localStorage.removeItem(victim);
-    return true;
+    return (await res.text()).slice(0, limit);
   } catch {
-    return false;
+    return "";
   }
 }
 
-/** Project the in-memory reducer state into the shape written to
- *  localStorage. Queued prompts that carry attachments are dropped
- *  entirely: their base64 bytes would blow the per-origin quota, and
- *  persisting the text alone would silently drain a degraded prompt on
- *  reload (e.g. "fix this screenshot:" with no screenshot). The full
- *  row stays in the in-memory `stateCache`, so it survives a component
- *  remount but not a hard page reload. See #1833 / #1000. */
-function toPersistedState(state: AcpState): AcpState {
-  if (!state.queuedPrompts.some((q) => q.attachments?.length)) return state;
-  return {
-    ...state,
-    queuedPrompts: state.queuedPrompts.filter((q) => !q.attachments?.length),
-  };
-}
+/** Shown when the daemon kept a prompt because the session's `before_start` hook failed: plain words, never the hook's output. */
+const HOOK_FAILED_QUEUED_MESSAGE =
+  "The session's before_start hook failed; your message is queued and will be sent when it works.";
 
-function persistState(sessionId: string, state: AcpState): void {
-  const key = storageKey(sessionId);
-  const body = JSON.stringify({
-    savedAt: Date.now(),
-    state: toPersistedState(state),
-  } satisfies PersistedEntry);
-  if (safeSetItem(key, body)) {
-    setQueueCount(sessionId, state.queuedPrompts.length);
-    setRateLimit(sessionId, state.rateLimit);
-    return;
-  }
-  // Storage write failed (likely QuotaExceeded). Evict a single oldest
-  // structured view cache entry and retry exactly once. On a second failure the
-  // cache is best-effort: the next reload replays from the server, so
-  // we stay silent here per the deliberate UX choice for cache writes.
-  if (!evictOldestPersistedAcpState(key)) return;
-  if (safeSetItem(key, body)) {
-    setQueueCount(sessionId, state.queuedPrompts.length);
-    setRateLimit(sessionId, state.rateLimit);
-  }
-}
-
-// Test-only exports so the eviction policy can be exercised without
-// driving the full hook lifecycle. Not part of the public API.
-export const __test = {
-  persistState,
-  loadPersistedState,
-  evictOldestPersistedAcpState,
-  STORAGE_KEY_PREFIX,
+type KeptPrompt = {
+  queuedId: string;
+  message: string;
+  cause: StartupCause | null;
 };
 
-function loadPersistedState(sessionId: string): AcpState | undefined {
-  if (typeof window === "undefined") return undefined;
+/** The queue id of a prompt the daemon kept until the session can launch (sandbox login or `before_start` hook), with what to tell the user. */
+function keptPrompt(status: number, body: string): KeptPrompt | undefined {
   try {
-    const raw = window.localStorage.getItem(storageKey(sessionId));
-    if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as PersistedEntry | null;
-    if (!parsed || typeof parsed.savedAt !== "number" || typeof parsed.state !== "object" || parsed.state === null) {
-      return undefined;
+    const parsed = JSON.parse(body) as {
+      error?: unknown;
+      queued_id?: unknown;
+      message?: unknown;
+      command?: unknown;
+      profile?: unknown;
+    };
+    if (typeof parsed.queued_id !== "string") return undefined;
+    if (status === 409 && parsed.error === SANDBOX_LOGIN_REQUIRED_CODE) {
+      return {
+        queuedId: parsed.queued_id,
+        message: typeof parsed.message === "string" ? parsed.message : "",
+        cause: {
+          kind: "sandbox_login_required",
+          // Present only when the recovery needs `--command`; the login the banner starts takes it.
+          ...(typeof parsed.command === "string" && { command: parsed.command }),
+          // Present only for a session of another profile than the daemon's; the login runs in that profile's file.
+          ...(typeof parsed.profile === "string" && { profile: parsed.profile }),
+        },
+      };
     }
-    if (Date.now() - parsed.savedAt > STATE_TTL_MS) {
-      window.localStorage.removeItem(storageKey(sessionId));
-      return undefined;
+    if (status === 502 && parsed.error === "before_start_hook_failed") {
+      return {
+        queuedId: parsed.queued_id,
+        message: HOOK_FAILED_QUEUED_MESSAGE,
+        cause: null,
+      };
     }
-    const state = parsed.state as Partial<AcpState>;
-    if (typeof state.lastSeq !== "number" || !Array.isArray(state.activity) || !Array.isArray(state.queuedPrompts)) {
-      window.localStorage.removeItem(storageKey(sessionId));
-      return undefined;
-    }
-    // Merge over the current defaults so an entry persisted by an older
-    // bundle gains any fields added since (e.g. `pendingElicitations`);
-    // without this the new code reads `undefined` for a freshly-added
-    // array and crashes on `.map`. Then backfill the seq-counter pair
-    // introduced by #1170; see `normaliseTurnCounters` for the rules.
-    const merged: AcpState = { ...emptyAcpState(), ...(state as AcpState) };
-    return normaliseTurnCounters(merged);
   } catch {
-    return undefined;
-  }
-}
-
-function dropPersistedState(sessionId: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.removeItem(storageKey(sessionId));
-  } catch {
-    // ignore
-  }
-}
-
-function dropAllPersistedState(): void {
-  if (typeof window === "undefined") return;
-  try {
-    const toRemove: string[] = [];
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const k = window.localStorage.key(i);
-      if (k && k.startsWith(STORAGE_KEY_PREFIX)) toRemove.push(k);
-    }
-    for (const k of toRemove) window.localStorage.removeItem(k);
-  } catch {
-    // ignore
-  }
-}
-
-let sweptStorage = false;
-function sweepExpiredStorage(): void {
-  if (sweptStorage) return;
-  sweptStorage = true;
-  if (typeof window === "undefined") return;
-  try {
-    const toRemove: string[] = [];
-    const now = Date.now();
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const k = window.localStorage.key(i);
-      if (!k || !k.startsWith(STORAGE_KEY_PREFIX)) continue;
-      const raw = window.localStorage.getItem(k);
-      if (!raw) {
-        toRemove.push(k);
-        continue;
-      }
-      try {
-        const parsed = JSON.parse(raw) as PersistedEntry | null;
-        if (!parsed || typeof parsed.savedAt !== "number" || now - parsed.savedAt > STATE_TTL_MS) {
-          toRemove.push(k);
-        }
-      } catch {
-        toRemove.push(k);
-      }
-    }
-    for (const k of toRemove) window.localStorage.removeItem(k);
-  } catch {
-    // ignore
-  }
-}
-
-function cacheGet(sessionId: string): AcpState | undefined {
-  const value = stateCache.get(sessionId);
-  if (value !== undefined) {
-    // Touch the LRU position by re-inserting at the back of the Map's
-    // insertion order.
-    stateCache.delete(sessionId);
-    stateCache.set(sessionId, value);
-    return value;
-  }
-  const persisted = loadPersistedState(sessionId);
-  if (persisted !== undefined) {
-    stateCache.set(sessionId, persisted);
-    while (stateCache.size > STATE_CACHE_CAP) {
-      const oldest = stateCache.keys().next().value;
-      if (oldest === undefined) break;
-      stateCache.delete(oldest);
-    }
-    return persisted;
+    // Not JSON: a plain-text error.
   }
   return undefined;
 }
 
-function cacheSet(sessionId: string, value: AcpState): void {
-  stateCache.delete(sessionId);
-  stateCache.set(sessionId, value);
-  while (stateCache.size > STATE_CACHE_CAP) {
-    const oldest = stateCache.keys().next().value;
-    if (oldest === undefined) break;
-    stateCache.delete(oldest);
-  }
-  persistState(sessionId, value);
+function describeError(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
-/** Drop a session's cached state (or the entire cache when called
- *  with no argument). Call from the session-delete handler so the
- *  next session created with the same id doesn't briefly show the
- *  prior transcript on remount. */
-/** How far back of a seq overlap `fetchReplay` requests on every call.
- *  Catches events that landed in the broadcast tail without being
- *  applied by the reducer (e.g. WS connect drain races against the
- *  REST replay call). The reducer's `frame.seq <= state.lastSeq`
- *  dedupe makes the overlap idempotent. See #1100. */
-const REPLAY_OVERLAP = 50;
-
-/** Page size `fetchReplay` requests per call. The server paginates the
- *  replay endpoint and bounds its own page; this stays at or under that
- *  bound so a long session loads over several requests instead of one
- *  giant response. The loop follows `next_cursor` while `has_more`. */
-const REPLAY_PAGE_SIZE = 1000;
-
-export function clearAcpCache(sessionId?: string): void {
-  if (sessionId === undefined) {
-    stateCache.clear();
-    dropAllPersistedState();
-    clearQueueCount();
-  } else {
-    stateCache.delete(sessionId);
-    dropPersistedState(sessionId);
-    clearQueueCount(sessionId);
+/** POST and report a failure as `Could not <verb>` or `Network error <gerund>`, calling `onFail` first. */
+async function postReportingErrors(
+  dispatch: Dispatch<Action>,
+  url: string,
+  init: RequestInit,
+  [verb, gerund]: [string, string],
+  onFail?: () => void,
+): Promise<void> {
+  try {
+    const res = await fetch(url, init);
+    if (res.ok) return;
+    const detail = await safeText(res);
+    onFail?.();
+    dispatch({ kind: "error", message: `Could not ${verb} (${res.status}). ${detail}`.trim() });
+  } catch (e) {
+    onFail?.();
+    dispatch({ kind: "error", message: `Network error ${gerund}: ${describeError(e)}` });
   }
 }
 
-function initialState(sessionId: string | null): AcpState {
-  if (!sessionId) return emptyAcpState();
-  return cacheGet(sessionId) ?? emptyAcpState();
+// POSTs of queued rows belong to the Session, not to a mounted hook. Re-sends of rows the server
+// never confirmed and prompts queued while open run one after another, and each skips a row an
+// earlier one posted. A removal or edit meanwhile finds no row on the server yet, so it is applied
+// to the POST, or after it when the POST was already in flight.
+interface QueuePosts {
+  tail: Promise<void>;
+  posted: Set<string>;
+  removed: Set<string>;
+  edited: Map<string, string>;
+}
+const queuePosts = new Map<string, QueuePosts>();
+// The mounted hooks showing each Session; with none, an acknowledgment goes to its stored state.
+const queueAckTargets = new Map<string, Set<Dispatch<Action>>>();
+
+export function pendingRowIds(state: AcpState): ReadonlySet<string> {
+  return new Set(state.queuedPrompts.filter((q) => q.pending).map((q) => q.id));
 }
 
-export function acpHookReducer(state: AcpState, action: Action): AcpState {
-  return reducer(state, action);
+/** True when a row became pending (enqueued) or stopped being pending (confirmed, removed, delivered). */
+export function pendingRowsChanged(before: ReadonlySet<string>, state: AcpState): boolean {
+  const now = pendingRowIds(state);
+  return now.size !== before.size || [...now].some((id) => !before.has(id));
 }
 
-/** Build the single combined prompt fired when
- *  `acp.queue_drain_mode = combined` and the agent transitions to
- *  idle with a non-empty queue. Joins every queued entry's text with a
- *  blank line so the agent sees them as one batch follow-up. Extracted
- *  for testability; consumed by the drain effect below. See #1031. */
-export function combineQueuedPrompts(queue: ReadonlyArray<QueuedPrompt>): string {
-  // Skip empty entries: an attachment-only queued prompt carries no
-  // text, and gluing its "" in would leave stray blank-line separators.
-  return queue
-    .map((q) => q.text)
-    .filter((t) => t.length > 0)
-    .join("\n\n");
-}
-
-/** Outcome of an approval-resolve POST: the card should clear, or an
- *  error banner should show. Pure so it can be unit-tested without the
- *  full hook. See #1821. */
-export type ApprovalResolveOutcome = { kind: "resolved" } | { kind: "error"; message: string };
-
-/** Classify an approval-resolve response. A 204 (ok) or a 404 whose body
- *  names *this* nonce both mean "this card is done" and clear it; any other
- *  failure (a session-gone 404, or a 404 that doesn't name the nonce)
- *  surfaces an error. Matching the nonce keeps a generic 404 from silently
- *  clearing the clicked card. See #1821. */
-export function classifyApprovalResolveResponse(
-  ok: boolean,
-  status: number,
-  detail: string,
-  nonce: string,
-): ApprovalResolveOutcome {
-  if (ok) return { kind: "resolved" };
-  if (status === 404 && /no pending approval/i.test(detail) && detail.includes(nonce)) {
-    return { kind: "resolved" };
+function acknowledgeQueued(sessionId: string, action: Action): void {
+  const targets = queueAckTargets.get(sessionId);
+  if (targets?.size) {
+    for (const target of targets) target(action);
+    return;
   }
-  return {
-    kind: "error",
-    message: `Could not resolve approval (${status}). ${detail}`.trim(),
+  const stored = cacheGet(sessionId);
+  if (!stored) return;
+  cacheSet(sessionId, reducer(stored, action));
+  flushPersist(sessionId);
+}
+
+function postQueuedInOrder(sessionId: string, task: (entry: QueuePosts) => Promise<void>): Promise<void> {
+  const entry = queuePosts.get(sessionId) ?? {
+    tail: Promise.resolve(),
+    posted: new Set<string>(),
+    removed: new Set<string>(),
+    edited: new Map<string, string>(),
   };
-}
-
-/** Classify an elicitation-resolve response. Mirrors
- *  `classifyApprovalResolveResponse`: a 204 or a 404 naming *this* nonce
- *  (the question already resolved or was torn down server-side) both clear
- *  the card; anything else surfaces an error. */
-export function classifyElicitationResolveResponse(
-  ok: boolean,
-  status: number,
-  detail: string,
-  nonce: string,
-): ApprovalResolveOutcome {
-  if (ok) return { kind: "resolved" };
-  if (status === 404 && /no pending elicitation/i.test(detail) && detail.includes(nonce)) {
-    return { kind: "resolved" };
-  }
-  return {
-    kind: "error",
-    message: `Could not resolve question (${status}). ${detail}`.trim(),
+  const run = entry.tail.then(() => task(entry));
+  entry.tail = run;
+  queuePosts.set(sessionId, entry);
+  const settle = () => {
+    if (queuePosts.get(sessionId)?.tail === run) queuePosts.delete(sessionId);
   };
+  run.then(settle, settle);
+  return run;
 }
 
-export function reducer(state: AcpState, action: Action): AcpState {
-  if (action.kind === "frame") {
-    return applyEvent(state, action.frame);
+/** Posts one row and confirms it; false only when its POST failed. */
+async function postQueuedRow(
+  sessionId: string,
+  entry: QueuePosts,
+  row: Parameters<typeof enqueueServerPrompt>[1],
+): Promise<boolean> {
+  if (entry.posted.has(row.id) || entry.removed.has(row.id)) return true;
+  let sent = entry.edited.get(row.id) ?? row.text;
+  const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent });
+  if (!saved) return false;
+  // A DELETE or PATCH sent while this POST was in flight may have reached the server first.
+  if (entry.removed.has(row.id)) {
+    await removeServerQueuedPrompt(sessionId, row.id);
+    return true;
   }
-  if (action.kind === "frames") {
-    return action.frames.reduce(applyEvent, state);
+  let latest = entry.edited.get(row.id);
+  while (latest !== undefined && latest !== sent) {
+    sent = latest;
+    await editServerQueuedPrompt(sessionId, row.id, sent);
+    latest = entry.edited.get(row.id);
   }
-  if (action.kind === "lagged") {
-    return { ...state, lagged: true };
-  }
-  if (action.kind === "lagged_resolved") {
-    return { ...state, lagged: false };
-  }
-  if (action.kind === "error") {
-    return { ...state, lastError: action.message };
-  }
-  if (action.kind === "clear_error") {
-    return { ...state, lastError: null };
-  }
-  if (action.kind === "approval_resolved_locally") {
-    // Optimistically drop the approval card once the server has accepted
-    // the decision (204) or reports the nonce already gone (404), instead
-    // of waiting on the ApprovalResolved broadcast, which the seq dedupe
-    // can swallow and leave the card stuck. See #1821.
-    const pendingApprovals = state.pendingApprovals.filter((a) => a.nonce !== action.nonce);
-    // Only clear the error banner when a card was actually removed, so a
-    // duplicate or stale action can't quietly hide an unrelated error.
-    const removed = pendingApprovals.length !== state.pendingApprovals.length;
-    return {
-      ...state,
-      lastError: removed ? null : state.lastError,
-      pendingApprovals,
-    };
-  }
-  if (action.kind === "elicitation_resolved_locally") {
-    // Optimistically drop the elicitation card once the server accepts the
-    // resolution (204) or reports the nonce gone (404), instead of waiting
-    // on the ElicitationResolved broadcast, which the seq dedupe can drop.
-    const pendingElicitations = state.pendingElicitations.filter((e) => e.nonce !== action.nonce);
-    const removed = pendingElicitations.length !== state.pendingElicitations.length;
-    return {
-      ...state,
-      lastError: removed ? null : state.lastError,
-      pendingElicitations,
-    };
-  }
-  if (action.kind === "hydrate") {
-    return action.state;
-  }
-  if (action.kind === "user_prompt") {
-    // Bump `pendingUserPromptSeq` rather than touching `turnActive`
-    // directly. `turnActive` derives from `pendingUserPromptSeq >
-    // lastStoppedSeq`; the derived alias is recomputed here so any
-    // existing `state.turnActive` reads stay consistent without a
-    // selector hop. Without this the late `Stopped` from the prior
-    // turn could clobber the spinner mid follow-up. See #1170.
-    const pendingUserPromptSeq = state.pendingUserPromptSeq + 1;
-    return {
-      ...state,
-      activity: state.activity.concat({
-        id: `user-${Date.now()}-${state.activity.length}`,
-        kind: "user_prompt",
-        text: action.text,
-        attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
-        at: new Date().toISOString(),
-      }),
-      assistantMessage: "",
-      // A fresh prompt clears stale errors: the user has indicated
-      // they're trying again, so don't keep nagging them.
-      startupError: null,
-      lastError: null,
-      pendingUserPromptSeq,
-      turnActive: isTurnActive({
-        pendingUserPromptSeq,
-        lastStoppedSeq: state.lastStoppedSeq,
-      }),
-    };
-  }
-  if (action.kind === "prompt_send_rejected") {
-    // Optimistic submit already bumped pendingUserPromptSeq. When the
-    // prompt POST is rejected client-side (for example unsupported
-    // attachments), retire exactly one pending turn so Stop unlocks and
-    // the composer returns to idle without waiting for a Stopped frame
-    // that will never arrive.
-    const lastStoppedSeq = Math.min(state.lastStoppedSeq + 1, state.pendingUserPromptSeq);
-    return {
-      ...state,
-      inFlightTool: null,
-      lastStoppedSeq,
-      turnActive: isTurnActive({
-        pendingUserPromptSeq: state.pendingUserPromptSeq,
-        lastStoppedSeq,
-      }),
-    };
-  }
-  if (action.kind === "enqueue_prompt") {
-    const entry: QueuedPrompt = {
-      id: `q-${Date.now()}-${state.queuedPrompts.length}`,
-      text: action.text,
-      queuedAt: new Date().toISOString(),
-      ...(action.attachments && action.attachments.length > 0 ? { attachments: action.attachments } : {}),
-    };
-    return { ...state, queuedPrompts: state.queuedPrompts.concat(entry) };
-  }
-  if (action.kind === "dequeue_prompt") {
-    return {
-      ...state,
-      queuedPrompts: state.queuedPrompts.filter((q) => q.id !== action.id),
-    };
-  }
-  if (action.kind === "dequeue_prompts_by_id") {
-    if (action.ids.length === 0) return state;
-    const drop = new Set(action.ids);
-    return {
-      ...state,
-      queuedPrompts: state.queuedPrompts.filter((q) => !drop.has(q.id)),
-    };
-  }
-  if (action.kind === "edit_queued_prompt") {
-    return {
-      ...state,
-      queuedPrompts: state.queuedPrompts.map((q) => (q.id === action.id ? { ...q, text: action.text } : q)),
-    };
-  }
-  if (action.kind === "clear_queue") {
-    return { ...state, queuedPrompts: [] };
-  }
-  if (action.kind === "dismiss_primer") {
-    // Clear the offer entirely so it doesn't re-render on session
-    // re-mount. A subsequent SessionContextReset re-seeds the field
-    // with a new `resetSeq`, which the banner reads as a fresh
-    // incident and shows again. See #1110.
-    return { ...state, contextPrimerAvailable: null };
-  }
-  if (action.kind === "dismiss_rejected_prompt") {
-    return {
-      ...state,
-      rejectedPrompts: state.rejectedPrompts.filter((r) => r.id !== action.id),
-    };
-  }
-  if (action.kind === "dismiss_mode_switch_failed") {
-    return { ...state, modeSwitchFailed: null };
-  }
-  if (action.kind === "set_pending_config_option") {
-    return {
-      ...state,
-      pendingConfigOption: { configId: action.configId, value: action.value },
-    };
-  }
-  if (action.kind === "clear_pending_config_option") {
-    return { ...state, pendingConfigOption: null };
-  }
-  if (action.kind === "clear_pending_config_option_if_match") {
-    if (state.pendingConfigOption?.configId === action.configId && state.pendingConfigOption?.value === action.value) {
-      return { ...state, pendingConfigOption: null };
+  entry.posted.add(row.id);
+  // Confirmed, so a list that no longer has it (delivered) drops it instead of keeping it to re-send.
+  acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id: row.id });
+  return true;
+}
+
+function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
+  return postQueuedInOrder(sessionId, async (entry) => {
+    for (const q of rows) {
+      await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
     }
-    return state;
-  }
-  if (action.kind === "dismiss_config_option_switch_failed") {
-    return { ...state, configOptionSwitchFailed: null };
-  }
-  return emptyAcpState();
+  });
 }
 
-export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
-
-/** Reconnect backoff: 1s, 2s, 4s, 8s, 16s, 30s, 30s (cap). Seven
- *  attempts cover the common mobile-background / Cloudflare-idle /
- *  WiFi-flap recovery shapes without flooding the daemon when the
- *  backend is genuinely down. After the cap, the UI surfaces a manual
- *  "Tap to retry" affordance via `manualReconnect`. Mirrors the
- *  retry envelope already used by `useTerminal` (#1009 / #1107). */
-const ACP_MAX_RETRIES = 7;
-const ACP_RETRY_BASE_MS = 1000;
-const ACP_RETRY_CAP_MS = 30000;
-export function acpRetryDelayMs(attempt: number): number {
-  return Math.min(ACP_RETRY_CAP_MS, ACP_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1));
+function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
+  const entry = queuePosts.get(sessionId);
+  if (entry) for (const id of ids) entry.removed.add(id);
 }
-export const ACP_MAX_RETRIES_EXPORT = ACP_MAX_RETRIES;
+
+function markQueuedEdited(sessionId: string, id: string, text: string): void {
+  queuePosts.get(sessionId)?.edited.set(id, text);
+}
+
+// Counts local queue edits, removals, and clears, bumped at issue and again when the server call settles.
+// One monotonic counter, not per session: another session's bump only costs a spare re-list.
+let queueMutations = 0;
+
+function bumpQueueMutations(): void {
+  queueMutations += 1;
+}
+
+// In-flight edit, removal, and clear requests per session; a list waits only for its own session's,
+// so it never snapshots uncommitted state and another session's write never delays it.
+const queueWrites = new Map<string, Set<Promise<unknown>>>();
+
+function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
+  const tracked: Promise<unknown> = write.finally(() => {
+    const writes = queueWrites.get(sessionId);
+    writes?.delete(tracked);
+    if (!writes?.size) queueWrites.delete(sessionId);
+    bumpQueueMutations();
+  });
+  let writes = queueWrites.get(sessionId);
+  if (!writes) queueWrites.set(sessionId, (writes = new Set()));
+  writes.add(tracked);
+}
+
+/** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
+const QUEUE_LIST_RETRY_MS = [2000, 5000, 15000];
 
 export function useAcpSession(
   sessionId: string | null,
-  /** Live structured view worker lifecycle from `SessionResponse.acp_worker_state`.
-   *  When not `"running"`, the drain effect parks queued prompts so they
-   *  don't dispatch into a worker that isn't online yet. Defaults to
-   *  `"running"` so non-structured view / pre-#1088 call sites keep working. */
-  workerState: "absent" | "resuming" | "running" = "running",
-  /** RFC3339 archived-at, or null. `sendPrompt` clears this server-side
-   *  (via PATCH /api/sessions/{id}/archive) before enqueueing so the
-   *  reconciler stops skipping the session and respawns the worker.
-   *  See #1581. */
+  /** Queued prompts can be sent immediately only while the worker is running. */
+  workerState: "absent" | "resuming" | "running" | "stopping" = "running",
   archivedAt: string | null = null,
-  /** RFC3339 snoozed-until, or null. Same wake purpose as
-   *  `archivedAt`, via PATCH /api/sessions/{id}/snooze with
-   *  `{ minutes: null }`. See #1581. */
   snoozedUntil: string | null = null,
+  /** The session list's `queued_count`; a change means another client may have changed the queue. */
+  polledQueuedCount?: number,
 ) {
-  // Sweep stale persisted state entries on first hook mount in this
-  // module's lifetime. Idempotent (guarded by `sweptStorage`) so the
-  // cost is one full localStorage scan per page load.
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
-  const [status, setStatus] = useState<ConnectionStatus>("connecting");
-  // Mirror the worker state into a ref so the drain effect always sees
-  // the latest value without re-running on every poll.
-  const workerStateRef = useRef(workerState);
+  const archivedAtRef = useLatestRef(archivedAt);
+  const snoozedUntilRef = useLatestRef(snoozedUntil);
+  const sessionIdRef = useLatestRef(sessionId);
+  const unconfirmedRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    workerStateRef.current = workerState;
-  }, [workerState]);
-  // Mirror the triage timestamps onto refs so `sendPrompt`'s wake
-  // step always sees the freshest value without forcing a re-create
-  // of the callback (the dep churn would also blow `dispatchPromptNow`
-  // away on every poll). See #1581.
-  const archivedAtRef = useRef(archivedAt);
-  const snoozedUntilRef = useRef(snoozedUntil);
-  useEffect(() => {
-    archivedAtRef.current = archivedAt;
-  }, [archivedAt]);
-  useEffect(() => {
-    snoozedUntilRef.current = snoozedUntil;
-  }, [snoozedUntil]);
-  // Drain mode is sourced from the daemon's resolved `[acp]` config
-  // and republished via `AcpPrefsProvider` (App.tsx). Held in a ref
-  // so the drain effect's pop logic always sees the latest value
-  // without re-running the effect on every toggle. See #1031.
-  const { queueDrainMode, replayEvents } = useAcpPrefs();
-  const drainModeRef = useRef(queueDrainMode);
-  useEffect(() => {
-    drainModeRef.current = queueDrainMode;
-  }, [queueDrainMode]);
-  // Clear-conversation aliases for the session's active agent. The drain
-  // effect needs them to slice the queued-prompt snapshot at clear-command
-  // boundaries so `/clear` (claude) / `/new` (codex, opencode) fires as a
-  // standalone POST instead of being glued into a multi-paragraph combined
-  // prompt; the server's `is_clear_command` is head-anchored on a trimmed
-  // prompt, and an agent SDK receiving `/clear\n\n<follow-up>` does not
-  // see a clean clear boundary. See #1356.
-  const agentProfile = useAgentProfile();
-  const clearAliasesRef = useRef(agentProfile.clearAliases);
-  useEffect(() => {
-    clearAliasesRef.current = agentProfile.clearAliases;
-  }, [agentProfile.clearAliases]);
-  // Mirror the server-side retention cap onto the reducer's
-  // in-memory activity buffer. Without this, a frontend-only 200-row
-  // cap clipped the rendered transcript regardless of what the user
-  // set on the server side (#1111). 0 means unlimited.
-  useEffect(() => {
-    setActivityLimit(replayEvents);
-  }, [replayEvents]);
-  // Mirror status into a ref so sendPrompt's stable callback can short
-  // circuit when the WS is closed without re-creating the callback on
-  // every status flip (which would invalidate downstream memoised
-  // handlers).
-  const statusRef = useRef<ConnectionStatus>("connecting");
-  useEffect(() => {
-    statusRef.current = status;
-  }, [status]);
-
-  // Mirror every state change into the module-level cache so that on
-  // remount (e.g. user navigates back to the structured view tab) we hydrate
-  // from the last-known state instead of staring at an empty chat
-  // until the WS connection completes.
-  // Use a ref so the effect doesn't depend on sessionId directly,
-  // satisfying react-you-might-not-need-an-effect/no-event-handler.
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
-  useEffect(() => {
-    if (sessionIdRef.current) cacheSet(sessionIdRef.current, state);
-  }, [state]);
-  const wsRef = useRef<WebSocket | null>(null);
-  // Auto-reconnect machinery (#1130). retryCountRef is the persistent
-  // attempt counter across `onclose` -> scheduled `connect()` cycles;
-  // retryTimerRef holds the pending setTimeout so manualReconnect can
-  // cancel a backed-off retry without leaking it. countdownTimerRef
-  // drives the per-second `retryCountdown` decrement that the banner
-  // renders. connectRef is the stable indirection so listeners
-  // installed outside the connection effect (visibilitychange, online,
-  // pageshow) can dial without re-creating the listeners.
-  //
-  // dialGenRef is a monotonic generation counter. Every connect() call
-  // bumps it; each in-flight IIFE captures its generation at entry and
-  // bails (or no-ops in its WS handlers) once the current generation
-  // moves past it. Without this, a visibilitychange / manualReconnect
-  // that fires while a prior IIFE is mid-`await fetchReplay` allocates
-  // a second WS, and the orphaned first WS's onclose still nulls
-  // wsRef.current and schedules a retry on top of a healthy socket.
-  const retryCountRef = useRef(0);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const connectRef = useRef<(() => void) | null>(null);
-  const dialGenRef = useRef(0);
-  const [reconnecting, setReconnecting] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-  const [retryCountdown, setRetryCountdown] = useState(0);
-  // Track lastSeq in a ref so the snapshot fetcher always sees the
-  // latest value without re-running the effect when it changes.
-  // The ref is updated inside an effect (not during render) to keep
-  // the react-hooks linter happy; fetchReplay only ever runs from
-  // an event handler or another effect, so the one-tick lag is fine.
-  const lastSeqRef = useRef(0);
-  useEffect(() => {
-    lastSeqRef.current = state.lastSeq;
-  }, [state.lastSeq]);
-  // Flips true the first time the WS opens for this session and
-  // resets on session change. Lets the SystemNotices banner copy
-  // distinguish "first connect, worker still spawning" from
-  // "reconnecting after a real drop". The prior wording was misleading
-  // on brand-new sessions; see #1106.
-  // Derive hasEverOpened reset from sessionId changes during render
-  // rather than in a useEffect, to satisfy
-  // react-you-might-not-need-an-effect/no-adjust-state-on-prop-change.
-  const [hasEverOpened, setHasEverOpened] = useState(false);
-  const prevSessionId1Ref = useRef(sessionId);
-  if (sessionId !== prevSessionId1Ref.current) {
-    prevSessionId1Ref.current = sessionId;
-    setHasEverOpened(false);
-  }
-
-  // Ref-indirected setState helpers so the session effect can call them
-  // without the plugin seeing direct setState calls inside an effect that
-  // also subscribes to external stores. Refs are opaque to static analysis.
-  const setStatusRef = useRef(setStatus);
-  setStatusRef.current = setStatus;
-  const setReconnectingRef = useRef(setReconnecting);
-  setReconnectingRef.current = setReconnecting;
-  const setRetryCountRef = useRef(setRetryCount);
-  setRetryCountRef.current = setRetryCount;
-  const setRetryCountdownRef = useRef(setRetryCountdown);
-  setRetryCountdownRef.current = setRetryCountdown;
-  const setHasEverOpenedRef = useRef(setHasEverOpened);
-  setHasEverOpenedRef.current = setHasEverOpened;
-
-  // clearRetryTimers is shared across the session effect (scheduleReconnect,
-  // connect cleanup) and the auto-reconnect trigger effect below. Defined
-  // as a useCallback (not inlined in any effect) so the reactive listeners
-  // can reference it without re-subscribing.
-  const clearRetryTimers = useCallback(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (countdownTimerRef.current) {
-      clearInterval(countdownTimerRef.current);
-      countdownTimerRef.current = null;
-    }
-  }, []);
-
-  // Stable callback ref for visibility/online/pageshow triggers so the
-  // reactive effects below can reconnect without depending on sessionId
-  // (satisfies react-you-might-not-need-an-effect/no-event-handler).
-  const tryAutoReconnectRef = useRef<() => void>(() => {});
-  tryAutoReconnectRef.current = () => {
-    const ws = wsRef.current;
-    const ready = ws?.readyState;
-    if (ready === WebSocket.OPEN || ready === WebSocket.CONNECTING) return;
-    retryCountRef.current = 0;
-    setRetryCount(0);
-    setRetryCountdown(0);
-    clearRetryTimers();
-    connectRef.current?.();
-  };
-
-  // Subscribe to visibility+pageshow and online via useSyncExternalStore
-  // so no effect directly subscribes to an external store, satisfying
-  // react-you-might-not-need-an-effect/no-external-store-subscription.
-  const visCounterRef = useRef(0);
-  const subscribeVisibility = useCallback((cb: () => void) => {
-    const handler = () => {
-      visCounterRef.current += 1;
-      cb();
-    };
-    document.addEventListener("visibilitychange", handler);
-    window.addEventListener("pageshow", handler);
-    return () => {
-      document.removeEventListener("visibilitychange", handler);
-      window.removeEventListener("pageshow", handler);
-    };
-  }, []);
-  const getVisibilitySnapshot = useCallback(() => visCounterRef.current, []);
-  const visCounter = useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, () => 0);
-
-  const isOnline = useSyncExternalStore(
-    (cb: () => void) => {
-      window.addEventListener("online", cb);
-      window.addEventListener("offline", cb);
-      return () => {
-        window.removeEventListener("online", cb);
-        window.removeEventListener("offline", cb);
-      };
+    if (!sessionIdRef.current) return;
+    cacheSet(sessionIdRef.current, state);
+    // An unconfirmed row is the only retry copy, and a confirmed one must not be re-sent by another window, so persist both now.
+    if (pendingRowsChanged(unconfirmedRef.current, state)) flushPersist(sessionIdRef.current);
+    unconfirmedRef.current = pendingRowIds(state);
+  }, [state, sessionIdRef]);
+  // Separate from the `[state]` effect: its cleanup runs on every state change and would defeat the throttle.
+  useEffect(
+    () => () => {
+      // Cleanup on session switch or unmount.
+      // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+      if (sessionId) flushPersist(sessionId);
     },
-    () => navigator.onLine,
-    () => true, // SSR guard
+    [sessionId],
   );
+  const queuedPromptsRef = useLatestRef(state.queuedPrompts);
+  const connection = useAcpConnection(sessionId, sessionIdRef, state, dispatch);
+  const { status, lastActivityRef } = connection;
 
-  // React to visibility/pageshow events: reconnect when page is restored
-  // from background or bfcache. Skip the initial mount to avoid a
-  // redundant connect() alongside the session effect's connect().
-  const isFirstVis = useRef(true);
-  useEffect(() => {
-    if (isFirstVis.current) {
-      isFirstVis.current = false;
-      return;
-    }
-    tryAutoReconnectRef.current();
-  }, [visCounter]);
-
-  // React to online transitions: reconnect when the OS rejoins the
-  // network (Cloudflare kills tunnel WSs after ~100s of offline).
-  const prevOnlineRef = useRef(isOnline);
-  useEffect(() => {
-    if (!prevOnlineRef.current && isOnline) {
-      tryAutoReconnectRef.current();
-    }
-    prevOnlineRef.current = isOnline;
-  }, [isOnline]);
-
-  // Timestamp (ms) of the most recent applied frame. Read by the
-  // "Force end turn" escape hatch in WorkingSpinner: when `turnActive`
-  // is true and `Date.now() - lastActivity` exceeds the configured
-  // threshold, the spinner offers the button. Kept as a ref (not
-  // reducer state) so updating it on every frame doesn't trigger a
-  // rerender; the spinner polls the ref on its own 1s timer. See
-  // #1100 (C).
-  // Initialised to 0; bumped to a real timestamp on first applied
-  // frame or first user submit. Date.now() at render time would trip
-  // react-hooks/purity (renders must be deterministic), and the zero
-  // sentinel does the right thing on first read since
-  // `Date.now() - 0` is enormous and the spinner only checks against
-  // it while `turnActive` is true (false on a freshly-mounted hook).
-  const lastActivityRef = useRef<number>(0);
-
-  const fetchReplay = useCallback(async (sid: string) => {
-    try {
-      // Defensive overlap: re-fetch from `lastSeq - REPLAY_OVERLAP`
-      // instead of `lastSeq` so events that landed in the broadcast
-      // tail without being applied (WS-vs-replay race, broadcast lag
-      // window, etc.) get a second chance. The reducer's
-      // `frame.seq <= state.lastSeq` dedupe drops the overlap, so
-      // this is idempotent. See #1100.
-      const firstSince = Math.max(0, lastSeqRef.current - REPLAY_OVERLAP);
-      let cursor = firstSince;
-      // Snapshot the highest seq seen on the first page and stop there:
-      // events appended after replay began arrive over the live WS and
-      // are deduped, so chasing them here would never converge on a
-      // busy session. Captured from page one's `highest_seq`.
-      let target: number | null = null;
-      for (;;) {
-        const res = await fetch(
-          `/api/sessions/${encodeURIComponent(sid)}/acp/replay?since=${cursor}&limit=${REPLAY_PAGE_SIZE}`,
-          { credentials: "same-origin" },
+  // Resolvers throw on failure so the card re-enables and the same nonce can be resubmitted.
+  const resolveApproval = useCallback(
+    async (nonce: string, decision: ApprovalDecision, optionId?: string) => {
+      if (!sessionId) return;
+      let res: Response;
+      try {
+        res = await fetch(
+          acpUrl(sessionId, `approvals/${encodeURIComponent(nonce)}`),
+          jsonPost(optionId === undefined ? { decision } : { decision, option_id: optionId }),
         );
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          frames: AcpFrame[];
-          lost: boolean;
-          highest_seq: number;
-          next_cursor?: number | null;
-          has_more?: boolean;
-        };
-        if (target === null) {
-          target = data.highest_seq;
-          // Detect a server-side seq reset: the supervisor's per-session
-          // counter has been forgotten (acp_disable → acp_enable,
-          // or session delete+recreate with the same id), so the new
-          // conversation is starting fresh from seq=1. Without this reset
-          // the client-side dedupe would drop the new events because
-          // `frame.seq <= state.lastSeq` is true. Only meaningful on the
-          // first page, where `cursor` is the client's resume point.
-          if (data.highest_seq < firstSince) {
-            dispatch({ kind: "reset" });
-          }
-        }
-        // Honor `lost` on every page: a retention prune between pages
-        // can open a real gap after page one, so surface it via the
-        // existing `lagged` flag and let the user reload for the full
-        // transcript. Stop the loop; a partial transcript is wrong.
-        if (data.lost) {
-          dispatch({ kind: "lagged", skipped: data.highest_seq });
-          return;
-        }
-        if (data.frames.length > 0) {
-          dispatch({ kind: "frames", frames: data.frames });
-        }
-        const next = data.next_cursor;
-        if (data.has_more && next != null && next > cursor && next < target) {
-          cursor = next;
-          continue;
-        }
-        break;
+      } catch (e) {
+        dispatch({ kind: "error", message: `Network error resolving approval: ${describeError(e)}` });
+        throw e;
       }
-      dispatch({ kind: "lagged_resolved" });
-    } catch {
-      // Network failure: leave the lagged flag set so the user
-      // sees something is wrong rather than silently dropping
-      // frames.
-    }
-  }, []);
-
-  // Derive status and retry state from sessionId changes during render,
-  // not in a useEffect, to satisfy
-  // react-you-might-not-need-an-effect/no-adjust-state-on-prop-change
-  // and react-hooks/set-state-in-effect.
-  const prevSessionId2Ref = useRef(sessionId);
-  if (sessionId !== prevSessionId2Ref.current) {
-    prevSessionId2Ref.current = sessionId;
-    if (!sessionId) {
-      setStatus("closed");
-    } else {
-      setStatus("connecting");
-    }
-    setReconnecting(false);
-    setRetryCount(0);
-    setRetryCountdown(0);
-  }
-
-  useEffect(() => {
-    if (!sessionId) {
-      statusRef.current = "closed";
-      return;
-    }
-    // Hydrate the reducer from the per-session cache rather than
-    // resetting to empty. fetchReplay will then top up anything that
-    // happened on the server while this component was unmounted using
-    // the cached lastSeq as the `since` cursor.
-    dispatch({
-      kind: "hydrate",
-      state: cacheGet(sessionId) ?? emptyAcpState(),
-    });
-    statusRef.current = "connecting";
-    retryCountRef.current = 0;
-
-    // Set up cancellation so the cleanup function can stop a pending
-    // open if the effect re-runs (sessionId change) before the WS dial
-    // completed. Without this, a fast session-switch could leak a WS
-    // that fires onmessage into a now-stale reducer.
-    let cancelled = false;
-
-    const scheduleReconnect = () => {
-      if (cancelled) return;
-      if (retryCountRef.current >= ACP_MAX_RETRIES) {
-        setReconnectingRef.current(false);
-        setRetryCountRef.current(retryCountRef.current);
-        setRetryCountdownRef.current(0);
+      const detail = res.ok ? "" : await safeText(res);
+      const outcome = classifyResolveResponse("approval", res.ok, res.status, detail, nonce);
+      if (outcome.kind === "resolved") {
+        dispatch({ kind: "approval_resolved_locally", nonce });
         return;
       }
-      retryCountRef.current += 1;
-      const attempt = retryCountRef.current;
-      const delayMs = acpRetryDelayMs(attempt);
-      let countdown = Math.ceil(delayMs / 1000);
-      setReconnectingRef.current(true);
-      setRetryCountRef.current(attempt);
-      setRetryCountdownRef.current(countdown);
-      clearRetryTimers();
-      countdownTimerRef.current = setInterval(() => {
-        countdown -= 1;
-        if (countdown > 0) setRetryCountdownRef.current(countdown);
-      }, 1000);
-      retryTimerRef.current = setTimeout(() => {
-        if (countdownTimerRef.current) {
-          clearInterval(countdownTimerRef.current);
-          countdownTimerRef.current = null;
-        }
-        connectRef.current?.();
-      }, delayMs);
-    };
-
-    const connect = () => {
-      if (cancelled) return;
-      // Cancel any pending scheduled retry; a fresh dial supersedes it.
-      clearRetryTimers();
-      // Close any prior socket synchronously so its handlers fire (and
-      // get filtered out by the generation check below) before the new
-      // dial starts. Without this, the orphan's `onclose` can land
-      // after the new WS opens and re-arm scheduleReconnect on top of
-      // a healthy connection.
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // ignore
-        }
-        wsRef.current = null;
-      }
-      dialGenRef.current += 1;
-      const myGen = dialGenRef.current;
-      const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
-      statusRef.current = "connecting";
-      void (async () => {
-        // Order: replay first, then open WS. Today the server's WS
-        // on-connect drain and the REST replay endpoint read the same
-        // disk store; awaiting the replay before the dial gives the
-        // reducer a known-correct `lastSeq` so the WS subscribes from a
-        // settled cursor instead of racing two delivery paths. Without
-        // this, an event landing during the dial window could be
-        // delivered by both paths in different orders, and the dedupe
-        // would drop later applies, which is exactly the "Stopped never
-        // reaches the reducer" failure mode in #1100.
-        await fetchReplay(sessionId);
-        if (!isCurrentDial()) return;
-
-        const token = getToken();
-        const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        // Pass `?since=<lastSeq>` so the server's on-connect drain only
-        // resends events newer than what we already have. Without this,
-        // a long-running session resends its full transcript on every
-        // reconnect (page refresh / mobile flap), which can be tens of
-        // MB at the retention cap.
-        const since = lastSeqRef.current;
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${since}`;
-
-        // Subprotocols carry both factors on a WS upgrade:
-        //   - `aoe-auth` is the legacy signalling protocol the server
-        //     expects to see.
-        //   - the bare `<token>` is the first-factor auth token
-        //     (kept for backward compatibility with PWA tabs that
-        //     loaded before the prefixed format landed).
-        //   - `aoe-device.<binding-secret>` is the device-binding
-        //     second factor introduced in #1131. The middleware
-        //     enforces this when passphrase login is configured.
-        let bindingSecret: string | null = null;
-        try {
-          bindingSecret = getOrCreateDeviceBindingSecret();
-        } catch {
-          // Storage / crypto unavailable; the server will reject this
-          // upgrade with 401 and the login page will surface the cause.
-        }
-        const protocols: string[] = ["aoe-auth"];
-        if (token) protocols.push(token);
-        if (bindingSecret) protocols.push(`aoe-device.${bindingSecret}`);
-        const ws = new WebSocket(url, protocols);
-        wsRef.current = ws;
-
-        // Set the ref synchronously alongside setState so sendPrompt's
-        // gate (which reads the ref) doesn't race the next render.
-        // Without this, a click landing in the same event-loop tick as
-        // `onclose` could see statusRef.current === "open" and dispatch
-        // an optimistic prompt against a closed socket.
-        //
-        // Every handler additionally checks `isCurrentDial()`: an
-        // orphaned WS from a superseded connect() must not flip status,
-        // null wsRef.current, or schedule a retry on top of the new
-        // healthy socket.
-        ws.onopen = () => {
-          if (!isCurrentDial()) {
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            return;
-          }
-          statusRef.current = "open";
-          setStatusRef.current("open");
-          setHasEverOpenedRef.current(true);
-          // A live socket is the right moment to reset the retry
-          // envelope: a future close from here is a genuinely new
-          // failure, not a continuation of the prior backoff chain.
-          retryCountRef.current = 0;
-          setReconnectingRef.current(false);
-          setRetryCountRef.current(0);
-          setRetryCountdownRef.current(0);
-        };
-        ws.onerror = () => {
-          if (!isCurrentDial()) return;
-          statusRef.current = "error";
-          setStatusRef.current("error");
-        };
-        ws.onclose = () => {
-          if (!isCurrentDial()) return;
-          statusRef.current = "closed";
-          setStatusRef.current("closed");
-          wsRef.current = null;
-          scheduleReconnect();
-        };
-        ws.onmessage = (ev) => {
-          if (!isCurrentDial()) return;
-          try {
-            const data = JSON.parse(ev.data) as AcpFrame | { kind: "lagged"; skipped?: number };
-            if (
-              typeof data === "object" &&
-              data !== null &&
-              "kind" in data &&
-              (data as { kind?: unknown }).kind === "lagged"
-            ) {
-              const skipped = (data as unknown as { skipped?: number }).skipped ?? 0;
-              dispatch({ kind: "lagged", skipped });
-              // Try to recover via the snapshot endpoint.
-              fetchReplay(sessionId);
-              return;
-            }
-            if (typeof data === "object" && data !== null && "session_id" in data && "event" in data) {
-              // Every incoming live frame is an "activity" tick for the
-              // force-end-turn watchdog: as long as the agent is
-              // streaming, the spinner stays "honest" and the escape
-              // hatch doesn't appear. See WorkingSpinner in StructuredView.
-              lastActivityRef.current = Date.now();
-              dispatch({ kind: "frame", frame: data as AcpFrame });
-            }
-          } catch {
-            // Ignore malformed frames; the server should never send them.
-          }
-        };
-      })();
-    };
-    connectRef.current = connect;
-    connect();
-
-    return () => {
-      cancelled = true;
-      // Bump the generation so any in-flight IIFE / pending WS handlers
-      // from this effect's lifetime see themselves as stale.
-      dialGenRef.current += 1;
-      clearRetryTimers();
-      const ws = wsRef.current;
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
-      wsRef.current = null;
-      connectRef.current = null;
-    };
-  }, [sessionId, fetchReplay, clearRetryTimers]);
-
-  const resolveApproval = useCallback(
-    async (nonce: string, decision: ApprovalDecision) => {
-      if (!sessionId) return;
-      try {
-        const res = await fetch(
-          `/api/sessions/${encodeURIComponent(sessionId)}/acp/approvals/${encodeURIComponent(nonce)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ decision }),
-          },
-        );
-        const detail = res.ok ? "" : await safeText(res);
-        const outcome = classifyApprovalResolveResponse(res.ok, res.status, detail, nonce);
-        if (outcome.kind === "resolved") {
-          // 204, or a 404 that names the missing nonce: the decision was
-          // accepted or already resolved server-side (a concurrent
-          // decision, a watchdog cancel, or the agent picking no matching
-          // option). Clear the card now rather than waiting on the
-          // ApprovalResolved broadcast, which the seq dedupe can drop and
-          // strand the card. A session-gone 404 (different body) is a real
-          // failure and surfaces an error. See #1821.
-          dispatch({ kind: "approval_resolved_locally", nonce });
-        } else {
-          dispatch({ kind: "error", message: outcome.message });
-        }
-      } catch (e) {
-        dispatch({
-          kind: "error",
-          message: `Network error resolving approval: ${describeError(e)}`,
-        });
-      }
+      dispatch({ kind: "error", message: outcome.message });
+      throw new Error(outcome.message);
     },
     [sessionId],
   );
@@ -1178,62 +345,27 @@ export function useAcpSession(
       if (!sessionId) return;
       let res: Response;
       try {
-        res = await fetch(
-          `/api/sessions/${encodeURIComponent(sessionId)}/acp/elicitations/${encodeURIComponent(nonce)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(resolution),
-          },
-        );
+        res = await fetch(acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`), jsonPost(resolution));
       } catch (e) {
-        dispatch({
-          kind: "error",
-          message: `Network error resolving question: ${describeError(e)}`,
-        });
-        // Rethrow so the card re-enables (it can be resubmitted).
+        dispatch({ kind: "error", message: `Network error resolving question: ${describeError(e)}` });
         throw e;
       }
       const detail = res.ok ? "" : await safeText(res);
-      const outcome = classifyElicitationResolveResponse(res.ok, res.status, detail, nonce);
+      const outcome = classifyResolveResponse("elicitation", res.ok, res.status, detail, nonce);
       if (outcome.kind === "resolved") {
-        dispatch({ kind: "elicitation_resolved_locally", nonce });
+        dispatch({ kind: "elicitation_resolved_locally", nonce, resolution });
         return;
       }
-      // A validation rejection (422) leaves the elicitation pending
-      // server-side, so surface the reason and rethrow: the card resets to
-      // its editable state and the user can correct and resubmit the same
-      // nonce instead of the question being stranded. See #2100.
       dispatch({ kind: "error", message: outcome.message });
       throw new Error(outcome.message);
     },
     [sessionId],
   );
 
-  // Dispatch a prompt immediately, no queueing. Internal helper used by
-  // both sendPrompt (when the turn is idle) and the drain effect below
-  // (when popping the head of queuedPrompts on Stopped). The result tells
-  // the drain effect what to do with the items it just sent:
-  //   - "ok": delivered, retire them.
-  //   - "non_retryable_failure": the server rejected them with a 4xx, so
-  //     retrying would just re-POST the same failing batch every turn-end;
-  //     retire them too (the error banner already surfaced the reason).
-  //   - "retryable_failure": a transient disconnect / 5xx / network error,
-  //     so keep the queue intact for the next turn-end retry.
+  // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
   const dispatchPromptNow = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendResult> => {
-      if (!sessionId) return "retryable_failure";
-      if (statusRef.current !== "open") {
-        dispatch({
-          kind: "error",
-          message: "Acp disconnected; message not sent. Reconnect to retry.",
-        });
-        return "retryable_failure";
-      }
-      // Optimistic preview rows: render the attachment inline from a
-      // local data URL so the bubble shows immediately, before the
-      // server confirms and replay would otherwise back it with the
-      // GET endpoint. See #1000 / #965.
+    async (text: string, attachments?: PromptAttachmentInput[], queuedPromptId?: string): Promise<PromptSendResult> => {
+      if (!sessionId) return { kind: "retryable_failure" };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
         id: `local-${Date.now()}-${i}`,
         kind: a.kind,
@@ -1242,494 +374,384 @@ export function useAcpSession(
         size: Math.floor((a.dataB64.length * 3) / 4),
         url: `data:${a.mimeType};base64,${a.dataB64}`,
       }));
-      // Optimistically echo the user's message; the agent reply
-      // streams back as session/update events on the WS. If the POST
-      // fails we'll surface a banner and the user can retry; the
-      // optimistic row stays so they see what they tried to send.
-      dispatch({
-        kind: "user_prompt",
-        text,
-        attachments: previews.length > 0 ? previews : undefined,
-      });
-      // Submit counts as activity so the force-end-turn watchdog
-      // doesn't surface the escape hatch immediately on a fresh prompt
-      // (the agent's first chunk can be a few seconds out).
+      const promptId = newRandomId();
+      dispatch({ kind: "user_prompt", id: promptId, text, attachments: previews.length > 0 ? previews : undefined });
       lastActivityRef.current = Date.now();
       try {
-        const body = {
-          text,
-          attachments: (attachments ?? []).map((a) => ({
-            kind: a.kind,
-            mime_type: a.mimeType,
-            data: a.dataB64,
-            name: a.name,
-          })),
-        };
-        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/prompt`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
+        const res = await fetch(
+          acpUrl(sessionId, "prompt"),
+          jsonPost(
+            {
+              text,
+              prompt_id: promptId,
+              ...(queuedPromptId ? { queued_prompt_id: queuedPromptId } : {}),
+              attachments: (attachments ?? []).map((a) => ({
+                kind: a.kind,
+                mime_type: a.mimeType,
+                data: a.dataB64,
+                name: a.name,
+              })),
+            },
+            PROMPT_ORIGIN_HEADERS,
+          ),
+        );
         if (!res.ok) {
-          const detail = await safeText(res);
-          // 4xx means the server rejected the prompt (validation,
-          // capability gate, unknown session), so there is no in-flight
-          // turn to cancel and no Stopped frame to retire our optimistic
-          // turn marker.
+          const body = await safeText(res, Infinity);
+          const detail = body.slice(0, 200);
+          if (res.status === 409 && detail.startsWith("queued_prompt_gone")) {
+            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
+            return { kind: "queued_gone" };
+          }
+          const kept = keptPrompt(res.status, body);
+          if (kept) {
+            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
+            // The queue cannot advance until the login: say what to run.
+            if (kept.message) {
+              dispatch({
+                kind: "blocked_launch",
+                message: kept.message,
+                cause: kept.cause,
+                promptId,
+              });
+            }
+            return { kind: "queued", queuedId: kept.queuedId };
+          }
           const rejected = res.status >= 400 && res.status < 500;
-          // Typed transient: the session was idle-auto-stopped (#1689) and
-          // its worker did not finish respawning within send_prompt's wait
-          // window. The worker is still coming online, so this is
-          // retryable; suppress the error banner (the queued indicator and
-          // respawn are the right signal) and let the drain re-fire it on
-          // the next AcpSessionAssigned. A capacity 503 ("worker_capacity_full")
-          // is NOT this case: it needs operator action, so it keeps its
-          // banner. See #1748.
-          //
-          // Attachments are now re-queued on this transient (the queue
-          // carries them in memory; see sendPrompt + the drain effect), so
-          // suppress the banner for attachment sends too. See #1833.
+          // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
           const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
-          if (rejected) {
-            dispatch({ kind: "prompt_send_rejected" });
-          }
+          const settle = rejected
+            ? "prompt_send_rejected"
+            : workerNotReady
+              ? "rollback_optimistic_prompt"
+              : "settle_inflight_prompt";
+          dispatch({ kind: settle, id: promptId });
           if (!workerNotReady) {
-            dispatch({
-              kind: "error",
-              message: `Could not send prompt (${res.status}). ${detail}`.trim(),
-            });
+            dispatch({ kind: "error", message: `Could not send prompt (${res.status}). ${detail}`.trim() });
           }
-          return rejected ? "non_retryable_failure" : "retryable_failure";
+          if (workerNotReady) return { kind: "worker_not_ready" };
+          return { kind: rejected ? "non_retryable_failure" : "retryable_failure" };
         }
-        return "ok";
+        let body: PromptDispatchBody = {};
+        try {
+          body = ((await res.json()) as PromptDispatchBody | null) ?? {};
+        } catch {
+          // No body means it was dispatched.
+        }
+        if (body.disposition === "queued") {
+          // Parked by the daemon: the prompt becomes a queue row, not a transcript row.
+          dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
+          return { kind: "queued", queuedId: body.queued_id ?? promptId };
+        }
+        return { kind: "dispatched" };
       } catch (e) {
+        // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
+        dispatch({ kind: "settle_inflight_prompt", id: promptId });
+        dispatch({ kind: "error", message: `Network error sending prompt: ${describeError(e)}` });
+        return { kind: "retryable_failure" };
+      } finally {
+        dispatch({ kind: "prompt_answered", promptId });
+      }
+    },
+    [sessionId, lastActivityRef],
+  );
+
+  const enqueueServer = useCallback(
+    (text: string, attachments?: PromptAttachmentInput[]) => {
+      if (!sessionId) return;
+      const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      dispatch({ kind: "enqueue_prompt", id, text, attachments });
+      reportAcpInteraction("prompt_queued");
+      void postQueuedInOrder(sessionId, async (entry) => {
+        if (await postQueuedRow(sessionId, entry, { id, text, attachments })) return;
         dispatch({
           kind: "error",
-          message: `Network error sending prompt: ${describeError(e)}`,
+          message: "Couldn't queue your message on the server; it may not send. Remove it and try again.",
         });
-        return "retryable_failure";
-      }
+      });
     },
     [sessionId],
   );
 
-  // Public sendPrompt. Enqueues locally whenever the session is not in
-  // a state where an immediate POST would succeed; the drain effect
-  // below dispatches once the session resumes. Inactive states covered:
-  //   - WS not open (disconnected, reconnecting): #1359.
-  //   - turn already in flight: #1031.
-  //   - worker not in `running` (cold start, restart, stopped): #1088.
-  //   - worker stopped or restarting at the session level: #1359.
-  // Only when every gate clears does the prompt take the immediate POST
-  // path. The guard set mirrors the drain effect below so the moment
-  // the last gate flips the parked prompts fire. dispatchPromptNow keeps
-  // its own status guard for the drain effect, which can race the WS
-  // reopen window (see #1144).
+  const showServerQueued = useCallback((id: string, text: string, attachments?: PromptAttachmentInput[]) => {
+    dispatch({ kind: "enqueue_prompt", id, text, attachments });
+    dispatch({ kind: "confirm_queued_prompt", id });
+  }, []);
+
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
       if (!sessionId) return;
-      // Auto-wake an archived or actively-snoozed session before
-      // routing. The tmux send path runs this via
-      // `Instance::touch_last_accessed` on the server side, but the
-      // structured view composer enqueues locally while the worker is down
-      // (which is true precisely BECAUSE the row is sunk), so the
-      // server never sees the prompt and the flag stays set. Clear
-      // it client-side; the reconciler picks the session back up on
-      // its next ~2s tick and the queue drains as soon as a fresh
-      // `AcpSessionAssigned` lands. See #1581.
-      if (archivedAtRef.current || snoozedUntilRef.current) {
-        const wakeResult = archivedAtRef.current
-          ? await setSessionArchive(sessionId, false)
-          : await setSessionSnooze(sessionId, null);
-        if (!wakeResult) {
-          // Wake PATCH failed (network drop / 5xx / 4xx). Surfacing
-          // an error is the only safe move: enqueueing locally would
-          // park the prompt in a queue that never drains, because
-          // the reconciler keeps skipping the still-sunk session.
-          // Route through the reducer's `error` action so the
-          // existing `InteractionErrorBanner` renders it. See #1581.
-          dispatch({
-            kind: "error",
-            message: "Could not wake this session. Please retry, or unarchive / unsnooze from the sidebar.",
-          });
-          return;
-        }
+      // An archived session never starts on a prompt; the daemon refuses it too.
+      if (archivedAtRef.current) {
+        dispatch({ kind: "error", message: "session is archived; unarchive it first" });
+        return;
       }
-      const wsClosed = statusRef.current !== "open";
-      const workerNotRunning = workerStateRef.current !== "running";
-      // An idle-auto-stopped worker is dormant, not dead: the prompt POST
-      // itself wakes it (the server clears dormancy, the reconciler
-      // respawns, and `send_prompt`'s `wait_for_worker` holds the request
-      // until the fresh worker is ready). So a dormant worker must NOT
-      // park the prompt on `workerNotRunning` (the REST poll reads
-      // "absent" until the respawn lands); parking would leave it in the
-      // local queue forever and the worker would never come back. Only a
-      // non-dormant cold worker (genuine mid-resume) still parks. See #1689.
-      const blockedAsideFromWorker = wsClosed || state.turnActive || state.workerStopped || state.workerRestarting;
-      const shouldEnqueue = state.workerIdleStopped
-        ? blockedAsideFromWorker
-        : blockedAsideFromWorker || workerNotRunning;
-      if (shouldEnqueue) {
-        // Park the prompt (with any attachments) so the drain effect
-        // fires it once the agent is idle and connected, instead of
-        // dropping the image. The attachment bytes ride the queued row
-        // in memory only; `persistState` keeps them out of localStorage
-        // (and drops the whole row on reload) so the quota invariant
-        // holds. See #1833 / #1000.
-        dispatch({ kind: "enqueue_prompt", text, attachments });
-        // The agent was busy, so this prompt is genuinely queued. Report it for
-        // opt-in telemetry (queue depth lives only in client state, so the
-        // daemon cannot observe queueing on its own).
-        reportAcpInteraction("prompt_queued");
+      // The reconciler skips snoozed sessions, so wake them before sending.
+      if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
+        dispatch({
+          kind: "error",
+          message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
+        });
         return;
       }
       const result = await dispatchPromptNow(text, attachments);
-      // Idle-dormant direct send: the worker was respawning and did not
-      // come online within send_prompt's wait window, so the POST returned
-      // a retryable typed 503. Park the prompt (with its attachments)
-      // instead of dropping it; the drain effect re-fires it once
-      // AcpSessionAssigned brings the worker online. See #1748 / #1833.
-      if (result === "retryable_failure" && state.workerIdleStopped) {
-        dispatch({ kind: "enqueue_prompt", text, attachments });
-        // Same parked-prompt telemetry as the busy-agent path above: the
-        // idle-dormant wake POST failed retryably, so this prompt is queued
-        // too and the daemon cannot observe it on its own.
+      if (result.kind === "queued") {
+        showServerQueued(result.queuedId, text, attachments);
         reportAcpInteraction("prompt_queued");
+        return;
+      }
+      // The daemon sent, resumed, and no worker arrived, so nothing was published. Keyed on its
+      // answer, not on this client's view of which states are wakeable, which can lag the daemon.
+      if (result.kind === "worker_not_ready") {
+        enqueueServer(text, attachments);
       }
     },
-    [
-      sessionId,
-      state.turnActive,
-      state.workerStopped,
-      state.workerRestarting,
-      state.workerIdleStopped,
-      dispatchPromptNow,
-    ],
+    [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow, enqueueServer, showServerQueued],
   );
 
-  // Drain effect: when the agent transitions to idle and the queue is
-  // non-empty, dispatch follow-ups per `acp.queue_drain_mode`:
-  //   - combined (default): join every queued entry with `\n\n` and
-  //     fire one prompt; the agent's single response covers the batch.
-  //   - serial: pop the head only; the next Stopped re-runs this effect
-  //     and fires the following entry. One response per entry.
-  // Guarded by `drainingRef` so a re-render between the dequeue
-  // dispatch and the next state tick doesn't fire the same head twice.
-  // Skipped while a worker-stopped / restarting banner is showing; a
-  // fresh `AcpSessionAssigned` (which clears both flags) re-runs this
-  // effect and drains then. See #1031.
-  const drainingRef = useRef(false);
-  useEffect(() => {
-    if (drainingRef.current) return;
-    if (!sessionIdRef.current) return;
-    if (state.turnActive) return;
-    if (state.workerStopped || state.workerRestarting) return;
-    // Worker still mid-resume from a daemon cold start (or it never
-    // came online). Park queued prompts so they don't POST into a
-    // worker that's not online yet; the next REST poll flips
-    // workerState to "running" and re-runs this effect. See #1088.
-    //
-    // Exception: an idle-auto-stopped (dormant) worker reads "absent"
-    // too, but here the POST is the wake path, so we must let the drain
-    // fire to issue it. The server's `touch_and_wake_if_sunk` clears
-    // dormancy and `send_prompt`'s `wait_for_worker` holds the POST
-    // until the respawned worker is ready. Without this, a prompt the
-    // user queued while the worker was dormant would never drain. #1689.
-    if (workerStateRef.current !== "running" && !state.workerIdleStopped) return;
-    // Reconnect race: connect() awaits fetchReplay BEFORE opening the
-    // WS, and replay can dispatch a Stopped frame that flips turnActive
-    // off. If we drain here while the WS is still in "connecting",
-    // dispatchPromptNow will bail (statusRef !== "open"), surface an
-    // error banner, and (under the prior optimistic-clear ordering)
-    // permanently drop the queued items. Park the drain until status
-    // flips to "open"; the `status` value is in the dep array below
-    // so this effect re-runs on transition. See #1144.
-    if (statusRef.current !== "open") return;
-    if (state.queuedPrompts.length === 0) return;
-    drainingRef.current = true;
-    if (drainModeRef.current === "combined") {
-      // Slice the leading sub-batch out of the queue and POST only that.
-      // The boundary is each clear-command alias (`/clear`, `/new`); when
-      // the head is a clear alias it fires alone, otherwise the run of
-      // non-clear entries up to the next alias is joined into one
-      // combined POST. The remaining entries stay queued and the next
-      // `Stopped` re-runs this effect, dispatching the next sub-batch.
-      // Single-pass POST per drain matches the existing combined-mode
-      // contract (one prompt fires per turn cycle), and the agent sees a
-      // clean clear-command boundary instead of `/clear\n\n<text>`.
-      // See #1356.
-      //
-      // The user can enqueue MORE prompts during the await; on success
-      // we only clear the items in the snapshot so newly-typed entries
-      // survive into the next turn. On failure (POST non-OK / network
-      // blip / WS dropped mid-send) we leave the queue untouched so the
-      // next Stopped retries.
-      const queue = state.queuedPrompts;
-      const aliases = clearAliasesRef.current;
-      const headIsClear = aliases.length > 0 && isClearAlias(queue[0]!.text, aliases);
-      let batchEnd = 1;
-      if (!headIsClear && aliases.length > 0) {
-        while (batchEnd < queue.length && !isClearAlias(queue[batchEnd]!.text, aliases)) {
-          batchEnd += 1;
-        }
-      } else if (aliases.length === 0) {
-        batchEnd = queue.length;
+  /** Resends a refused prompt as it was sent, attachments included. */
+  const retryRejectedPrompt = useCallback(
+    async (prompt: RejectedPrompt) => {
+      const loaded = await Promise.all((prompt.attachments ?? []).map(loadStoredAttachment));
+      const attachments = loaded.filter((a): a is PromptAttachmentInput => a !== null);
+      // A partial resend would differ from what the user sent.
+      if (attachments.length < loaded.length) {
+        dispatch({
+          kind: "error",
+          message:
+            "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
+        });
+        return;
       }
-      const snapshot = queue.slice(0, batchEnd);
-      const combined = combineQueuedPrompts(snapshot);
-      // Merge every attachment in the sub-batch into the one combined
-      // POST. If that overflows the server's per-prompt cap the POST
-      // 4xx-rejects and the batch retires via the non-retryable path
-      // below, same as any other rejected combined send. See #1833.
-      const combinedAttachments = snapshot.flatMap((q) => q.attachments ?? []);
-      const sentIds = snapshot.map((q) => q.id);
-      void dispatchPromptNow(combined, combinedAttachments.length > 0 ? combinedAttachments : undefined)
-        .then((result) => {
-          // Retire on success and on non-retryable rejection; only a
-          // transient failure keeps the batch queued for the next retry.
-          if (result !== "retryable_failure") {
-            dispatch({ kind: "dequeue_prompts_by_id", ids: sentIds });
-          }
-        })
-        .finally(() => {
-          drainingRef.current = false;
-        });
-    } else {
-      const head = state.queuedPrompts[0]!;
-      const headId = head.id;
-      void dispatchPromptNow(head.text, head.attachments)
-        .then((result) => {
-          if (result !== "retryable_failure") {
-            dispatch({ kind: "dequeue_prompt", id: headId });
-          }
-        })
-        .finally(() => {
-          drainingRef.current = false;
-        });
+      await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
+    },
+    [sendPrompt],
+  );
+
+  // The daemon owns and drains the queue; re-list on connect, at each turn change, and when the
+  // polled count changes (not whenever it differs: optimistic rows here differ until the next
+  // poll). The first list per session waits for rows the server never confirmed to be re-sent,
+  // once each; a rerun must not cancel that. A confirmed row missing from the server was
+  // drained and must not be re-created.
+  const queueMigrationRef = useRef<Map<string, Promise<void>>>(new Map());
+  useEffect(() => {
+    if (!sessionId) return;
+    const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
+    queueAckTargets.set(sessionId, targets.add(dispatch));
+    return () => {
+      targets.delete(dispatch);
+      if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
+    };
+  }, [sessionId]);
+  // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
+  const queueListedRef = useRef(false);
+  useEffect(() => {
+    if (!sessionId || status !== "open") return;
+    return () => {
+      queueListedRef.current = false;
+      setLiveQueueCount(sessionId, null);
+    };
+  }, [sessionId, status]);
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- syncs reducer state to the sidebar's store
+    if (!sessionId || status !== "open" || !queueListedRef.current) return;
+    setLiveQueueCount(sessionId, state.queuedPrompts.length);
+  }, [sessionId, status, state.queuedPrompts]);
+  useEffect(() => {
+    if (!sessionId || status !== "open") return;
+    let cancelled = false;
+    let migration = queueMigrationRef.current.get(sessionId);
+    if (!migration) {
+      migration = migrateQueue(
+        sessionId,
+        queuedPromptsRef.current.filter((q) => q.pending),
+      );
+      queueMigrationRef.current.set(sessionId, migration);
     }
-  }, [
-    status,
-    workerState,
-    state.turnActive,
-    state.workerStopped,
-    state.workerRestarting,
-    state.workerIdleStopped,
-    state.queuedPrompts,
-    dispatchPromptNow,
-  ]);
+    const migrated = migration;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    void (async () => {
+      await migrated;
+      for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
+        let rows: ServerQueuedPrompt[] | null;
+        let mutations: number;
+        do {
+          mutations = queueMutations;
+          rows = await listServerQueue(sessionId);
+          if (cancelled) return;
+          const pending = queueWrites.get(sessionId);
+          if (pending?.size) await Promise.allSettled([...pending]);
+          if (cancelled) return;
+          // A list that overlapped a local edit or removal would overwrite it; list again.
+        } while (rows !== null && queueMutations !== mutations);
+        if (rows !== null) {
+          queueListedRef.current = true;
+          dispatch({ kind: "hydrate_server_queue", rows });
+          return;
+        }
+        // A failed list must not replace the rows on screen. The sidebar falls back to the polled
+        // count while this retries, then waits for the next trigger.
+        queueListedRef.current = false;
+        setLiveQueueCount(sessionId, null);
+        if (delay === null) return;
+        await new Promise((resolve) => (retry = setTimeout(resolve, delay)));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+    };
+  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount]);
 
-  const removeQueuedPrompt = useCallback((id: string) => {
-    dispatch({ kind: "dequeue_prompt", id });
-  }, []);
+  // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
+  const removeQueuedPrompt = useCallback(
+    (id: string) => {
+      dispatch({ kind: "dequeue_prompt", id });
+      if (!sessionId) return;
+      markQueuedRemoved(sessionId, [id]);
+      bumpQueueMutations();
+      trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
+    },
+    [sessionId],
+  );
 
-  const editQueuedPrompt = useCallback((id: string, text: string) => {
-    dispatch({ kind: "edit_queued_prompt", id, text });
-  }, []);
+  const editQueuedPrompt = useCallback(
+    (id: string, text: string) => {
+      dispatch({ kind: "edit_queued_prompt", id, text });
+      if (!sessionId) return;
+      markQueuedEdited(sessionId, id, text);
+      bumpQueueMutations();
+      trackQueueWrite(sessionId, editServerQueuedPrompt(sessionId, id, text));
+    },
+    [sessionId],
+  );
 
   const clearQueue = useCallback(() => {
     dispatch({ kind: "clear_queue" });
-  }, []);
+    if (!sessionId) return;
+    markQueuedRemoved(
+      sessionId,
+      queuedPromptsRef.current.map((q) => q.id),
+    );
+    bumpQueueMutations();
+    trackQueueWrite(sessionId, clearServerQueue(sessionId));
+  }, [sessionId, queuedPromptsRef]);
 
-  const dismissPrimer = useCallback(() => {
-    dispatch({ kind: "dismiss_primer" });
-  }, []);
+  // Never bind this to Escape: an accidental press would abort work the user meant to keep.
+  const cancelPrompt = useCallback(async () => {
+    if (!sessionId) return;
+    await postReportingErrors(dispatch, acpUrl(sessionId, "cancel"), { method: "POST" }, ["cancel", "cancelling"]);
+  }, [sessionId]);
 
-  const dismissRejectedPrompt = useCallback((id: string) => {
-    dispatch({ kind: "dismiss_rejected_prompt", id });
-  }, []);
+  const cancelSubagentById = useCallback(
+    async (childId: string) => {
+      if (!sessionId) return;
+      const message = await cancelSubagent(sessionId, childId);
+      if (message) dispatch({ kind: "error", message });
+    },
+    [sessionId],
+  );
 
-  const dismissModeSwitchFailed = useCallback(() => {
-    dispatch({ kind: "dismiss_mode_switch_failed" });
-  }, []);
+  const steerable = !!state.promptCapabilities?.steering && !state.cancelling && !state.compacting;
 
-  // Send `session/set_config_option` to the daemon (model / reasoning
-  // effort / future selector). Pessimistic: the current value stays put
-  // until the adapter pushes a confirming `ConfigOptionsUpdated`. The
-  // pending dispatch records the in-flight click so the UI can dim the
-  // just-clicked option without lying about active state. On HTTP
-  // failure the pending state clears and lastError surfaces a banner;
-  // adapter-side rejection comes back as a `ConfigOptionSwitchFailed`
-  // frame which clears pending in the reducer and renders a
-  // non-blocking notice. See #1403.
+  // A non-steerable running turn is cancelled and the server drains the row instead.
+  const sendQueuedNow = useCallback(
+    async (prompt: QueuedPrompt) => {
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+      if (state.turnActive && !steerable) {
+        await cancelPrompt();
+        return;
+      }
+      // Removing a row whose bytes live only on the server would delete them before the send.
+      if (prompt.attachments?.some((a) => !a.dataB64)) return;
+      // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
+      // and a plugin-sent row keeps the sender it stored.
+      dispatch({ kind: "dequeue_prompt", id: prompt.id });
+      const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
+      // The daemon keeps the row until it accepts the send, so a refusal or a re-park leaves it queued.
+      if (result.kind === "queued") {
+        showServerQueued(result.queuedId, prompt.text, prompt.attachments);
+      } else if (
+        result.kind === "retryable_failure" ||
+        result.kind === "worker_not_ready" ||
+        result.kind === "non_retryable_failure"
+      ) {
+        showServerQueued(prompt.id, prompt.text, prompt.attachments);
+      }
+    },
+    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, showServerQueued],
+  );
+
+  // Pessimistic: the value changes when the adapter confirms; pending only dims the clicked option.
   const setConfigOption = useCallback(
     async (configId: string, value: string) => {
       if (!sessionId) return;
       dispatch({ kind: "set_pending_config_option", configId, value });
-      try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/config-option`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ config_id: configId, value }),
-        });
-        if (!res.ok) {
-          const detail = await safeText(res);
-          // Guard against the user clicking a second option before this
-          // request's response landed: clear pending only when it
-          // still matches our (configId, value) pair. See #1403.
-          dispatch({
-            kind: "clear_pending_config_option_if_match",
-            configId,
-            value,
-          });
-          dispatch({
-            kind: "error",
-            message: `Could not set ${configId} (${res.status}). ${detail}`.trim(),
-          });
-        }
-      } catch (e) {
-        dispatch({
-          kind: "clear_pending_config_option_if_match",
-          configId,
-          value,
-        });
-        dispatch({
-          kind: "error",
-          message: `Network error setting ${configId}: ${describeError(e)}`,
-        });
-      }
+      await postReportingErrors(
+        dispatch,
+        acpUrl(sessionId, "config-option"),
+        jsonPost({ config_id: configId, value }),
+        [`set ${configId}`, `setting ${configId}`],
+        () => dispatch({ kind: "clear_pending_config_option_if_match", configId, value }),
+      );
     },
     [sessionId],
   );
 
-  const dismissConfigOptionSwitchFailed = useCallback(() => {
-    dispatch({ kind: "dismiss_config_option_switch_failed" });
-  }, []);
-
-  // Cancels the in-flight agent turn (ACP session/cancel). Must only
-  // fire on an explicit user gesture against a dedicated cancel/stop
-  // affordance; never bind this to the Escape key. Claude Code CLI
-  // hijacks Escape for cancel and accidental presses lose work the
-  // user did not mean to abort; the structured view deliberately keeps Escape
-  // for closing local UI surfaces (palette, dialogs, popovers) only.
-  // If a future Escape binding is added, route it through
-  // useKeyboardShortcuts.onEscape's local-UI dismissal, not here.
-  const cancelPrompt = useCallback(async () => {
-    if (!sessionId) return;
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/cancel`, { method: "POST" });
-      if (!res.ok) {
-        const detail = await safeText(res);
-        dispatch({
-          kind: "error",
-          message: `Could not cancel (${res.status}). ${detail}`.trim(),
-        });
-      }
-    } catch (e) {
-      dispatch({
-        kind: "error",
-        message: `Network error cancelling: ${describeError(e)}`,
-      });
-    }
-  }, [sessionId]);
-
-  // Escape hatch for the "spinner stuck" failure mode (#1100). POSTs to
-  // the daemon and relies on the server-published Stopped event to drive
-  // reducer state: either the synthetic free-the-UI Stopped or the
-  // user_forced one from the worker restart. We do NOT fabricate a
-  // client-side Stopped seq; the server echo flows back as a real frame
-  // on the WS. See #1727.
+  // The server publishes the resulting Stopped event; no client-side Stopped is fabricated.
   const forceEndTurn = useCallback(async () => {
     if (!sessionId) return;
     lastActivityRef.current = Date.now();
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/force_end_turn`, { method: "POST" });
-      if (!res.ok) {
-        const detail = await safeText(res);
-        dispatch({
-          kind: "error",
-          message: `Could not force end turn (${res.status}). ${detail}`.trim(),
-        });
-      }
-    } catch (e) {
-      dispatch({
-        kind: "error",
-        message: `Network error forcing end turn: ${describeError(e)}`,
-      });
-    }
-  }, [sessionId]);
+    await postReportingErrors(dispatch, acpUrl(sessionId, "force_end_turn"), { method: "POST" }, [
+      "force end turn",
+      "forcing end turn",
+    ]);
+  }, [sessionId, lastActivityRef]);
 
-  const dismissError = useCallback(() => {
-    dispatch({ kind: "clear_error" });
-  }, []);
-
-  // Public manual-reconnect affordance. Surfaces in the SystemNotices
-  // banner once the auto-retry envelope is exhausted; resets the
-  // backoff counter and dials a fresh WS immediately. Idempotent
-  // against a live socket (the reconnect path checks readyState).
-  const manualReconnect = useCallback(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    if (countdownTimerRef.current) {
-      clearInterval(countdownTimerRef.current);
-      countdownTimerRef.current = null;
-    }
-    retryCountRef.current = 0;
-    setRetryCount(0);
-    setRetryCountdown(0);
-    setReconnecting(false);
-    connectRef.current?.();
-  }, []);
+  const dismissers = useMemo(
+    () => ({
+      dismissError: () => dispatch({ kind: "clear_error" }),
+      dismissPrimer: () => dispatch({ kind: "dismiss_primer" }),
+      dismissCompactionReminder: () => dispatch({ kind: "dismiss_compaction_reminder" }),
+      dismissRejectedPrompt: (id: string) => dispatch({ kind: "dismiss_rejected_prompt", id }),
+      dismissModeSwitchFailed: () => dispatch({ kind: "dismiss_mode_switch_failed" }),
+      dismissSessionNotice: (id: string) => dispatch({ kind: "dismiss_session_notice", id }),
+      dismissConfigOptionSwitchFailed: () => dispatch({ kind: "dismiss_config_option_switch_failed" }),
+      markRestartStarted: (epoch: number, retriedError?: string) =>
+        dispatch({ kind: "restart_started", epoch, retriedError }),
+      markRestartFailed: (epoch: number, message: string) => dispatch({ kind: "restart_failed", epoch, message }),
+    }),
+    [],
+  );
 
   return {
     state,
-    status,
-    /** True between an `onclose` and the next successful dial / failure
-     *  to exhaust the retry envelope. Drives the banner's "Reconnecting
-     *  (N/MAX) in Xs" copy. See #1130. */
-    reconnecting,
-    /** Current attempt number; 0 while the live socket is healthy,
-     *  1..MAX while backing off. */
-    retryCount,
-    /** Seconds remaining before the next scheduled retry fires. The
-     *  banner reads this on each render to animate the countdown. */
-    retryCountdown,
-    /** Maximum retries before falling back to the manual reconnect
-     *  affordance. Exposed so the banner can render "N/MAX" without
-     *  re-importing the constant. */
+    ...connection,
     maxRetries: ACP_MAX_RETRIES,
-    /** User-triggered reconnect. Resets the retry counter and dials a
-     *  fresh socket immediately. */
-    manualReconnect,
-    /** True once the WS has reached `onopen` at least once for the
-     *  current session. Lets banner copy distinguish "first dial
-     *  while the worker spawns" (no prior connection to recover) from
-     *  "we lost a live connection and are retrying" (cached
-     *  transcript and the recovery framing are honest). See #1106. */
-    hasEverOpened,
     resolveApproval,
     resolveElicitation,
     sendPrompt,
+    retryRejectedPrompt,
     cancelPrompt,
+    cancelSubagent: cancelSubagentById,
     forceEndTurn,
-    /** Timestamp (ms) of the most recent applied frame. The
-     *  WorkingSpinner reads this on a 1s timer to decide whether to
-     *  surface the "Force end turn" button. Exposed as a ref so the
-     *  hook doesn't rerender every frame just to update a watchdog
-     *  clock. See #1100 (C). */
-    lastActivityRef,
-    dismissError,
-    dismissPrimer,
+    ...dismissers,
     removeQueuedPrompt,
     editQueuedPrompt,
     clearQueue,
-    dismissRejectedPrompt,
-    dismissModeSwitchFailed,
+    sendQueuedNow,
+    canSendQueuedNow:
+      status === "open" &&
+      !state.workerStopped &&
+      !state.workerRestarting &&
+      // Same mirror: "Send now" is offered wherever a prompt can start a worker, which is what
+      // lets a row queued before the park drain without waiting out the reset window.
+      (workerState === "running" ||
+        state.workerIdleStopped ||
+        state.rateLimitRetriesExhausted ||
+        state.rateLimitParked),
+    /** Send now would cancel a running, non-steerable turn rather than send immediately. */
+    sendNowInterruptsTurn: state.turnActive && !steerable,
     setConfigOption,
-    dismissConfigOptionSwitchFailed,
   };
-}
-
-async function safeText(res: Response): Promise<string> {
-  try {
-    return (await res.text()).slice(0, 200);
-  } catch {
-    return "";
-  }
-}
-
-function describeError(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  return String(e);
 }

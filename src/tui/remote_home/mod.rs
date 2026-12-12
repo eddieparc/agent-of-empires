@@ -1,69 +1,97 @@
-//! Remote home screen for cross-machine structured view attach.
-//!
-//! Activated when `AOE_DAEMON_URL` is set at startup (or `--daemon-url`
-//! is passed on the CLI). Fetches the daemon's session list via
-//! `GET /api/sessions`, filters to structured view-mode sessions (the only
-//! kind that's meaningful to drive cross-machine; tmux PTYs can't be
-//! attached remotely without SSH'ing into the host first), and lets
-//! the user open one with Enter.
-//!
-//! Local-only operations are absent rather than disabled: a remote
-//! session can't be `tmux attach`-ed from this machine, can't run
-//! `aoe stop`, can't have its files edited locally. The web dashboard
-//! covers the long-tail of remote management; this view's only job is
-//! to be a fast lane into the structured view transcript + composer for a
-//! known remote session.
-
+//! Remote home screen for cross-machine structured-session attach.
 mod render;
 
 use std::io::Stdout;
 
+use crate::acp::client::HttpClient;
+use crate::daemon::DaemonEndpoint;
+use crate::daemon::SessionResponse;
+use crate::plugin::ui_state::UiSnapshot;
+use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
+use crate::tui::plugin_ui::{self, SortSpec};
+use crate::tui::styles::Theme;
 use anyhow::Result;
 use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use serde::Deserialize;
 
-use crate::acp::client::discovery::DaemonEndpoint;
-use crate::acp::client::HttpClient;
-use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
-use crate::tui::styles::Theme;
-
-/// Subset of `/api/sessions`'s `SessionResponse` we need. `serde` skips
-/// unknown fields by default; we capture only the columns the remote
-/// picker renders, so server-side additions don't break clients.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RemoteSession {
     pub id: String,
     pub title: String,
     pub project_path: String,
-    #[serde(default)]
     pub status: String,
-    /// How the remote session renders. Defaults to `terminal` so an older
-    /// daemon's response (which omits the field) still deserialises.
-    #[serde(default)]
-    pub view: crate::session::View,
 }
 
 pub struct RemoteHomeState {
     pub endpoint: DaemonEndpoint,
+    client: HttpClient,
     pub sessions: Vec<RemoteSession>,
     pub cursor: usize,
     pub status_text: Option<String>,
     pub last_error: Option<String>,
     pub loading: bool,
+    pub plugin_ui: UiSnapshot,
+    /// `(plugin_id, entry_id)` of the chosen `sort-key`; `None` sorts by title.
+    /// Ephemeral, like the web sidebar's.
+    active_sort: Option<(String, String)>,
 }
 
 impl RemoteHomeState {
-    pub fn new(endpoint: DaemonEndpoint) -> Self {
-        Self {
+    pub fn new(endpoint: DaemonEndpoint) -> Result<Self> {
+        let client = HttpClient::new(endpoint.clone())?;
+        Ok(Self {
             endpoint,
+            client,
             sessions: Vec::new(),
             cursor: 0,
             status_text: None,
             last_error: None,
             loading: true,
+            plugin_ui: UiSnapshot::default(),
+            active_sort: None,
+        })
+    }
+
+    /// The chosen `sort-key`, if the current snapshot still publishes it.
+    pub fn active_sort_spec(&self) -> Option<SortSpec> {
+        let (plugin_id, entry_id) = self.active_sort.as_ref()?;
+        plugin_ui::sort_specs(&self.plugin_ui)
+            .into_iter()
+            .find(|s| &s.plugin_id == plugin_id && &s.entry_id == entry_id)
+    }
+
+    /// Advance title, then each published `sort-key`, then back to title.
+    pub fn cycle_sort(&mut self) {
+        let specs = plugin_ui::sort_specs(&self.plugin_ui);
+        let next = match self.active_sort_spec() {
+            None => 0,
+            Some(cur) => specs.iter().position(|s| *s == cur).map_or(0, |i| i + 1),
+        };
+        self.active_sort = specs
+            .get(next)
+            .map(|s| (s.plugin_id.clone(), s.entry_id.clone()));
+        let selected = self.sessions.get(self.cursor).map(|s| s.id.clone());
+        self.resort(selected);
+    }
+
+    /// Title order, then the active `sort-key` as a stable sort so ties keep
+    /// title order. The cursor follows `selected` to its new row.
+    fn resort(&mut self, selected: Option<String>) {
+        self.sessions.sort_by(|a, b| a.title.cmp(&b.title));
+        if let Some(spec) = self.active_sort_spec() {
+            let values = plugin_ui::sort_values(&self.plugin_ui, &spec);
+            self.sessions.sort_by(|a, b| {
+                plugin_ui::compare_sort_values(
+                    values.get(a.id.as_str()),
+                    values.get(b.id.as_str()),
+                    spec.descending,
+                )
+            });
+        }
+        if let Some(i) = selected.and_then(|id| self.sessions.iter().position(|s| s.id == id)) {
+            self.cursor = i;
         }
     }
 
@@ -84,6 +112,7 @@ impl RemoteHomeState {
 pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     use crossterm::event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     };
     use crossterm::execute;
     use crossterm::terminal::{
@@ -104,6 +133,15 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
         EnableBracketedPaste,
         EnableMouseCapture
     )?;
+    // Push the kitty enhancement stack so the remote picker and the
+    // structured-view it hands off to see `Shift+Enter` as a distinct
+    // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
+    // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
+    #[cfg(unix)]
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+    );
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
@@ -113,6 +151,8 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
 
     let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
 
+    #[cfg(unix)]
+    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -130,15 +170,23 @@ async fn run(
     theme: &Theme,
     endpoint: DaemonEndpoint,
 ) -> Result<()> {
-    let mut state = RemoteHomeState::new(endpoint);
+    let mut state = RemoteHomeState::new(endpoint)?;
     refresh(&mut state).await;
     terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+    #[cfg(feature = "e2e-tests")]
+    crate::tui::app::e2e_render_ack(true)?;
 
     while let Some(evt) = event_stream.next().await {
         let Ok(evt) = evt else { return Ok(()) };
         let CrosstermEvent::Key(key) = evt else {
             continue;
         };
+        #[cfg(feature = "e2e-tests")]
+        if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
+            terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+            crate::tui::app::e2e_render_ack(false)?;
+            continue;
+        }
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
@@ -150,13 +198,11 @@ async fn run(
                 terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
                 refresh(&mut state).await;
             }
+            KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
             KeyCode::Enter => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
-                    // Hand off to the structured view. Local-only actions
-                    // are out of scope by design; tmux PTYs, file edits,
-                    // and the like aren't reachable on this machine.
                     let endpoint = state.endpoint.clone();
                     super::structured_view::run_for_endpoint(
                         terminal,
@@ -166,7 +212,8 @@ async fn run(
                         &session.id,
                     )
                     .await?;
-                    terminal.clear()?;
+                    // Avoid a cursor query that races the live event stream.
+                    crate::tui::clear_terminal(terminal)?;
                 }
             }
             _ => {}
@@ -176,36 +223,201 @@ async fn run(
     Ok(())
 }
 
-async fn refresh(state: &mut RemoteHomeState) {
-    state.loading = true;
-    state.last_error = None;
-    let client = match HttpClient::new(state.endpoint.clone()) {
-        Ok(c) => c,
-        Err(e) => {
-            state.loading = false;
-            state.last_error = Some(format!("http client init failed: {e}"));
-            return;
-        }
-    };
-    match client.list_sessions::<RemoteSession>().await {
+fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSession> {
+    let mut sessions: Vec<_> = wire_sessions
+        .into_iter()
+        .filter(|session| session.view == crate::session::View::Structured)
+        .map(|session| RemoteSession {
+            id: session.id,
+            title: session.title,
+            project_path: session.project_path,
+            status: session.status,
+        })
+        .collect();
+    sessions.sort_by(|a, b| a.title.cmp(&b.title));
+    sessions
+}
+
+fn apply_session_result(state: &mut RemoteHomeState, result: Result<Vec<RemoteSession>, String>) {
+    match result {
         Ok(sessions) => {
-            // Only structured view sessions are meaningful here: tmux sessions
-            // can't be attached from another machine without SSH.
-            let mut list: Vec<RemoteSession> = sessions
-                .into_iter()
-                .filter(|s| s.view == crate::session::View::Structured)
-                .collect();
-            list.sort_by(|a, b| a.title.cmp(&b.title));
-            if state.cursor >= list.len() {
-                state.cursor = list.len().saturating_sub(1);
+            if state.cursor >= sessions.len() {
+                state.cursor = sessions.len().saturating_sub(1);
             }
-            state.sessions = list;
+            state.sessions = sessions;
             state.status_text = Some(format!("{} session(s)", state.sessions.len()));
         }
-        Err(e) => {
-            state.last_error = Some(format!("{e}"));
+        Err(error) => {
+            state.sessions.clear();
+            state.cursor = 0;
+            state.last_error = Some(error);
             state.status_text = None;
         }
     }
+}
+async fn refresh(state: &mut RemoteHomeState) {
+    state.loading = true;
+    state.last_error = None;
+    let selected = state.sessions.get(state.cursor).map(|s| s.id.clone());
+    let sessions = state
+        .client
+        .list_sessions(None)
+        .await
+        .map(|envelope| sessions_from_snapshot(envelope.sessions))
+        .map_err(|error| error.to_string());
+    apply_session_result(state, sessions);
+
+    state.plugin_ui = match state.client.plugin_ui_state().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::debug!(target: "tui.remote_home", "plugin ui-state fetch failed: {error}");
+            UiSnapshot::default()
+        }
+    };
+    state.resort(selected);
     state.loading = false;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::Source;
+
+    fn session(id: &str) -> RemoteSession {
+        RemoteSession {
+            id: id.to_string(),
+            title: id.to_string(),
+            project_path: format!("/tmp/{id}"),
+            status: "Stopped".to_string(),
+        }
+    }
+
+    fn wire(id: &str, view: crate::session::View) -> SessionResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": id,
+            "project_path": format!("/tmp/{id}"),
+            "status": "Stopped",
+            "view": view,
+        }))
+        .unwrap()
+    }
+
+    fn state() -> RemoteHomeState {
+        RemoteHomeState::new(DaemonEndpoint::new(
+            "http://127.0.0.1:8080".to_string(),
+            None,
+            Source::Env,
+        ))
+        .unwrap()
+    }
+
+    fn with_sort_keys(state: &mut RemoteHomeState, ids: &[&str], values: &[(&str, f64)]) {
+        state.sessions = ids.iter().map(|id| session(id)).collect();
+        let mut entries = vec![serde_json::json!({
+            "plugin_id": "gh", "slot": "sort-key", "id": "k",
+            "payload": {"label": "Attention", "column": "att", "direction": "desc"}})];
+        entries.extend(values.iter().map(|(sid, v)| {
+            serde_json::json!({
+                "plugin_id": "gh", "slot": "row-column", "id": "att", "session_id": sid,
+                "payload": {"text": "t", "sort_value": v}})
+        }));
+        state.plugin_ui =
+            serde_json::from_value(serde_json::json!({"entries": entries, "notifications": []}))
+                .unwrap();
+    }
+
+    fn order(state: &RemoteHomeState) -> Vec<&str> {
+        state.sessions.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn cycle_sort_orders_by_plugin_value_and_keeps_the_cursor_row() {
+        let mut state = state();
+        with_sort_keys(&mut state, &["a", "b", "c", "d"], &[("c", 9.0), ("a", 1.0)]);
+        state.cursor = 3; // "d"
+
+        state.cycle_sort();
+        // Descending, unvalued rows last in title order.
+        assert_eq!(order(&state), ["c", "a", "b", "d"]);
+        assert_eq!(state.sessions[state.cursor].id, "d");
+
+        state.cycle_sort();
+        assert_eq!(order(&state), ["a", "b", "c", "d"]);
+        assert!(state.active_sort_spec().is_none());
+    }
+
+    #[test]
+    fn cycle_sort_without_sort_keys_keeps_title_order() {
+        let mut state = state();
+        state.sessions = vec![session("a"), session("b")];
+        state.cycle_sort();
+        assert_eq!(order(&state), ["a", "b"]);
+        assert!(state.active_sort_spec().is_none());
+    }
+
+    #[test]
+    fn vanished_sort_key_falls_back_to_title_on_resort() {
+        let mut state = state();
+        with_sort_keys(&mut state, &["a", "b"], &[("b", 1.0)]);
+        state.cycle_sort();
+        assert_eq!(order(&state), ["b", "a"]);
+
+        state.plugin_ui = UiSnapshot::default();
+        state.resort(None);
+        assert_eq!(order(&state), ["a", "b"]);
+    }
+
+    #[test]
+    fn snapshot_failure_clears_stale_sessions() {
+        let mut state = state();
+        state.sessions = vec![session("stale")];
+        state.cursor = 4;
+        state.status_text = Some("stale status".to_string());
+
+        apply_session_result(&mut state, Err("daemon unavailable".to_string()));
+
+        assert!(state.sessions.is_empty());
+        assert_eq!(state.cursor, 0);
+        assert_eq!(state.last_error.as_deref(), Some("daemon unavailable"));
+        assert!(state.status_text.is_none());
+    }
+
+    #[test]
+    fn successful_snapshot_restores_sorted_structured_scope() {
+        let sessions = sessions_from_snapshot(vec![
+            wire("second", crate::session::View::Structured),
+            wire("terminal", crate::session::View::Terminal),
+            wire("first", crate::session::View::Structured),
+        ]);
+
+        let mut state = state();
+        apply_session_result(&mut state, Ok(sessions));
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refresh_lists_sessions_through_a_passphrase_session() {
+        use crate::acp::client::passphrase_session::test_daemon::{TestDaemon, PASSPHRASE};
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+
+        let daemon = TestDaemon::start(PASSPHRASE).await;
+        let mut state = RemoteHomeState::new(daemon.endpoint.clone()).unwrap();
+        refresh(&mut state).await;
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.sessions.len(), 1);
+
+        let wrong = TestDaemon::start("other").await;
+        let mut state = RemoteHomeState::new(wrong.endpoint.clone()).unwrap();
+        refresh(&mut state).await;
+        assert!(state.last_error.is_some());
+        assert!(state.sessions.is_empty());
+    }
 }

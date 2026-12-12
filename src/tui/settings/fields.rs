@@ -1,39 +1,27 @@
 //! Settings field definitions, built from the single-source schema.
 //!
-//! Every configurable field is declared once on its `Config` sub-struct via
-//! `#[derive(SettingsSection)]` (see `aoe-settings-derive`). This module turns
-//! the resulting [`FieldDescriptor`] list into renderable [`SettingField`]
-//! rows and applies edits back, instead of hand-wiring a `build_*_fields` /
-//! `apply_field_*` pair per field. Reads and writes go through the serialized
-//! `Config` JSON and the sparse profile/repo override JSON, so adding a config
-//! field never touches this file.
+//! [`FieldDescriptor`] rows become renderable [`SettingField`]s, read and
+//! written through the serialized `Config` JSON and the sparse override JSON,
+//! so adding a config field never touches this file.
 //!
-//! A handful of rows are not schema-backed and are injected explicitly:
-//! - the profile `Description` (profile-only, no global counterpart),
-//! - the lifecycle `hooks` (a repo-hook RCE surface, deliberately kept out of
-//!   the web-exposed schema), and
-//! - the host `environment` list (a root-level `Config` field).
-//!
-//! The five `custom:*` widgets (theme picker, default-tool picker, sound mode
-//! and volume, per-target logging matrix) keep bespoke value mapping here,
-//! keyed by the widget id from the schema.
+//! Injected explicitly because they are not schema-backed: the profile
+//! `Description`, the lifecycle `hooks` (kept out of the web-exposed schema,
+//! being a repo-hook RCE surface), and the root-level `environment` list.
+//! `custom:*` widgets keep bespoke value mapping here, keyed by widget id.
 
 use serde_json::{json, Value};
 
-use crate::session::settings_schema::{
-    clear_path, merge_json, schema, FieldDescriptor, ValidationKind, WidgetKind,
+use crate::session::config::settings_schema::{
+    clear_path, merge_json, FieldDescriptor, ValidationKind, WidgetKind,
 };
 use crate::session::{validate_snooze_duration, Config, ProfileConfig};
-use crate::sound::{
-    validate_sound_exists, volume_from_option, volume_options, volume_to_index, SoundMode,
-};
+use crate::sound::{volume_from_option, volume_options, volume_to_index};
 use crate::tui::styles::available_themes;
 
 use super::SettingsScope;
 
-/// Categories of settings. Each maps to a tab in the left-hand panel. The
-/// string returned by [`SettingsCategory::schema_name`] is matched against the
-/// per-field `category` emitted by the schema.
+/// Categories of settings, one per tab. `schema_name` matches the per-field
+/// `category` the schema emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
     Theme,
@@ -42,6 +30,7 @@ pub enum SettingsCategory {
     Worktree,
     Sandbox,
     Tmux,
+    Systemd,
     Session,
     Agents,
     Interaction,
@@ -50,8 +39,11 @@ pub enum SettingsCategory {
     Hooks,
     Web,
     Acp,
+    Mcp,
     Diff,
     Logging,
+    Plugins,
+    Keybinds,
 }
 
 impl SettingsCategory {
@@ -63,6 +55,7 @@ impl SettingsCategory {
             Self::Worktree => "Worktree",
             Self::Sandbox => "Sandbox",
             Self::Tmux => "Tmux",
+            Self::Systemd => "Systemd",
             Self::Session => "Session",
             Self::Agents => "Agents",
             Self::Interaction => "Interaction",
@@ -70,15 +63,17 @@ impl SettingsCategory {
             Self::StatusHooks => "Status Hooks",
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
-            Self::Acp => "Acp",
+            Self::Acp => "ACP",
+            Self::Mcp => "MCP",
             Self::Diff => "Diff",
             Self::Logging => "Logging",
+            Self::Plugins => "Plugins",
+            Self::Keybinds => "Keybinds",
         }
     }
 
-    /// The `category` string the schema emits for fields in this tab.
-    /// `Hooks` has no schema fields (lifecycle hooks are injected, not
-    /// schema-backed), so its name is only used for completeness.
+    /// The `category` string the schema emits for this tab. `Hooks` and
+    /// `Keybinds` have no schema fields, so their names are only for completeness.
     fn schema_name(&self) -> &'static str {
         match self {
             Self::Theme => "Theme",
@@ -86,6 +81,7 @@ impl SettingsCategory {
             Self::Worktree => "Worktree",
             Self::Sandbox => "Sandbox",
             Self::Tmux => "Tmux",
+            Self::Systemd => "Systemd",
             Self::Session => "Session",
             Self::Agents => "Agents",
             Self::Interaction => "Interaction",
@@ -94,14 +90,17 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "Acp",
+            Self::Mcp => "Mcp",
             Self::Diff => "Diff",
             Self::Telemetry => "Telemetry",
             Self::Logging => "Logging",
+            Self::Plugins => "Plugins",
+            Self::Keybinds => "Keybinds",
         }
     }
 }
 
-/// Which lifecycle hook list a [`FieldKind::Hook`] row edits.
+/// Which lifecycle hook list a `FieldKind::Hook` row edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookField {
     OnCreate,
@@ -119,12 +118,9 @@ impl HookField {
     }
 }
 
-/// Identity + apply metadata for a settings row.
-///
-/// `Schema` rows carry the dotted `section.field` path plus the widget and
-/// validation pulled straight from the descriptor, so apply/clear is a generic
-/// JSON-path write. The remaining variants are the non-schema rows the TUI
-/// injects (see the module docs) plus the section divider.
+/// Identity and apply metadata for a settings row. `Schema` rows carry the
+/// dotted `section.field` path, so apply/clear is a generic JSON-path write;
+/// the rest are the injected rows plus the section divider.
 #[derive(Debug, Clone)]
 pub enum FieldKind {
     Schema {
@@ -133,6 +129,10 @@ pub enum FieldKind {
         widget: WidgetKind,
         validation: ValidationKind,
         profile_overridable: bool,
+        /// Shown as a "Needs restart" tag after the label.
+        restart: bool,
+        /// Shown as a "Web dashboard only" tag after the label.
+        web_only: bool,
     },
     /// Profile-only description (no global counterpart to inherit).
     ProfileDescription,
@@ -143,6 +143,10 @@ pub enum FieldKind {
     /// One per-target logging-level row, carrying the index into
     /// [`crate::logging::KNOWN_SUB_TARGETS`].
     LoggingTarget(usize),
+    /// A `[keybinds]` action, by name; read-only.
+    Keybind(String),
+    /// An ignored `[keybinds]` entry, by name; read-only.
+    KeybindIgnored(String),
     /// Non-interactive divider rendered as a styled heading.
     SectionMarker,
 }
@@ -159,10 +163,11 @@ pub enum FieldValue {
     },
     List(Vec<String>),
     OptionalText(Option<String>),
-    /// Non-interactive section divider. The label carries the heading text and
-    /// the description the optional subtitle. Navigation skips it; apply/clear
-    /// no-op.
+    /// Non-interactive divider: label is the heading, description the
+    /// subtitle. Navigation skips it; apply/clear no-op.
     SectionHeader,
+    /// Selectable but not editable; Enter and apply/clear no-op.
+    ReadOnly(String),
 }
 
 /// A setting field with metadata.
@@ -175,7 +180,7 @@ pub struct SettingField {
     pub category: SettingsCategory,
     /// Whether this field has a profile/repo override.
     pub has_override: bool,
-    /// Display of the inherited (global/base) value; set when `has_override`.
+    /// The inherited value, set when `has_override`.
     pub inherited_display: Option<String>,
 }
 
@@ -191,6 +196,8 @@ pub enum ListItemValidation {
     DetectAs,
     /// `name=command`, an ACP launch command split into argv (acp).
     AcpCmd,
+    /// `name=dir`, an absolute (or `~/`) config directory for an agent.
+    AgentConfigDir,
     /// Host/sandbox env entry (`KEY=value` etc).
     EnvEntry,
 }
@@ -201,8 +208,52 @@ impl SettingField {
         matches!(self.value, FieldValue::SectionHeader)
     }
 
-    /// Stable identifier used by the search overlay to relocate the cursor
-    /// after a jump, and by input handlers that special-case a specific field.
+    /// Schema tags shown after the label.
+    pub fn tags(&self) -> Vec<&'static str> {
+        let FieldKind::Schema {
+            restart, web_only, ..
+        } = &self.kind
+        else {
+            return Vec::new();
+        };
+        [
+            (*restart, "Needs restart"),
+            (*web_only, "Web dashboard only"),
+        ]
+        .into_iter()
+        .filter_map(|(on, tag)| on.then_some(tag))
+        .collect()
+    }
+
+    /// Human-readable rendering of the current value (for read-only displays).
+    pub fn display_value(&self) -> String {
+        match &self.kind {
+            FieldKind::Schema { section, field, .. } => {
+                schema_value_display(section, field, &self.value)
+            }
+            _ => value_display_string(&self.value),
+        }
+    }
+
+    /// What this row shows while its optional value is unset, when unset
+    /// means something other than empty.
+    pub fn unset_display(&self) -> Option<String> {
+        match &self.kind {
+            FieldKind::Schema { section, field, .. } => unset_display(section, field),
+            _ => None,
+        }
+    }
+
+    /// The schema `section` this row edits, if it is a schema-backed row.
+    pub fn schema_section(&self) -> Option<&str> {
+        match &self.kind {
+            FieldKind::Schema { section, .. } => Some(section),
+            _ => None,
+        }
+    }
+
+    /// Stable identifier the search overlay jumps to and input handlers
+    /// special-case.
     pub fn ident(&self) -> String {
         match &self.kind {
             FieldKind::Schema { section, field, .. } => format!("{section}.{field}"),
@@ -210,6 +261,8 @@ impl SettingField {
             FieldKind::Hook(h) => format!("hooks.{}", h.field()),
             FieldKind::HostEnvironment => "environment".to_string(),
             FieldKind::LoggingTarget(i) => format!("logging.targets.{i}"),
+            FieldKind::Keybind(name) => format!("keybinds.{name}"),
+            FieldKind::KeybindIgnored(name) => format!("keybinds.ignored.{name}"),
             FieldKind::SectionMarker => format!("__section.{}", self.label),
         }
     }
@@ -242,6 +295,7 @@ impl SettingField {
                     "custom_agents" => ListItemValidation::CustomAgent,
                     "agent_detect_as" => ListItemValidation::DetectAs,
                     "agent_acp_cmd" => ListItemValidation::AcpCmd,
+                    "agent_config_dir" => ListItemValidation::AgentConfigDir,
                     _ => ListItemValidation::None,
                 }
             }
@@ -262,33 +316,24 @@ impl SettingField {
             {
                 validate_snooze_duration(*n)
             }
-            // acp_defaults is edited as raw JSON; require a JSON object so a
-            // typo is rejected at commit instead of wiping the map.
+            // Edited as raw JSON; require an object so a typo is rejected at
+            // commit instead of wiping the map.
             (
                 FieldKind::Schema {
                     widget: WidgetKind::Custom { id },
                     ..
                 },
                 FieldValue::Text(s),
-            ) if id == "acp-defaults" => {
+            ) if id == "acp-defaults" || id == "smart-rename-model" => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
                     return Ok(());
                 }
                 match serde_json::from_str::<Value>(trimmed) {
                     Ok(v) if v.is_object() => Ok(()),
-                    Ok(_) => Err("Must be a JSON object (agent -> {model, effort})".to_string()),
+                    Ok(_) => Err("Must be a JSON object (agent -> value)".to_string()),
                     Err(e) => Err(format!("Invalid JSON: {e}")),
                 }
-            }
-            // Sound files must exist on disk if named.
-            (FieldKind::Schema { section, .. }, FieldValue::OptionalText(Some(name)))
-                if section == "sound" =>
-            {
-                if !name.is_empty() {
-                    validate_sound_exists(name)?;
-                }
-                Ok(())
             }
             // Everything else: enforce the schema's server-authoritative rule.
             (FieldKind::Schema { validation, .. }, value) => {
@@ -300,23 +345,20 @@ impl SettingField {
 }
 
 /// Validate a `FieldValue` against the schema rule, reusing the same
-/// [`crate::session::settings_schema::validate_value`] the server applies.
+/// [`crate::session::config::settings_schema::validate_value`] the server applies.
 fn validate_field_value(kind: &ValidationKind, value: &FieldValue) -> Result<(), String> {
     let json = field_value_to_json_for_validation(value);
-    // A cleared optional field projects to JSON null. Clearing means "unset",
-    // which is always valid, so there's nothing to check: feeding null to a
-    // string validator would otherwise reject it as "expected a string". This
-    // mirrors the server's null-leaf handling in
-    // `settings_schema::validate_patch` (issue #2083).
+    // A cleared optional field projects to null, which means "unset" and is
+    // always valid; a string validator would reject it. Mirrors the server's
+    // null-leaf handling in `settings_schema::validate_patch`.
     if json.is_null() {
         return Ok(());
     }
-    crate::session::settings_schema::validate_value(kind, &json).map_err(|e| e.reason)
+    crate::session::config::settings_schema::validate_value(kind, &json).map_err(|e| e.reason)
 }
 
-/// Best-effort JSON projection of a `FieldValue` for validation. Selects pass
-/// their label (validation rules never gate select fields), lists pass their
-/// raw string entries.
+/// JSON projection of a `FieldValue` for validation. Selects pass their label,
+/// lists their raw entries.
 fn field_value_to_json_for_validation(value: &FieldValue) -> Value {
     match value {
         FieldValue::Bool(b) => json!(b),
@@ -330,7 +372,7 @@ fn field_value_to_json_for_validation(value: &FieldValue) -> Value {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
         FieldValue::List(items) => json!(items),
-        FieldValue::SectionHeader => Value::Null,
+        FieldValue::SectionHeader | FieldValue::ReadOnly(_) => Value::Null,
     }
 }
 
@@ -352,6 +394,27 @@ fn value_display_string(value: &FieldValue) -> String {
         FieldValue::List(items) => format!("[{} items]", items.len()),
         FieldValue::OptionalText(v) => v.clone().unwrap_or_else(|| "(empty)".to_string()),
         FieldValue::SectionHeader => String::new(),
+        FieldValue::ReadOnly(v) => v.clone(),
+    }
+}
+
+/// An unset `sandbox.default_image` resolves to the image for this AoE version.
+fn unset_display(section: &str, field: &str) -> Option<String> {
+    (section == "sandbox" && field == "default_image").then(|| {
+        format!(
+            "automatic ({})",
+            crate::containers::sandbox_image::automatic_sandbox_image_short()
+        )
+    })
+}
+
+/// [`value_display_string`] that names what an unset optional field resolves to.
+fn schema_value_display(section: &str, field: &str, value: &FieldValue) -> String {
+    match value {
+        FieldValue::OptionalText(v) if v.as_deref().is_none_or(|s| s.trim().is_empty()) => {
+            unset_display(section, field).unwrap_or_else(|| value_display_string(value))
+        }
+        _ => value_display_string(value),
     }
 }
 
@@ -377,12 +440,20 @@ fn is_map_list(section: &str, field: &str) -> bool {
                 | "custom_agents"
                 | "agent_detect_as"
                 | "agent_acp_cmd"
+                | "agent_clear_alias"
+                | "agent_config_dir"
+                | "agent_execution_as"
         )
 }
 
 /// Look up a `section.field` leaf in a serialized config / override object.
 fn json_at<'a>(root: &'a Value, section: &str, field: &str) -> Option<&'a Value> {
     root.get(section)?.get(field)
+}
+
+/// Build the `{section: {field: leaf}}` JSON object that writes `section.field`.
+fn nested_leaf(section: &str, field: &str, leaf: Value) -> Value {
+    json!({ section: { field: leaf } })
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +485,19 @@ fn value_from_json(widget: &WidgetKind, current: Option<&Value>) -> FieldValue {
             }
         }
         WidgetKind::List => FieldValue::List(json_to_list(current)),
+        // dynamic_select and cron edit as plain text in the TUI; object_list
+        // renders as its raw JSON array so it stays round-trippable.
+        WidgetKind::DynamicSelect { .. } | WidgetKind::Cron => {
+            FieldValue::Text(current.as_str().unwrap_or("").to_string())
+        }
+        WidgetKind::ObjectList { .. } => {
+            let text = if current.is_null() {
+                "[]".to_string()
+            } else {
+                serde_json::to_string_pretty(current).unwrap_or_else(|_| "[]".to_string())
+            };
+            FieldValue::Text(text)
+        }
         WidgetKind::Custom { id } => custom_value_from_json(id, current),
     }
 }
@@ -438,6 +522,51 @@ fn json_to_list(current: &Value) -> Vec<String> {
     }
 }
 
+/// Render from the last availability snapshot without waiting for background probes.
+fn installed_oneshot_agents() -> Vec<String> {
+    let defs: Vec<&crate::agents::AgentDef<'_>> = crate::agents::oneshot_capable_names()
+        .into_iter()
+        .filter_map(crate::agents::get_agent)
+        .collect();
+    let available = crate::tmux::agent_availability_snapshot(&defs);
+    let mut names: Vec<String> = defs
+        .iter()
+        .filter(|d| available.contains(d.name))
+        .map(|d| d.name.to_string())
+        .collect();
+    let config = crate::session::Config::load_or_warn();
+    let registry = crate::plugin::registry();
+    for plugin in crate::plugin::agent_integration::catalog(
+        &registry,
+        crate::agents::builtin_tool_names(),
+        config
+            .session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    ) {
+        let has_oneshot = registry.get(plugin.plugin).is_some_and(|owner| {
+            owner.manifest.agent_integrations.iter().any(|entry| {
+                entry.tool == plugin.tool
+                    && entry
+                        .launch
+                        .as_ref()
+                        .is_some_and(|launch| launch.oneshot_flag.is_some())
+                    && entry
+                        .command
+                        .as_deref()
+                        .and_then(aoe_plugin_api::agent_integration::direct_launch_words)
+                        .is_some()
+            })
+        });
+        if has_oneshot && crate::tmux::plugin_command_on_path(plugin.command) {
+            names.push(plugin.tool.to_owned());
+        }
+    }
+    names
+}
+
 /// Build a `FieldValue` for a `custom:*` widget from its current JSON.
 fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
     match id {
@@ -448,22 +577,36 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Select { selected, options }
         }
         "default-tool" => {
+            let mut agents: Vec<_> = crate::agents::listed_agents().collect();
+            let name = current.as_str();
+            // A taken-over native identity stays selectable so the stored default survives.
+            if let Some(native) = name.and_then(crate::agents::native_definition) {
+                if !agents.iter().any(|agent| agent.name == native.name) {
+                    agents.push(native);
+                }
+            }
             let mut options = vec!["Auto (first available)".to_string()];
-            options.extend(crate::agents::agent_names().iter().map(|n| n.to_string()));
-            let selected = crate::agents::settings_index_from_name(current.as_str());
+            options.extend(agents.iter().map(|agent| agent.display_name.to_string()));
+            let selected = agents
+                .iter()
+                .position(|agent| Some(agent.name) == name)
+                .map_or(0, |i| i + 1);
             FieldValue::Select { selected, options }
         }
-        "sound-mode" => {
-            let mode: SoundMode =
-                serde_json::from_value(current.clone()).unwrap_or(SoundMode::Random);
-            let selected = match mode {
-                SoundMode::Random => 0,
-                SoundMode::Specific(_) => 1,
-            };
-            FieldValue::Select {
-                selected,
-                options: vec!["Random".to_string(), "Specific".to_string()],
+        "smart-rename-agent" => {
+            let mut names = installed_oneshot_agents();
+            let current = current.as_str().unwrap_or("").trim();
+            if !current.is_empty() && !names.iter().any(|name| name == current) {
+                names.push(current.to_string());
             }
+            let mut options = vec!["Same as session".to_string()];
+            options.extend(names.iter().cloned());
+            let selected = if current.is_empty() {
+                0
+            } else {
+                names.iter().position(|n| n == current).map_or(0, |i| i + 1)
+            };
+            FieldValue::Select { selected, options }
         }
         "sound-volume" => {
             let options = volume_options();
@@ -471,9 +614,7 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Select { selected, options }
         }
         "acp-defaults" => {
-            // Edited as raw JSON in an inline field; validation on commit
-            // rejects anything that is not a JSON object, so a typo cannot
-            // wipe the map.
+            // Raw JSON inline; commit validation rejects non-objects.
             let text = if current.is_null() {
                 "{}".to_string()
             } else {
@@ -481,8 +622,18 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             };
             FieldValue::Text(text)
         }
-        // logging-targets is expanded into per-target rows during build and
-        // never lands here.
+        "smart-rename-model" => {
+            // A per-agent {agent: model} map as raw JSON. The only surface
+            // that can set the empty-string "force CLI default" value, since
+            // the web widget removes a key on clear.
+            let text = if current.is_null() {
+                "{}".to_string()
+            } else {
+                serde_json::to_string(current).unwrap_or_else(|_| "{}".to_string())
+            };
+            FieldValue::Text(text)
+        }
+        // logging-targets expands into per-target rows during build.
         _ => FieldValue::Text(String::new()),
     }
 }
@@ -491,8 +642,7 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
 // Writing: FieldValue -> JSON leaf
 // ---------------------------------------------------------------------------
 
-/// Compute the JSON leaf a field's value writes into config / override JSON.
-/// Returns `None` for rows that never write (section markers).
+/// The JSON leaf a field writes, `None` for rows that never write.
 fn field_value_to_json(kind: &FieldKind, value: &FieldValue) -> Option<Value> {
     match (kind, value) {
         (FieldKind::SectionMarker, _) => None,
@@ -515,8 +665,7 @@ fn field_value_to_json(kind: &FieldKind, value: &FieldValue) -> Option<Value> {
             },
             value,
         ) => Some(schema_value_to_json(widget, section, field, value)),
-        // LoggingTarget is applied via a dedicated path (mutates the targets
-        // map), not as a single leaf.
+        // LoggingTarget mutates the targets map via its own path.
         _ => None,
     }
 }
@@ -547,6 +696,13 @@ fn schema_value_to_json(
                 json!(items)
             }
         }
+        // dynamic_select and cron round-trip as text; object_list parses its
+        // raw JSON back to an array, storing null on a parse failure so the
+        // row surfaces a validation error rather than corrupting.
+        (WidgetKind::DynamicSelect { .. } | WidgetKind::Cron, FieldValue::Text(s)) => json!(s),
+        (WidgetKind::ObjectList { .. }, FieldValue::Text(s)) => {
+            serde_json::from_str::<Value>(s).unwrap_or(Value::Null)
+        }
         (WidgetKind::Custom { id }, value) => custom_value_to_json(id, value),
         _ => Value::Null,
     }
@@ -558,19 +714,29 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
         ("theme-name", FieldValue::Select { selected, options }) => {
             json!(options.get(*selected).cloned().unwrap_or_default())
         }
-        ("default-tool", FieldValue::Select { selected, .. }) => {
-            match crate::agents::name_from_settings_index(*selected) {
-                Some(name) => json!(name),
-                None => Value::Null,
-            }
+        ("default-tool", FieldValue::Select { selected, options }) => {
+            // Persist from the rendered `options`, so a registry change between
+            // render and save cannot shift the pick.
+            let name = options
+                .get(*selected)
+                .filter(|_| *selected > 0)
+                .and_then(|label| {
+                    crate::agents::native_agents().find(|agent| agent.display_name == label)
+                });
+            name.map_or(Value::Null, |agent| json!(agent.name))
         }
-        ("sound-mode", FieldValue::Select { selected, .. }) => {
-            let mode = if *selected == 1 {
-                SoundMode::Specific(String::new())
+        ("smart-rename-agent", FieldValue::Select { selected, options }) => {
+            // Index 0 is "Same as session" (empty string), the rest agent
+            // names. Persist from the rendered `options`, so an installed-set
+            // change between render and save cannot shift the pick.
+            if *selected == 0 {
+                json!("")
             } else {
-                SoundMode::Random
-            };
-            serde_json::to_value(mode).unwrap_or(Value::Null)
+                options
+                    .get(*selected)
+                    .map(|name| json!(name))
+                    .unwrap_or_else(|| json!(""))
+            }
         }
         ("sound-volume", FieldValue::Select { selected, options }) => options
             .get(*selected)
@@ -581,8 +747,18 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
             if trimmed.is_empty() {
                 return json!({});
             }
-            // Commit-time validation guarantees a valid object here; fall back
-            // to an empty map rather than corrupt the leaf if it ever slips.
+            // Commit validation guarantees an object; empty map if it slips.
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.is_object() => v,
+                _ => json!({}),
+            }
+        }
+        ("smart-rename-model", FieldValue::Text(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return json!({});
+            }
+            // Commit validation guarantees an object; empty map if it slips.
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) if v.is_object() => v,
                 _ => json!({}),
@@ -596,10 +772,8 @@ fn custom_value_to_json(id: &str, value: &FieldValue) -> Value {
 // Building the rows for a category
 // ---------------------------------------------------------------------------
 
-/// Build fields for a category based on scope and current config values.
-///
-/// For Repo scope, `base` should be the resolved (global+profile merged)
-/// config and `overrides` the repo config converted to a `ProfileConfig`.
+/// Build a category's fields. In Repo scope `base` is the resolved
+/// global+profile config and `overrides` the repo config as a `ProfileConfig`.
 pub fn build_fields_for_category(
     category: SettingsCategory,
     scope: SettingsScope,
@@ -628,6 +802,11 @@ pub fn build_fields_for_category(
     if category == SettingsCategory::Hooks {
         return build_hook_rows(&ctx);
     }
+    if category == SettingsCategory::Keybinds {
+        // `[keybinds]` is global, but the hotkey mode, leader and exit chord it is checked
+        // against can come from the profile, as they do for the running home view.
+        return build_keybind_rows(&crate::session::merge_configs(base.clone(), overrides));
+    }
 
     let mut primary: Vec<SettingField> = Vec::new();
     let mut advanced: Vec<SettingField> = Vec::new();
@@ -648,7 +827,7 @@ pub fn build_fields_for_category(
         });
     }
 
-    for desc in schema()
+    for desc in crate::session::config::settings_schema::runtime_schema()
         .into_iter()
         .filter(|d| d.category == category.schema_name())
         // Global-only fields (e.g. the theme) are not profile-overridable, so
@@ -657,6 +836,15 @@ pub fn build_fields_for_category(
         // (the empire->rose-pine flip). Enforces the documented `global_only`
         // semantics that nothing else was checking.
         .filter(|d| scope == SettingsScope::Global || d.profile_overridable)
+        // Same anti-stranding rule for Repo scope: a repo config may only set
+        // the sections and session fields the merge path keeps (#3154), so
+        // offering the rest here would write a value nothing reads.
+        .filter(|d| {
+            scope != SettingsScope::Repo
+                || crate::session::config::repo_config::repo_may_override_field(
+                    &d.section, &d.field,
+                )
+        })
     {
         // The per-target logging matrix expands one descriptor into N rows.
         if matches!(&desc.widget, WidgetKind::Custom { id } if id == "logging-targets") {
@@ -719,17 +907,31 @@ fn build_schema_row(
     desc: &FieldDescriptor,
     ctx: &BuildCtx,
 ) -> SettingField {
-    let value = value_from_json(
-        &desc.widget,
-        json_at(ctx.effective_json, &desc.section, &desc.field),
-    );
+    // Plugin settings (`plugin:<id>` sections) live at a different storage
+    // path (`plugins.<id>.settings.<field>`) and fall back to the manifest's
+    // declared default when unset; core fields read their `section.field` leaf,
+    // which always exists via the struct Default.
+    let current = match crate::session::config::settings_schema::section_plugin_id(&desc.section) {
+        Some(id) => crate::session::config::settings_schema::plugin_storage_value(
+            ctx.effective_json,
+            id,
+            &desc.field,
+        )
+        .or(desc.default.as_ref()),
+        None => json_at(ctx.effective_json, &desc.section, &desc.field),
+    };
+    let value = value_from_json(&desc.widget, current);
     let has_override = desc.profile_overridable && ctx.has_override(&desc.section, &desc.field);
     let inherited_display = if has_override {
         let base_value = value_from_json(
             &desc.widget,
             json_at(ctx.base_json, &desc.section, &desc.field),
         );
-        Some(value_display_string(&base_value))
+        Some(schema_value_display(
+            &desc.section,
+            &desc.field,
+            &base_value,
+        ))
     } else {
         None
     };
@@ -740,6 +942,8 @@ fn build_schema_row(
             widget: desc.widget.clone(),
             validation: desc.validation.clone(),
             profile_overridable: desc.profile_overridable,
+            restart: desc.restart,
+            web_only: desc.web_only,
         },
         label: desc.label.clone(),
         description: desc.description.clone(),
@@ -748,6 +952,87 @@ fn build_schema_row(
         has_override,
         inherited_display,
     }
+}
+
+/// The whole Keybinds tab: ignored `[keybinds]` entries, then every action's keys in the
+/// active hotkey mode.
+fn build_keybind_rows(config: &Config) -> Vec<SettingField> {
+    let (actions, warnings) = crate::tui::home::keybinds::describe(config);
+    let header = |label: &str, description: &str| SettingField {
+        kind: FieldKind::SectionMarker,
+        label: label.to_string(),
+        description: description.to_string(),
+        value: FieldValue::SectionHeader,
+        category: SettingsCategory::Keybinds,
+        has_override: false,
+        inherited_display: None,
+    };
+    let row = |kind: FieldKind, label: String, value: String, description: String| SettingField {
+        kind,
+        label,
+        description,
+        value: FieldValue::ReadOnly(value),
+        category: SettingsCategory::Keybinds,
+        has_override: false,
+        inherited_display: None,
+    };
+    let mut rows = Vec::new();
+    if !warnings.is_empty() {
+        rows.push(header(
+            "Ignored entries",
+            "These [keybinds] entries were not applied; their actions keep the default keys.",
+        ));
+        rows.extend(warnings.iter().map(|w| {
+            row(
+                FieldKind::KeybindIgnored(w.name.clone()),
+                w.name.clone(),
+                "ignored".to_string(),
+                w.reason.clone(),
+            )
+        }));
+    }
+    let mode = if config.session.strict_hotkeys {
+        "strict"
+    } else {
+        "standard"
+    };
+    rows.push(header(
+        "Keybinds",
+        &format!(
+            "Read-only, for the {mode} hotkey mode. To change one, map its action name to a \
+             list of keys under [keybinds] in config.toml; [] unbinds it."
+        ),
+    ));
+    rows.extend(actions.into_iter().map(|a| {
+        let mut value = if a.keys.is_empty() {
+            "unbound".to_string()
+        } else {
+            a.keys
+        };
+        if a.overridden {
+            value.push_str(" (custom)");
+        }
+        let default_keys = if a.default_keys.is_empty() {
+            "none"
+        } else {
+            &a.default_keys
+        };
+        let label = if a.title.is_empty() { a.name } else { a.title };
+        // The value row is one line wide; a custom list can be longer, so it is repeated in
+        // the wrapped description.
+        let keys = if a.overridden {
+            format!(" Keys: {value}.")
+        } else {
+            String::new()
+        };
+        row(
+            FieldKind::Keybind(a.name.to_string()),
+            label.to_string(),
+            value,
+            format!("Action name: {}.{keys} Default: {default_keys}.", a.name),
+        )
+    }));
+    rows
 }
 
 /// The three lifecycle-hook rows (the whole Hooks tab).
@@ -820,7 +1105,7 @@ fn build_host_environment_row(ctx: &BuildCtx) -> SettingField {
              (passthrough from host), KEY=$$literal (escape a leading $), or bare KEY \
              (passthrough). All forms resolve to a literal `KEY=value` arg in the spawned \
              process, visible in `ps`; for secrets you want hidden from argv, configure \
-             Sandbox > Sandbox Environment instead. Profile value replaces the global list."
+             Sandbox > Environment variables instead. Profile value replaces the global list."
             .to_string(),
         value,
         category: SettingsCategory::Session,
@@ -913,10 +1198,32 @@ pub fn apply_field_to_config(
     };
 
     match scope {
-        SettingsScope::Global => set_config_path(global, &section, &sub, leaf),
+        SettingsScope::Global => {
+            // Plugin settings are global-only and persist under
+            // `plugins.<id>.settings`; core fields write their `section.field`.
+            match crate::session::config::settings_schema::section_plugin_id(&section) {
+                Some(id) => set_config_plugin_path(global, id, &sub, leaf),
+                None => set_config_path(global, &section, &sub, leaf),
+            }
+        }
+        // Plugin fields are filtered out of Profile/Repo scope (not
+        // profile_overridable), so only core fields reach here.
         SettingsScope::Profile | SettingsScope::Repo => {
             set_override_path(profile, &section, &sub, leaf)
         }
+    }
+}
+
+/// Write a plugin setting leaf into `plugins.<id>.settings.<field>` of the
+/// global config.
+fn set_config_plugin_path(config: &mut Config, plugin_id: &str, field: &str, leaf: Value) {
+    let mut j = serde_json::to_value(&*config).unwrap_or_else(|_| json!({}));
+    merge_json(
+        &mut j,
+        &crate::session::config::settings_schema::plugin_storage_leaf(plugin_id, field, leaf),
+    );
+    if let Ok(updated) = serde_json::from_value(j) {
+        *config = updated;
     }
 }
 
@@ -968,17 +1275,21 @@ fn apply_logging_target(global: &mut Config, idx: usize, value: &FieldValue) {
 /// Write `section.field = leaf` into a typed `Config` via its JSON form.
 fn set_config_path(config: &mut Config, section: &str, field: &str, leaf: Value) {
     let mut j = serde_json::to_value(&*config).unwrap_or_else(|_| json!({}));
-    merge_json(&mut j, &json!({ section: { field: leaf } }));
+    merge_json(&mut j, &nested_leaf(section, field, leaf));
     if let Ok(updated) = serde_json::from_value(j) {
         *config = updated;
     }
 }
 
 /// Write `section.field = leaf` into a profile/repo override via its JSON form.
-/// Always stores the value as an override; the `r` key clears it.
+/// Always stores the value as an override; the `r` key clears it. A null leaf
+/// (a cleared optional value) has no TOML form, so it clears the override.
 fn set_override_path(profile: &mut ProfileConfig, section: &str, field: &str, leaf: Value) {
+    if leaf.is_null() {
+        return clear_override_path(profile, section, field);
+    }
     let mut j = serde_json::to_value(&*profile).unwrap_or_else(|_| json!({}));
-    merge_json(&mut j, &json!({ section: { field: leaf } }));
+    merge_json(&mut j, &nested_leaf(section, field, leaf));
     if let Ok(updated) = serde_json::from_value(j) {
         *profile = updated;
     }
@@ -1011,8 +1322,11 @@ pub fn clear_override(field: &SettingField, profile: &mut ProfileConfig) {
                 clear_override_path(profile, section, field);
             }
         }
-        // Logging is global-only and section markers are non-interactive.
-        FieldKind::LoggingTarget(_) | FieldKind::SectionMarker => {}
+        // Logging and keybinds are global-only; section markers are non-interactive.
+        FieldKind::LoggingTarget(_)
+        | FieldKind::Keybind(_)
+        | FieldKind::KeybindIgnored(_)
+        | FieldKind::SectionMarker => {}
     }
 }
 
@@ -1028,6 +1342,34 @@ fn clear_override_path(profile: &mut ProfileConfig, section: &str, field: &str) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn agent_clear_alias_entries_round_trip_as_a_map_not_an_array() {
+        assert!(is_map_list("session", "agent_clear_alias"));
+        let items = vec!["bridge=/clear".to_string(), "other=/new".to_string()];
+        let value = parse_key_value_object(&items);
+        assert_eq!(value, json!({ "bridge": "/clear", "other": "/new" }));
+        // The settings struct accepts the map the TUI writes, so the entry is not discarded.
+        let config: crate::session::SessionConfig =
+            serde_json::from_value(json!({ "agent_clear_alias": value })).unwrap();
+        assert_eq!(
+            config.agent_clear_alias.get("bridge").map(String::as_str),
+            Some("/clear")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn smart_rename_picker_retains_a_configured_agent_until_discovery_finishes() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.seed("claude", false);
+        let value = custom_value_from_json("smart-rename-agent", &json!("claude"));
+        assert_eq!(
+            custom_value_to_json("smart-rename-agent", &value),
+            json!("claude")
+        );
+    }
+
     /// Find a built field by its stable identity (`section.field`).
     fn field<'a>(fields: &'a [SettingField], ident: &str) -> &'a SettingField {
         fields
@@ -1036,9 +1378,20 @@ mod tests {
             .unwrap_or_else(|| panic!("missing field {ident}"))
     }
 
-    /// Whether a profile override sets `section.field`, checked via the
-    /// serialized (storage-agnostic) form so the test survives the sparse-JSON
-    /// storage flip.
+    fn build(
+        cat: SettingsCategory,
+        scope: SettingsScope,
+        profile: &ProfileConfig,
+    ) -> Vec<SettingField> {
+        build_fields_for_category(cat, scope, &Config::default(), profile)
+    }
+
+    fn idents(fields: &[SettingField]) -> Vec<String> {
+        fields.iter().map(|f| f.ident()).collect()
+    }
+
+    /// Whether a profile override sets `section.field`, checked through the
+    /// serialized form so the test survives a change of storage shape.
     fn has_override_path(profile: &ProfileConfig, section: &str, field: &str) -> bool {
         serde_json::to_value(profile)
             .ok()
@@ -1050,11 +1403,10 @@ mod tests {
         serde_json::from_value(value).expect("profile override deserializes")
     }
 
-    /// Clearing an optional field (empty input stores `None`) must validate:
-    /// "unset" is always allowed and must not surface as "expected a string"
-    /// (issue #2083). A set value is still checked against the schema rule.
     #[test]
     fn clearing_optional_field_validates_as_unset() {
+        // "Unset" is always allowed and must not surface as "expected a
+        // string"; a set value is still checked against the schema rule.
         let mut f = SettingField {
             kind: FieldKind::Schema {
                 section: "sandbox".to_string(),
@@ -1062,6 +1414,8 @@ mod tests {
                 widget: WidgetKind::OptionalText { mono: false },
                 validation: ValidationKind::MemoryLimit,
                 profile_overridable: true,
+                restart: false,
+                web_only: false,
             },
             label: "Memory Limit".to_string(),
             description: String::new(),
@@ -1071,344 +1425,525 @@ mod tests {
             inherited_display: None,
         };
 
-        assert!(
-            f.validate().is_ok(),
-            "a cleared optional field should validate as unset"
-        );
-
-        f.value = FieldValue::OptionalText(Some("not-a-size".to_string()));
-        assert!(
-            f.validate().is_err(),
-            "a set-but-invalid value should still be rejected"
-        );
-
-        f.value = FieldValue::OptionalText(Some("512m".to_string()));
-        assert!(f.validate().is_ok(), "a set-and-valid value should pass");
+        for (value, ok) in [
+            (None, true),
+            (Some("not-a-size"), false),
+            (Some("512m"), true),
+        ] {
+            f.value = FieldValue::OptionalText(value.map(str::to_string));
+            assert_eq!(f.validate().is_ok(), ok, "{value:?}");
+        }
     }
 
     #[test]
-    fn acp_defaults_custom_widget_round_trips_json() {
-        let current = json!({"opencode": {"model": "x", "effort": "high"}});
-        let fv = custom_value_from_json("acp-defaults", &current);
-        let FieldValue::Text(s) = &fv else {
-            panic!("acp-defaults must build a Text field");
+    fn keybinds_tab_lists_ignored_entries_then_effective_keys_read_only() {
+        let config = Config {
+            keybinds: [
+                ("stop", vec!["d", "F2"]),
+                ("restart", vec!["C-S-e"]),
+                ("bogus", vec!["F3"]),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+            .collect(),
+            ..Config::default()
         };
+        let build_with = |profile: &ProfileConfig| {
+            let rows = build_fields_for_category(
+                SettingsCategory::Keybinds,
+                SettingsScope::Global,
+                &config,
+                profile,
+            );
+            assert!(rows
+                .iter()
+                .all(|f| matches!(f.value, FieldValue::ReadOnly(_) | FieldValue::SectionHeader)));
+            rows
+        };
+        let find = |rows: &[SettingField], ident: &str| {
+            rows.iter()
+                .position(|f| f.ident() == ident)
+                .unwrap_or_else(|| panic!("{ident} missing"))
+        };
+
+        // Standard mode: `d` is delete's, so stop's entry is ignored, under its own id.
+        let rows = build_with(&ProfileConfig::default());
+        let (ignored, header, stop) = (
+            find(&rows, "keybinds.ignored.stop"),
+            find(&rows, "__section.Keybinds"),
+            find(&rows, "keybinds.stop"),
+        );
+        assert!(ignored < header && header < stop);
+        assert_eq!(rows[ignored].display_value(), "ignored");
+        assert_eq!(rows[ignored].description, "d is bound to delete");
         assert_eq!(
-            custom_value_to_json("acp-defaults", &FieldValue::Text(s.clone())),
-            current,
+            rows[find(&rows, "keybinds.ignored.bogus")].description,
+            "unknown action"
+        );
+        assert_eq!(rows[stop].display_value(), "x");
+        let restart = &rows[find(&rows, "keybinds.restart")];
+        assert_eq!(restart.display_value(), "Ctrl+Shift+E (custom)");
+        assert!(restart.description.contains("Keys: Ctrl+Shift+E (custom)."));
+        assert_eq!(
+            rows[find(&rows, "keybinds.plugins")].display_value(),
+            "unbound"
         );
 
-        // Empty text and a null current both resolve to an empty map, never a
-        // corrupt leaf.
+        // The profile's strict mode applies, as in the home view: `d` is free there.
+        let strict: ProfileConfig = toml::from_str("[session]\nstrict_hotkeys = true\n").unwrap();
+        let rows = build_with(&strict);
+        assert!(rows.iter().all(|f| f.ident() != "keybinds.ignored.stop"));
         assert_eq!(
-            custom_value_to_json("acp-defaults", &FieldValue::Text(String::new())),
-            json!({}),
+            rows[find(&rows, "keybinds.stop")].display_value(),
+            "d, F2 (custom)"
         );
+        assert!(rows[find(&rows, "__section.Keybinds")]
+            .description
+            .contains("strict"));
+    }
+
+    #[test]
+    fn mcp_tab_lists_enabled_globally_and_access_per_profile() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Global,
+                &profile
+            )),
+            ["mcp.enabled", "mcp.access"]
+        );
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Profile,
+                &profile
+            )),
+            ["mcp.access"]
+        );
+        assert!(
+            build(SettingsCategory::Mcp, SettingsScope::Repo, &profile).is_empty(),
+            "a repo cannot set either"
+        );
+    }
+
+    #[test]
+    fn systemd_tab_lists_its_global_only_fields_under_global_scope_only() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Systemd,
+                SettingsScope::Global,
+                &profile
+            )),
+            [
+                "systemd.enabled",
+                "systemd.slice",
+                "systemd.survive_daemon_restart",
+                "__section.Advanced",
+                "systemd.memory_max",
+                "systemd.tasks_max",
+            ]
+        );
+        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
+            assert!(
+                build(SettingsCategory::Systemd, scope, &profile).is_empty(),
+                "{scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_scope_hides_what_a_repo_may_not_override() {
+        let profile = ProfileConfig::default();
+        let repo = idents(&build(
+            SettingsCategory::Agents,
+            SettingsScope::Repo,
+            &profile,
+        ));
+        let global = idents(&build(
+            SettingsCategory::Agents,
+            SettingsScope::Global,
+            &profile,
+        ));
+        for denied in [
+            "session.custom_agents",
+            "session.agent_command_override",
+            "session.agent_extra_args",
+            "session.agent_acp_cmd",
+            "session.agent_clear_alias",
+            "session.default_tool",
+            "session.agent_config_dir",
+            "session.agent_execution_as",
+        ] {
+            let denied = denied.to_string();
+            assert!(
+                !repo.contains(&denied),
+                "{denied} must not be repo-editable"
+            );
+            assert!(global.contains(&denied), "{denied} stays global-editable");
+        }
+        assert!(repo.contains(&"session.agent_detect_as".to_string()));
+
+        // A category whose whole section is not repo-overridable yields no
+        // rows at all, so a direct Repo-scope call cannot produce a field
+        // whose edit would strand at save.
+        for cat in [SettingsCategory::Tmux, SettingsCategory::Sound] {
+            assert!(
+                build(cat, SettingsScope::Repo, &profile).is_empty(),
+                "{cat:?} must yield zero repo-scope fields"
+            );
+            assert!(
+                !build(cat, SettingsScope::Profile, &profile).is_empty(),
+                "{cat:?} must still have profile-scope fields"
+            );
+        }
+    }
+    #[test]
+    fn map_widgets_round_trip_and_degrade_to_an_empty_map() {
+        for field in ["agent_config_dir", "agent_execution_as"] {
+            let leaf = schema_value_to_json(
+                &WidgetKind::List,
+                "session",
+                field,
+                &FieldValue::List(vec!["my-claude=claude".to_string()]),
+            );
+            assert_eq!(
+                leaf,
+                serde_json::json!({ "my-claude": "claude" }),
+                "{field}"
+            );
+        }
+
+        // Raw-JSON map widgets: (widget id, a representative value, a non-object that validation
+        // rejects before commit)
+        let cases = [
+            (
+                "acp-defaults",
+                json!({"opencode": {"model": "x", "effort": "high"}}),
+                "[1,2]",
+            ),
+            (
+                "smart-rename-model",
+                json!({"claude": "haiku", "codex": "gpt-5"}),
+                "\"oops\"",
+            ),
+        ];
+        for (widget, current, not_an_object) in cases {
+            let FieldValue::Text(text) = custom_value_from_json(widget, &current) else {
+                panic!("{widget} must build a Text field");
+            };
+            assert_eq!(
+                custom_value_to_json(widget, &FieldValue::Text(text)),
+                current,
+                "{widget}"
+            );
+
+            // Empty text, a null current, and a non-object all resolve to an
+            // empty map rather than a corrupt leaf.
+            for text in [String::new(), not_an_object.to_string()] {
+                assert_eq!(
+                    custom_value_to_json(widget, &FieldValue::Text(text)),
+                    json!({}),
+                    "{widget}"
+                );
+            }
+            assert!(matches!(
+                custom_value_from_json(widget, &Value::Null),
+                FieldValue::Text(t) if t == "{}"
+            ));
+        }
+    }
+
+    #[test]
+    fn smart_rename_agent_widget_persists_the_rendered_option() {
+        // "Same as session" is index 0 and persists as the empty string,
+        // whatever agents this host has installed.
         assert!(matches!(
-            custom_value_from_json("acp-defaults", &Value::Null),
-            FieldValue::Text(t) if t == "{}"
+            custom_value_from_json("smart-rename-agent", &json!("")),
+            FieldValue::Select { selected: 0, ref options } if options[0] == "Same as session"
+        ));
+        assert!(matches!(
+            custom_value_from_json("smart-rename-agent", &Value::Null),
+            FieldValue::Select { selected: 0, .. }
         ));
 
-        // Non-object JSON (which validation rejects before commit) degrades to
-        // an empty map rather than writing a string/array into the field.
-        assert_eq!(
-            custom_value_to_json("acp-defaults", &FieldValue::Text("[1,2]".to_string())),
-            json!({}),
-        );
+        // A non-zero index persists the rendered option verbatim, so a change
+        // in availability between render and save cannot shift the value.
+        let options = vec![
+            "Same as session".to_string(),
+            "claude".to_string(),
+            "codex".to_string(),
+        ];
+        for (selected, want) in [(0, ""), (2, "codex")] {
+            assert_eq!(
+                custom_value_to_json(
+                    "smart-rename-agent",
+                    &FieldValue::Select {
+                        selected,
+                        options: options.clone(),
+                    },
+                ),
+                json!(want),
+            );
+        }
     }
 
     #[test]
-    fn profile_field_inherits_after_global_change() {
+    fn a_profile_row_shows_an_override_only_when_the_profile_sets_it() {
+        // (category, ident, the profile override that sets it)
+        let cases = [
+            (
+                SettingsCategory::Updates,
+                "updates.update_check_mode",
+                json!({"updates": {"update_check_mode": "off"}}),
+            ),
+            (
+                SettingsCategory::Worktree,
+                "worktree.enabled",
+                json!({"worktree": {"enabled": true}}),
+            ),
+        ];
+        for (cat, ident, override_json) in cases {
+            let inherited = build(cat, SettingsScope::Profile, &ProfileConfig::default());
+            assert!(!field(&inherited, ident).has_override, "{ident}");
+            assert!(
+                field(
+                    &build(cat, SettingsScope::Profile, &profile_from(override_json)),
+                    ident
+                )
+                .has_override,
+                "{ident}"
+            );
+        }
+
+        // A global change never promotes an inheriting profile row.
         let mut global = Config::default();
-        let profile = ProfileConfig::default();
-
-        let fields = build_fields_for_category(
-            SettingsCategory::Updates,
-            SettingsScope::Profile,
-            &global,
-            &profile,
-        );
-        assert!(!field(&fields, "updates.update_check_mode").has_override);
-
-        // Changing the global value must not promote the profile to "override".
         global.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
         let fields = build_fields_for_category(
             SettingsCategory::Updates,
             SettingsScope::Profile,
             &global,
-            &profile,
+            &ProfileConfig::default(),
         );
-        assert!(
-            !field(&fields, "updates.update_check_mode").has_override,
-            "profile should inherit, not show an override, after a global change"
-        );
-    }
+        assert!(!field(&fields, "updates.update_check_mode").has_override);
 
-    #[test]
-    fn profile_field_shows_override_after_profile_change() {
-        let global = Config::default();
-        let profile = profile_from(json!({"updates": {"update_check_mode": "off"}}));
-        let fields = build_fields_for_category(
-            SettingsCategory::Updates,
-            SettingsScope::Profile,
-            &global,
-            &profile,
-        );
-        assert!(field(&fields, "updates.update_check_mode").has_override);
-    }
-
-    #[test]
-    fn default_tool_options_include_all_registered_agents() {
-        let global = Config::default();
-        let profile = ProfileConfig::default();
-        let fields = build_fields_for_category(
-            SettingsCategory::Agents,
-            SettingsScope::Global,
-            &global,
-            &profile,
-        );
-        let options = match &field(&fields, "session.default_tool").value {
-            FieldValue::Select { options, .. } => options.clone(),
-            other => panic!("default tool should be a Select, got {other:?}"),
-        };
-        // Skip the leading "Auto" entry; the rest must mirror the registry.
-        let tool_options: Vec<&str> = options.iter().skip(1).map(|s| s.as_str()).collect();
-        let agent_names = crate::agents::agent_names();
-        for name in &agent_names {
-            assert!(tool_options.contains(name), "missing agent {name}");
-        }
-        for option in &tool_options {
-            assert!(agent_names.contains(option), "unknown agent {option}");
-        }
-    }
-
-    #[test]
-    fn apply_to_profile_always_stores_override_even_when_matching_global() {
-        // Toggling a profile field back to the global value must keep the
-        // override (the 'r' key is the only way to clear it), so the profile
-        // does not silently start inheriting again.
-        let mut global = Config::default();
-        let mut profile = profile_from(json!({"updates": {"update_check_mode": "off"}}));
-        let fields = build_fields_for_category(
-            SettingsCategory::Updates,
-            SettingsScope::Profile,
-            &global,
-            &profile,
-        );
-        // Re-apply the field as-is.
-        let f = field(&fields, "updates.update_check_mode").clone();
-        apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
-        assert!(
-            has_override_path(&profile, "updates", "update_check_mode"),
-            "override must be preserved after re-apply"
-        );
-    }
-
-    #[test]
-    fn worktree_enabled_reads_global_value() {
-        let mut global = Config::default();
+        // Global rows read the global value.
         global.worktree.enabled = true;
-        let profile = ProfileConfig::default();
         let fields = build_fields_for_category(
             SettingsCategory::Worktree,
-            SettingsScope::Global,
-            &global,
-            &profile,
-        );
-        assert!(matches!(
-            field(&fields, "worktree.enabled").value,
-            FieldValue::Bool(true)
-        ));
-    }
-
-    #[test]
-    fn worktree_enabled_profile_override() {
-        let global = Config::default();
-        let profile = profile_from(json!({"worktree": {"enabled": true}}));
-        let fields = build_fields_for_category(
-            SettingsCategory::Worktree,
-            SettingsScope::Profile,
-            &global,
-            &profile,
-        );
-        let f = field(&fields, "worktree.enabled");
-        assert!(f.has_override);
-        assert!(matches!(f.value, FieldValue::Bool(true)));
-    }
-
-    #[test]
-    fn status_hook_debounce_reads_default_and_override() {
-        let global = Config::default();
-        let default_debounce = global.status_hooks.debounce_ms;
-
-        let fields = build_fields_for_category(
-            SettingsCategory::StatusHooks,
             SettingsScope::Global,
             &global,
             &ProfileConfig::default(),
         );
         assert!(matches!(
-            field(&fields, "status_hooks.debounce_ms").value,
-            FieldValue::Number(n) if n == default_debounce
+            field(&fields, "worktree.enabled").value,
+            FieldValue::Bool(true)
         ));
 
-        let profile = profile_from(json!({"status_hooks": {"debounce_ms": 500}}));
-        let fields = build_fields_for_category(
-            SettingsCategory::StatusHooks,
-            SettingsScope::Profile,
-            &global,
-            &profile,
-        );
-        let f = field(&fields, "status_hooks.debounce_ms");
-        assert!(f.has_override);
-        assert!(matches!(f.value, FieldValue::Number(500)));
-        assert_eq!(
-            f.inherited_display.as_deref(),
-            Some(default_debounce.to_string().as_str())
-        );
-    }
-
-    #[test]
-    fn status_hook_debounce_applies_global_and_profile() {
+        // Only the `r` key clears an override, so re-applying a field that
+        // happens to equal the global value must not start inheriting.
         let mut global = Config::default();
-        let mut profile = ProfileConfig::default();
-        let mut f = field(
-            &build_fields_for_category(
-                SettingsCategory::StatusHooks,
-                SettingsScope::Global,
-                &global,
-                &profile,
-            ),
-            "status_hooks.debounce_ms",
+        let mut profile = profile_from(json!({"updates": {"update_check_mode": "off"}}));
+        let f = field(
+            &build(SettingsCategory::Updates, SettingsScope::Profile, &profile),
+            "updates.update_check_mode",
         )
         .clone();
-        f.value = FieldValue::Number(250);
-
-        apply_field_to_config(&f, SettingsScope::Global, &mut global, &mut profile);
-        assert_eq!(global.status_hooks.debounce_ms, 250);
-
         apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
-        assert!(has_override_path(&profile, "status_hooks", "debounce_ms"));
+        assert!(has_override_path(&profile, "updates", "update_check_mode"));
     }
 
     #[test]
-    fn acp_fields_have_advanced_section_marker() {
-        let global = Config::default();
-        let profile = ProfileConfig::default();
-        let fields = build_fields_for_category(
-            SettingsCategory::Acp,
+    fn status_hook_rows_read_and_apply_in_both_scopes() {
+        let global_rows = build(
+            SettingsCategory::StatusHooks,
             SettingsScope::Global,
-            &global,
+            &ProfileConfig::default(),
+        );
+        assert!(matches!(
+            &field(&global_rows, "status_hooks.on_waiting").value,
+            FieldValue::OptionalText(None)
+        ));
+
+        let profile = profile_from(json!({"status_hooks": {"on_waiting": "notify-send hi"}}));
+        let profile_rows = build(
+            SettingsCategory::StatusHooks,
+            SettingsScope::Profile,
             &profile,
         );
-        let header_idx = fields
+        let f = field(&profile_rows, "status_hooks.on_waiting");
+        assert!(f.has_override);
+        assert!(matches!(
+            &f.value,
+            FieldValue::OptionalText(Some(v)) if v == "notify-send hi"
+        ));
+
+        let mut global = Config::default();
+        let mut profile = ProfileConfig::default();
+        let mut f = field(&global_rows, "status_hooks.on_waiting").clone();
+        f.value = FieldValue::OptionalText(Some("notify-send hi".to_string()));
+        apply_field_to_config(&f, SettingsScope::Global, &mut global, &mut profile);
+        assert_eq!(
+            global.status_hooks.on_waiting.as_deref(),
+            Some("notify-send hi")
+        );
+        apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
+        assert!(has_override_path(&profile, "status_hooks", "on_waiting"));
+    }
+
+    /// Clearing an optional profile value is "no override": TOML has no null,
+    /// so a stored null leaf made `save_profile_config` fail.
+    #[test]
+    #[serial_test::serial]
+    fn clearing_an_optional_profile_value_inherits_and_saves() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        for (category, section, name) in [
+            (SettingsCategory::Sandbox, "sandbox", "default_image"),
+            (SettingsCategory::Sandbox, "sandbox", "cpu_limit"),
+            (SettingsCategory::StatusHooks, "status_hooks", "on_waiting"),
+        ] {
+            let mut global = Config::default();
+            let mut profile = profile_from(json!({ section: { name: "set" } }));
+            let mut f = field(
+                &build(category, SettingsScope::Profile, &profile),
+                &format!("{section}.{name}"),
+            )
+            .clone();
+            f.value = FieldValue::OptionalText(None);
+            apply_field_to_config(&f, SettingsScope::Profile, &mut global, &mut profile);
+
+            crate::session::config::profile_config::save_profile_config("work", &profile)
+                .unwrap_or_else(|e| panic!("{section}.{name}: {e}"));
+            assert!(
+                !has_override_path(&profile, section, name),
+                "{section}.{name}"
+            );
+            let saved =
+                crate::session::config::profile_config::load_profile_config("work").unwrap();
+            assert_eq!(saved.overrides.get(section), profile.overrides.get(section));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_tool_keeps_a_taken_over_agent_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let value = custom_value_from_json("default-tool", &json!("claude"));
+        let FieldValue::Select { selected, options } = &value else {
+            panic!("default tool should be a Select");
+        };
+        assert_ne!(*selected, 0, "{options:?}");
+        assert_eq!(
+            custom_value_to_json("default-tool", &value),
+            json!("claude")
+        );
+    }
+
+    #[test]
+    fn default_tool_options_mirror_the_agent_registry() {
+        let fields = build(
+            SettingsCategory::Agents,
+            SettingsScope::Global,
+            &ProfileConfig::default(),
+        );
+        let FieldValue::Select { options, .. } = &field(&fields, "session.default_tool").value
+        else {
+            panic!("default tool should be a Select");
+        };
+        // Skip the leading "Auto" entry; the rest must mirror the registry.
+        let tool_options: Vec<&str> = options.iter().skip(1).map(|s| s.as_str()).collect();
+        let display_names: Vec<&str> = crate::agents::listed_agents()
+            .map(|agent| agent.display_name)
+            .collect();
+        assert_eq!(tool_options, display_names);
+    }
+
+    #[test]
+    fn fields_land_on_their_tabs_and_sections() {
+        let fields = build(
+            SettingsCategory::Acp,
+            SettingsScope::Global,
+            &ProfileConfig::default(),
+        );
+        let header = fields
             .iter()
             .position(|f| matches!(f.value, FieldValue::SectionHeader))
             .expect("acp should contain an Advanced section header");
-        assert_eq!(fields[header_idx].label, "Advanced");
-        for ident in [
-            "acp.default_agent",
-            "acp.replay_events",
-            "acp.node_path",
-            "acp.show_tool_durations",
+        assert_eq!(fields[header].label, "Advanced");
+        for (ident, before) in [
+            ("acp.default_agent", true),
+            ("acp.replay_events", true),
+            ("acp.node_path", true),
+            ("acp.show_tool_durations", true),
+            ("acp.max_concurrent_workers", false),
+            ("acp.silent_orphan_grace_secs", false),
         ] {
             let pos = fields.iter().position(|f| f.ident() == ident).unwrap();
-            assert!(pos < header_idx, "{ident} must precede the Advanced header");
+            assert_eq!(pos < header, before, "{ident}");
         }
-        for ident in [
-            "acp.max_concurrent_workers",
-            "acp.max_concurrent_resumes",
-            "acp.queue_drain_mode",
-            "acp.replay_bytes",
-            "acp.force_end_turn_threshold_secs",
-            "acp.silent_orphan_grace_secs",
-            "acp.silent_orphan_fast_grace_secs",
-        ] {
-            let pos = fields.iter().position(|f| f.ident() == ident).unwrap();
-            assert!(pos > header_idx, "{ident} must follow the Advanced header");
-        }
-    }
 
-    #[test]
-    fn session_split_routes_fields_to_their_tabs() {
-        let global = Config::default();
         let profile = ProfileConfig::default();
-        let idents = |cat| -> Vec<String> {
-            build_fields_for_category(cat, SettingsScope::Global, &global, &profile)
-                .iter()
-                .map(|f| f.ident())
-                .collect()
-        };
+        let tab = |cat| idents(&build(cat, SettingsScope::Global, &profile));
 
-        let agents = idents(SettingsCategory::Agents);
-        for ident in [
-            "session.default_tool",
-            "session.agent_extra_args",
-            "session.agent_command_override",
-            "session.custom_agents",
-            "session.agent_detect_as",
-            "session.agent_status_hooks",
-        ] {
-            assert!(
-                agents.contains(&ident.to_string()),
-                "Agents missing {ident}"
-            );
+        // (tab, idents it must carry)
+        let expected = [
+            (
+                SettingsCategory::Agents,
+                &[
+                    "session.default_tool",
+                    "session.agent_extra_args",
+                    "session.agent_command_override",
+                    "session.custom_agents",
+                    "session.agent_detect_as",
+                    "session.agent_hooks",
+                ][..],
+            ),
+            (
+                SettingsCategory::Interaction,
+                &[
+                    "session.default_attach_mode",
+                    "session.new_session_mode",
+                    "session.click_action",
+                    "session.live_send_exit_chord",
+                    "session.mouse_capture",
+                    "session.host_tab_title",
+                ][..],
+            ),
+            (SettingsCategory::Session, &["environment"][..]),
+        ];
+        for (cat, wanted) in expected {
+            let rows = tab(cat);
+            for ident in wanted {
+                assert!(rows.contains(&ident.to_string()), "{cat:?} missing {ident}");
+            }
         }
 
-        let interaction = idents(SettingsCategory::Interaction);
-        for ident in [
-            "session.default_attach_mode",
-            "session.new_session_attach_mode",
-            "session.click_action",
-            "session.live_send_exit_chord",
-            "session.mouse_capture",
-        ] {
-            assert!(
-                interaction.contains(&ident.to_string()),
-                "Interaction missing {ident}"
-            );
-        }
-
-        let session = idents(SettingsCategory::Session);
+        // And those moved off the Session tab stay off it.
+        let session = tab(SettingsCategory::Session);
         for ident in [
             "session.default_tool",
             "session.agent_extra_args",
             "session.default_attach_mode",
             "session.live_send_exit_chord",
         ] {
-            assert!(
-                !session.contains(&ident.to_string()),
-                "{ident} should have moved out of the Session tab"
-            );
+            assert!(!session.contains(&ident.to_string()), "{ident} moved off");
         }
-    }
 
-    #[test]
-    fn host_environment_row_present_in_session_tab() {
-        let global = Config::default();
-        let profile = ProfileConfig::default();
-        let fields = build_fields_for_category(
-            SettingsCategory::Session,
-            SettingsScope::Global,
-            &global,
-            &profile,
-        );
-        assert!(fields.iter().any(|f| f.ident() == "environment"));
-    }
-
-    #[test]
-    fn lifecycle_hooks_are_the_hooks_tab() {
-        let global = Config::default();
-        let profile = ProfileConfig::default();
-        let fields = build_fields_for_category(
-            SettingsCategory::Hooks,
-            SettingsScope::Global,
-            &global,
-            &profile,
-        );
-        let idents: Vec<String> = fields.iter().map(|f| f.ident()).collect();
+        // The Hooks tab is exactly the lifecycle hooks.
         assert_eq!(
-            idents,
+            tab(SettingsCategory::Hooks),
             vec!["hooks.on_create", "hooks.on_launch", "hooks.on_destroy"]
         );
     }

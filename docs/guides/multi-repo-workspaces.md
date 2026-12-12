@@ -1,49 +1,38 @@
 # Multi-Repo Workspaces
 
-Run a single AoE session across several git repositories at once. Each repo gets its own worktree on a shared branch name, all rooted under one workspace directory, attached to one tmux session.
+Run one session across several git repositories. Each repo gets its own worktree on a shared branch name, all rooted under one workspace directory, attached to one tmux session. Use it when a unit of work touches more than one repo and you want one agent driving all of them.
 
-Use this when a unit of work, a feature, a bug fix, an investigation, touches more than one repo and you want one agent driving all of them, not N agents you have to mentally reconcile.
+For fixed sibling repos that rarely change, an [`on_create` hook](repo-config.md) is simpler than a workspace.
 
-## When to Use
+## Quick start
 
-| Scenario | Multi-repo? |
-|---|---|
-| Bug spans backend and frontend repos | Yes |
-| Refactor across an OSS core and a private wrapper | Yes |
-| Feature limited to a single repo | No, regular session |
-| Investigating logs that touch many repos | Yes, agent picks the relevant ones |
-| OSS core is pinned and rarely changes | Use [`on_create` hooks](repo-config.md) instead |
-
-## Quick Start
-
-### 1. Register your repos once
+Register repos once, then start a session:
 
 ```bash
 aoe project add /path/to/backend
 aoe project add /path/to/frontend
 aoe project add /path/to/shared-lib
-```
 
-`aoe project list` shows what is registered.
-
-### 2. Start a multi-repo session
-
-CLI:
-
-```bash
-aoe add /path/to/backend \
-  --project frontend \
-  --project shared-lib \
+aoe add /path/to/backend --project frontend --project shared-lib \
   -w feat/auth-rewrite -b
 ```
 
-TUI: open the new-session dialog (`n`), enter the worktree branch, focus the **Extra Repos** field, press `Ctrl+R`, and pick the registered projects you want to include.
+TUI: in the new-session dialog (`n`), press `Ctrl+P` on **Worktree** under **More options**, focus **Extra Repos**, press `Ctrl+R`, and select registered projects. Web: select a primary repo and use **Extra repos**, or enter a path.
 
-Web: `+ New session`, pick a primary repo, then click registered projects in the **Extra repos** picker (or paste a path with the free-text input).
+### Per-repo base branches
 
-Worktree creation across the repos in a workspace runs concurrently, so wall-clock time is roughly that of the slowest single repo rather than the sum (network-bound `git fetch` and `git submodule update` dominate). If any repo's post-checkout hook fails after `git worktree add` has already checked out the branch, the workspace is still created and the hook output is surfaced as a warning. See [Post-Checkout Hooks](worktrees.md#post-checkout-hooks) for details.
+Each repo forks from `--base-branch` by default. Override one with `--repo-base <repo>=<branch>`:
 
-### 3. The agent sees one workspace
+```bash
+aoe add /path/to/backend --project frontend \
+  -w feat/auth-rewrite -b --base-branch develop --repo-base frontend=epic/checkout
+```
+
+`<repo>` is the repo directory name or a `--repo` path; unmatched names fail rather than falling back. The web wizard exposes the same per-repo field. Each recorded base becomes its repo's diff comparison ref, changeable with `aoe session set-base --repo <name>`; see [Base override](diff-view.md#base-override).
+
+Worktree creation runs concurrently. A non-fatal failure such as a stale fetch surfaces a warning rather than aborting the workspace. Repo `post-checkout` hooks do not run: see [Repo hooks do not run](worktrees.md#repo-hooks-do-not-run).
+
+### Workspace layout
 
 The session starts in the workspace root with all the worktrees as siblings:
 
@@ -54,60 +43,66 @@ The session starts in the workspace root with all the worktrees as siblings:
 └── shared-lib/   ← branch feat/auth-rewrite
 ```
 
-The agent navigates between them like any normal multi-repo working tree. Use `cd` and standard git commands; AoE does not impose any cross-repo orchestration.
+The agent navigates between them with ordinary `cd` and git commands; AoE imposes no cross-repo orchestration.
 
-## The Project Registry
+### Starting as a single-repo workspace
 
-Saved repo paths the multi-repo pickers draw from. Two scopes:
+A workspace can hold just one repo. Starting that way puts the session in the workspace root from the first turn, so a later **Add project** joins the existing workspace without moving the session or its conversation.
+
+```bash
+aoe add /path/to/backend -w feat/auth-rewrite -b --workspace
+```
+
+TUI: in the worktree configuration (`Ctrl+P` on **Worktree**), tick **Workspace**. Web: turn on **Workspace directory** in the wizard's Worktree panel. Either way it is on and locked whenever extra repos are listed. To make this the default for new worktree sessions, set `workspace_by_default = true` under `[worktree]` (Settings, Worktree tab); `aoe add --no-workspace` opts one session out. The default only applies when the session creates its branch: attaching to an existing branch stays a plain worktree.
+
+### Adding a repo to an existing session
+
+Add a repository without recreating the session:
+
+```bash
+aoe session add-project <session> frontend
+```
+
+Web and TUI: choose **Add project** on the session's context menu, or use the command palette. The result is the same workspace shape as `--project`, reported in `aoe list --json` as `workspace_repos`.
+
+What that means for the session depends on the shape it started in:
+
+| Session was | What happens | Working directory |
+|---|---|---|
+| A workspace (one repo or more) | The new repo's worktree joins the existing workspace | Unchanged |
+| A worktree session | A workspace is created and the session's worktree moves into it, so uncommitted work travels | Moves |
+| An in-place session | A workspace is created with a *fresh* worktree of the session's repo | Moves |
+
+That last row is why AoE never touches your own checkout: it creates a worktree rather than adopting the directory you work in. Uncommitted work there would be left behind, so attaching to an in-place session with a dirty checkout is refused. Commit or stash first.
+
+The session's branch name is a suggestion: if the added repo lacks that branch, AoE creates it from that repo's own base. If it already exists the attach is refused, since a same-named branch elsewhere can hold unrelated commits; pass `--attach-existing-branch` (or tick the box in the web modal) to check it out as-is, and AoE then leaves that branch alone when the session is deleted.
+
+Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
+
+Scratch sessions cannot accept attached repositories; they have no repository of their own.
+
+A sandboxed session has its container recreated, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
+
+## The project registry
+
+Saved repo paths the pickers draw from, in two scopes:
 
 | Scope | File | Visibility |
 |---|---|---|
 | Global | `<app_dir>/projects.json` | Every profile |
 | Profile | `<app_dir>/profiles/{profile}/projects.json` | Only that profile |
 
-`<app_dir>` is `$XDG_CONFIG_HOME/agent-of-empires/` on Linux, `~/.agent-of-empires/` on macOS.
+See [File Locations](configuration.md#file-locations) for `<app_dir>`. `aoe project add` defaults to global, or to the selected profile with `-p <profile>`; `--scope global` or `--scope profile` overrides that choice. A path already registered in another scope is refused unless `--allow-override` lets a profile entry shadow the global one.
 
-`aoe project add <path>` defaults to global; `aoe -p <profile> project add <path>` defaults to profile. Pass `--scope global` or `--scope profile` to override.
+Registered Projects appear in pickers even without sessions. **Pinning** keeps a project header visible when empty; unpinning leaves the registration intact. Only **Remove** or `aoe project remove` deletes the entry.
 
-Adding a path that already exists in another scope is an error unless you pass `--allow-override`, which lets a profile entry shadow the global one (the profile entry then wins in merged views):
+Pin from the TUI project view (`g`, Repository grouping, then `p` on a header or its context menu), or the web project header's actions menu. Pinning registers an unregistered repo globally and marks it with `◆`. Empty pinned web projects sort below active repositories and retain their **New session** action. Pins live in the registry and appear on the other surface when refreshed.
 
-```bash
-aoe project add /repo/foo                              # global
-aoe -p other project add /repo/foo --allow-override    # profile shadows global
-```
+## CLI
 
-### Pinning a project from the TUI
+Use `aoe project list`, `aoe project add <path>` and `aoe project remove <name-or-path>` to manage registrations. See the [CLI Reference](../cli/reference.md) for scope, naming, override and JSON flags.
 
-In the TUI's project view (press `g` and pick Project grouping), a project header normally disappears once its last session is gone. Press `p` on a project header, or pick "Pin project" from its right-click menu, to register that repo in the global registry. A pinned project keeps its header (marked with a `◆`) even with zero sessions, so you can launch new work under it later, mirroring the web dashboard, where a project is a registry entry independent of any session. Press `p` again to unpin; an unpinned project drops from the view once it has no sessions.
-
-## CLI Reference
-
-```bash
-# List
-aoe project list                       # merged (global + active profile)
-aoe project list --scope global        # globals only
-aoe project list --scope profile       # active profile only
-aoe project list --json                # machine-readable
-
-# Add
-aoe project add /path/to/repo                          # global, name = basename
-aoe project add /path/to/repo --name shortname        # custom display name
-aoe project add /path/to/repo --scope profile         # profile-only
-aoe project add /path/to/repo --allow-override        # shadow other-scope entry
-
-# Remove
-aoe project remove backend                # by name (case-insensitive)
-aoe project remove /path/to/repo          # by canonical path
-aoe project remove backend --scope profile
-
-# Use in a session
-aoe add /path/to/primary --project name1 --project name2 -w branch -b
-aoe add /path/to/primary --repo /literal/path --project registered -w branch -b
-```
-
-`--repo` and `--project` may be mixed; the union is passed to the workspace builder. The builder rejects duplicate repo names, so the same repo via two paths is a hard error.
-
-`aoe list --json` includes a `workspace_repos` array for each session; the array is empty for single-repo sessions.
+`--repo` accepts literal paths and can be mixed with registered `--project` names. Duplicate repo names, including the same repo reached through two paths, are refused. `aoe list --json` reports `workspace_repos`, empty for single-repo sessions.
 
 ## TUI
 
@@ -115,21 +110,24 @@ From the home view, press `b` (or `B` with strict hotkeys) to open a filterable 
 
 ## Web Dashboard
 
-The Projects page (folder icon in the sidebar footer) is full CRUD over the registry: add, remove, switch scope, opt into `allow_override`. Read-only servers (`aoe serve --read-only`) hide the destructive controls.
+While a registered Project has no session, the sidebar's **Projects, no sessions** section lists it; use the section to add another Project, edit its default base branch, or remove its registration. Unpin a project first if it is displayed as a persistent repository header. Changing a registration's name, path, or scope requires removing and adding it again. Read-only servers hide mutation controls.
 
-The new-session wizard surfaces the registry as toggleable chips on the Project step. The free-text input still works for paths that aren't registered.
+Remove targets the registrations represented by that project row, using the profile captured when the action starts. It does not request deletion from unrelated profiles. Global registrations are shared, so removing one changes every profile's merged view.
+
+Registered Project suggestions in the new-session wizard follow the selected profile. An open project form keeps its original profile even if the daemon's default profile changes. The picker for adding a repository to an existing session uses that session's profile. Unregistered paths can still be entered directly.
 
 Multi-repo sessions are bucketed into a single **Multi-repo** group at the bottom of the sidebar, regardless of which repo was chosen as the primary. Each session row shows a chip per repo under the title.
 
 ## Limitations
 
 - **One branch name per workspace**: every repo gets the same `-w <branch>` value.
-- **No agent-driven repo pull-in mid-session**: to add a repo, start a new session.
+- **No agent-driven repo pull-in**: the agent cannot add a repo to its own session; attaching may restart the agent without resuming its conversation.
 - **No saved workspace templates**: each session picks the repo set fresh.
 - **No per-repo PR tracking**: coordinated PR workflow happens outside AoE.
+- **First repo's settings only**: a workspace uses repo config, hooks and project MCP servers from its first repo. Other repos' settings are ignored.
 
 ## Related
 
-- [Worktrees Reference](worktrees.md) — how the per-repo worktrees are created.
-- [Repository Configuration & Hooks](repo-config.md) — `on_create` hooks for fixed sibling repos that don't need a registry entry.
-- [CLI Reference](../cli/reference.md) — full `aoe project` and `aoe add --project` flag listing.
+- [Worktrees Reference](worktrees.md): how the per-repo worktrees are created.
+- [Repository Configuration & Hooks](repo-config.md): `on_create` hooks for fixed sibling repos that don't need a registry entry.
+- [CLI Reference](../cli/reference.md): full `aoe project` and `aoe add --project` flag listing.

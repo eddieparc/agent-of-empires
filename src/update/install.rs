@@ -1,7 +1,7 @@
 //! Self-update: detect install method, perform update.
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -13,19 +13,124 @@ use crate::update::is_newer_version;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMethod {
-    Homebrew,
+    Homebrew { brew: PathBuf },
     Tarball { binary_path: PathBuf },
     Nix,
     Cargo,
     Unknown { binary_path: PathBuf },
 }
 
-/// Pure prefix-based classification used by `detect_install_method`.
-/// Returns the method as far as path prefixes can determine; Homebrew
-/// detection requires running `brew list` and is layered on by
-/// `classify_with_brew`.
+/// Where Homebrew installs: Apple silicon, Intel macOS, and Linuxbrew.
+const HOMEBREW_PREFIXES: [&str; 3] = ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
+
+/// The prefix whose `<prefix>/Cellar/aoe/<version>/bin/aoe` is `path`, where a canonicalized
+/// Homebrew `aoe` lives. Read from the path alone, so it holds when `brew` itself can't run (#5515).
+fn homebrew_cellar_prefix(path: &Path) -> Option<&'static Path> {
+    let prefixes = HOMEBREW_PREFIXES.map(Path::new);
+    cellar_prefix_in(&prefixes, path)
+}
+
+fn cellar_prefix_in<'a>(prefixes: &[&'a Path], path: &Path) -> Option<&'a Path> {
+    prefixes.iter().copied().find(|prefix| {
+        let Ok(rest) = path.strip_prefix(prefix.join("Cellar").join("aoe")) else {
+            return false;
+        };
+        let parts: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
+        matches!(parts.as_slice(), [_, bin, name] if *bin == "bin" && *name == "aoe")
+    })
+}
+
+/// The `<prefix>` of a running `<prefix>/Cellar/aoe/<version>/bin/aoe` that has its own `brew`,
+/// which finds a custom prefix PATH's `brew` doesn't report.
+fn running_cellar_prefix(path: &Path) -> Option<&Path> {
+    let prefix = path.ancestors().nth(5)?;
+    (cellar_prefix_in(&[prefix], path).is_some() && homebrew_brew(prefix).is_file())
+        .then_some(prefix)
+}
+
+/// A prefix's own `brew`, so a second Homebrew earlier on PATH never acts for it.
+pub fn homebrew_brew(prefix: &Path) -> PathBuf {
+    prefix.join("bin").join("brew")
+}
+
+/// Every Homebrew prefix whose own `brew` lists `aoe`, plus the prefix whose Cellar holds
+/// `running` even when its `brew` can't answer, so that removal is still attempted (#5547).
+/// The candidates are the known prefixes, PATH's `brew --prefix`, and the running binary's
+/// own Cellar prefix, so a custom prefix counts when either reports it.
+pub fn homebrew_aoe_prefixes(running: Option<&Path>) -> Vec<PathBuf> {
+    let path_prefix = path_brew_prefix(BREW_PROBE_TIMEOUT);
+    select_homebrew_prefixes(
+        &HOMEBREW_PREFIXES.map(Path::new),
+        path_prefix.as_deref(),
+        running,
+        |brew| brew_lists_aoe(brew, BREW_INFO_TIMEOUT),
+    )
+}
+
+fn select_homebrew_prefixes(
+    known: &[&Path],
+    path_prefix: Option<&Path>,
+    running: Option<&Path>,
+    mut lists_aoe: impl FnMut(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut candidates = known.to_vec();
+    for prefix in [path_prefix, running.and_then(running_cellar_prefix)]
+        .into_iter()
+        .flatten()
+    {
+        if !candidates.contains(&prefix) {
+            candidates.push(prefix);
+        }
+    }
+    let owner = running.and_then(|path| cellar_prefix_in(&candidates, path));
+    candidates
+        .iter()
+        .filter(|prefix| Some(**prefix) == owner || lists_aoe(&homebrew_brew(prefix)))
+        .map(|prefix| prefix.to_path_buf())
+        .collect()
+}
+
+/// The prefix of PATH's `brew`, which is only asked for this, never to list or remove.
+fn path_brew_prefix(timeout: std::time::Duration) -> Option<PathBuf> {
+    let mut cmd = Command::new("brew");
+    cmd.arg("--prefix");
+    let output = crate::process::run_with_timeout(&mut cmd, timeout)
+        .ok()
+        .flatten()
+        .filter(|output| output.status.success())?;
+    let prefix = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    prefix.is_absolute().then_some(prefix)
+}
+
+fn brew_lists_aoe(brew: &Path, timeout: std::time::Duration) -> bool {
+    let mut cmd = Command::new(brew);
+    cmd.args(["list", "aoe"]);
+    crate::process::run_with_timeout(&mut cmd, timeout)
+        .ok()
+        .flatten()
+        .is_some_and(|output| output.status.success())
+}
+
+/// Removes `aoe` with `brew`, failing when `brew uninstall` doesn't succeed.
+pub fn uninstall_via_brew(brew: &Path) -> Result<()> {
+    let status = Command::new(brew)
+        .args(["uninstall", "aoe"])
+        .status()
+        .with_context(|| format!("running `{} uninstall aoe`", brew.display()))?;
+    if !status.success() {
+        anyhow::bail!("`{} uninstall aoe` failed ({})", brew.display(), status);
+    }
+    Ok(())
+}
+
 fn classify_path_prefix(binary_path: &Path, home: &Path) -> InstallMethod {
     let path = binary_path;
+
+    if let Some(prefix) = homebrew_cellar_prefix(path) {
+        return InstallMethod::Homebrew {
+            brew: homebrew_brew(prefix),
+        };
+    }
 
     if path.starts_with("/nix/store/") {
         return InstallMethod::Nix;
@@ -53,10 +158,7 @@ fn classify_path_prefix(binary_path: &Path, home: &Path) -> InstallMethod {
     }
 }
 
-/// Layer Homebrew detection on top of the prefix classification:
-/// only return `Homebrew` if `brew list aoe` produced a path that
-/// canonicalizes to the same file as the running binary. Otherwise
-/// keep the prefix classification.
+/// `Homebrew`, run by PATH's `brew`, only when `brew list aoe` resolves to the running binary.
 fn classify_with_brew(
     prefix: InstallMethod,
     brew_path: Option<&Path>,
@@ -64,7 +166,9 @@ fn classify_with_brew(
 ) -> InstallMethod {
     if let Some(bp) = brew_path {
         if paths_canonicalize_equal(bp, binary_path) {
-            return InstallMethod::Homebrew;
+            return InstallMethod::Homebrew {
+                brew: PathBuf::from("brew"),
+            };
         }
     }
     prefix
@@ -82,70 +186,35 @@ fn paths_canonicalize_equal(a: &Path, b: &Path) -> bool {
 pub fn detect_install_method() -> Result<InstallMethod> {
     let exe = std::env::current_exe().context("locating current executable")?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    // Canonicalize home too, otherwise on macOS a binary at /tmp/.../.local/bin/aoe
-    // gets a canonicalized exe path of /private/tmp/.../.local/bin/aoe but home is
-    // still /tmp/..., the parent-prefix comparison fails, and the binary
-    // misclassifies as Unknown. Same failure mode for any user whose HOME
-    // resolves through a symlink. canonicalize() can fail (home doesn't exist
-    // on disk, permission errors, etc.) so we fall back to the raw path.
+    // Canonicalize home too: a symlinked HOME (macOS `/tmp`) would otherwise misclassify as Unknown.
     let home = dirs::home_dir().context("locating home directory")?;
     let home = home.canonicalize().unwrap_or(home);
     let prefix = classify_path_prefix(&exe, &home);
+    // A Cellar path already says Homebrew, and `brew` may not be on a Daemon's PATH.
+    if matches!(prefix, InstallMethod::Homebrew { .. }) {
+        return Ok(prefix);
+    }
     let brew_path = probe_brew_aoe_path();
     Ok(classify_with_brew(prefix, brew_path.as_deref(), &exe))
 }
 
-/// How long we wait for `brew list aoe` to come back before assuming
-/// brew is hung (locked formula DB, network-bound auto-update, etc.)
-/// and giving up on the probe. Detection runs on TUI startup, so this
-/// directly bounds startup latency on machines with brew.
+/// Detection runs on TUI startup, so this bounds startup latency.
 const BREW_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Run `brew list aoe` and return the path to the installed binary, if any.
-/// We parse the output (one path per line) and pick the line that ends in
-/// `/aoe` or `/bin/aoe`. If brew is not installed, the formula is not installed,
-/// or the command fails for any other reason, return `None`.
-///
-/// Bounded by `BREW_PROBE_TIMEOUT`: if brew doesn't return in time we
-/// kill the child and treat it as "not a brew install" rather than
-/// blocking the TUI's startup-update path.
 fn probe_brew_aoe_path() -> Option<PathBuf> {
     probe_brew_aoe_path_with_timeout(BREW_PROBE_TIMEOUT)
 }
 
 fn probe_brew_aoe_path_with_timeout(timeout: std::time::Duration) -> Option<PathBuf> {
-    use std::process::Stdio;
-    use std::time::Instant;
+    let mut cmd = Command::new("brew");
+    cmd.args(["list", "aoe"]);
 
-    let mut child = Command::new("brew")
-        .args(["list", "aoe"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
+    let output = crate::process::run_with_timeout(&mut cmd, timeout)
+        .ok()
+        .flatten()?;
+    if !output.status.success() {
+        return None;
     }
-
-    let output = child.wait_with_output().ok()?;
     let stdout = String::from_utf8(output.stdout).ok()?;
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -156,9 +225,6 @@ fn probe_brew_aoe_path_with_timeout(timeout: std::time::Duration) -> Option<Path
     None
 }
 
-/// Return the platform string used in release tarball asset names
-/// (e.g. `linux-amd64`). `os` matches `std::env::consts::OS`,
-/// `arch` matches `std::env::consts::ARCH`.
 fn platform_string_for(os: &str, arch: &str) -> Result<&'static str> {
     let os_norm = match os {
         "linux" => "linux",
@@ -170,7 +236,6 @@ fn platform_string_for(os: &str, arch: &str) -> Result<&'static str> {
         "aarch64" | "arm64" => "arm64",
         other => anyhow::bail!("unsupported architecture: {other}"),
     };
-    // Static lookup so we can return &'static str.
     Ok(match (os_norm, arch_norm) {
         ("linux", "amd64") => "linux-amd64",
         ("linux", "arm64") => "linux-arm64",
@@ -190,12 +255,10 @@ const DEFAULT_RELEASE_BASE: &str =
 fn release_tarball_url(version: &str, platform: &str) -> String {
     let base =
         std::env::var("AOE_UPDATE_BASE_URL").unwrap_or_else(|_| DEFAULT_RELEASE_BASE.to_string());
-    format!("{base}/v{version}/aoe-{platform}.tar.gz")
+    let tag = super::release_tag(version);
+    format!("{base}/{tag}/aoe-{platform}.tar.gz")
 }
 
-/// Download a release tarball to `dest`. Streams bytes; reports
-/// progress via the optional callback (current bytes, total bytes
-/// if known).
 async fn download_tarball(
     url: &str,
     dest: &Path,
@@ -230,18 +293,13 @@ async fn download_tarball(
     Ok(())
 }
 
-/// Extract a `.tar.gz` into `dest_dir`. Shells out to `tar xzf`, which is
-/// universally available on macOS/Linux and matches what `scripts/install.sh`
-/// does. Returns the path to the extracted binary
-/// (`dest_dir/aoe-{platform}`).
 fn extract_tarball(tarball: &Path, dest_dir: &Path, platform: &str) -> Result<PathBuf> {
-    let status = Command::new("tar")
-        .arg("xzf")
-        .arg(tarball)
-        .arg("-C")
-        .arg(dest_dir)
-        .status()
-        .context("running `tar xzf`")?;
+    let mut cmd = Command::new("tar");
+    cmd.arg("xzf").arg(tarball).arg("-C").arg(dest_dir);
+    // Runs inside `IgnoreSignalsGuard`'s window; reset signals so `tar` can be interrupted.
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut cmd);
+    let status = cmd.status().context("running `tar xzf`")?;
     if !status.success() {
         anyhow::bail!("tar extraction failed (exit {})", status);
     }
@@ -252,13 +310,13 @@ fn extract_tarball(tarball: &Path, dest_dir: &Path, platform: &str) -> Result<Pa
     Ok(extracted)
 }
 
-/// Run the candidate binary with `--version` and confirm its output
-/// contains the expected version string. Defends against corrupt
-/// downloads and wrong-arch tarballs that downloaded successfully but
-/// won't run.
 fn sanity_check_binary(binary: &Path, expected_version: &str) -> Result<()> {
-    let output = Command::new(binary)
-        .arg("--version")
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version");
+    // Runs inside `IgnoreSignalsGuard`'s window; see `extract_tarball`.
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("running {} --version", binary.display()))?;
     if !output.status.success() {
@@ -281,14 +339,7 @@ fn sanity_check_binary(binary: &Path, expected_version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replace `target` with `source`. Both paths must be on the
-/// same filesystem (callers ensure this by placing the temp file in the
-/// same parent directory as the target). On `EACCES`, falls back to two
-/// sequential `sudo` invocations (`sudo mv` then `sudo chmod 0755`); the
-/// user gets one password prompt thanks to sudo's timestamp cache.
-///
-/// On Unix, this is safe to do while the target is the running binary -
-/// the kernel keeps the old inode alive for the running process.
+/// Both paths must share a filesystem. Falls back to `sudo mv` + `sudo chmod` on `EACCES`.
 fn atomic_replace(source: &Path, target: &Path) -> Result<()> {
     match std::fs::rename(source, target) {
         Ok(()) => {
@@ -302,34 +353,26 @@ fn atomic_replace(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn sudo_replace(source: &Path, target: &Path) -> Result<()> {
-    let mv_status = Command::new("sudo")
-        .arg("mv")
-        .arg(source)
-        .arg(target)
-        .status()
-        .context("invoking `sudo mv`")?;
+    let mut mv_cmd = Command::new("sudo");
+    mv_cmd.arg("mv").arg(source).arg(target);
+    // Runs inside `IgnoreSignalsGuard`'s window; see `extract_tarball`.
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut mv_cmd);
+    let mv_status = mv_cmd.status().context("invoking `sudo mv`")?;
     if !mv_status.success() {
         anyhow::bail!("sudo mv failed (exit {})", mv_status);
     }
-    let chmod_status = Command::new("sudo")
-        .arg("chmod")
-        .arg("0755")
-        .arg(target)
-        .status()
-        .context("invoking `sudo chmod`")?;
+    let mut chmod_cmd = Command::new("sudo");
+    chmod_cmd.arg("chmod").arg("0755").arg(target);
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut chmod_cmd);
+    let chmod_status = chmod_cmd.status().context("invoking `sudo chmod`")?;
     if !chmod_status.success() {
         anyhow::bail!("sudo chmod failed (exit {})", chmod_status);
     }
     Ok(())
 }
 
-/// Probes whether the directory containing `binary_path` is writable
-/// without sudo by creating and removing a uniquely-named temp file.
-///
-/// Uses `tempfile::Builder` so a process killed mid-probe leaves no
-/// stale file behind that could poison subsequent calls. (An earlier
-/// version used a fixed name and would return `false` forever if the
-/// process died between create and unlink.)
 pub fn parent_is_writable(binary_path: &Path) -> bool {
     let Some(parent) = binary_path.parent() else {
         return false;
@@ -340,9 +383,6 @@ pub fn parent_is_writable(binary_path: &Path) -> bool {
         .is_ok()
 }
 
-/// Perform an in-place tarball update at `binary_path`, fetching the
-/// release for `version`. Caller has already detected the install
-/// method and confirmed with the user.
 pub async fn update_via_tarball(
     binary_path: &Path,
     version: &str,
@@ -366,9 +406,6 @@ pub async fn update_via_tarball(
     Ok(())
 }
 
-/// How long we wait for `brew info aoe --json=v2` before giving up on
-/// learning what version Homebrew has. Same rationale as
-/// `BREW_PROBE_TIMEOUT`: don't let a hung `brew` block the update flow.
 const BREW_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Deserialize)]
@@ -381,53 +418,30 @@ struct BrewVersions {
     stable: Option<String>,
 }
 
-/// Return the `versions.stable` Homebrew currently advertises for the
-/// `aoe` formula, or `None` if brew isn't installed, the formula isn't
-/// known, the probe times out, or the JSON can't be parsed.
-fn brew_available_version() -> Option<String> {
-    brew_available_version_with_timeout(BREW_INFO_TIMEOUT)
+fn brew_available_version(brew: &Path) -> Option<String> {
+    brew_available_version_with_timeout(brew, BREW_INFO_TIMEOUT)
 }
 
-fn brew_available_version_with_timeout(timeout: std::time::Duration) -> Option<String> {
-    use std::process::Stdio;
-    use std::time::Instant;
+fn brew_available_version_with_timeout(
+    brew: &Path,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let mut cmd = Command::new(brew);
+    cmd.args(["info", "aoe", "--json=v2"]);
+    // Runs inside `IgnoreSignalsGuard`'s window; see `extract_tarball`.
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut cmd);
 
-    let mut child = Command::new("brew")
-        .args(["info", "aoe", "--json=v2"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
+    let output = crate::process::run_with_timeout(&mut cmd, timeout)
+        .ok()
+        .flatten()?;
+    if !output.status.success() {
+        return None;
     }
-
-    let output = child.wait_with_output().ok()?;
     parse_brew_stable_version(&output.stdout)
 }
 
-/// `brew info --json=v2` wraps the formula list under a top-level
-/// `formulae` array; older `--json=v1` (and some shims) return the bare
-/// array. Accept either so this keeps working if Homebrew reshuffles the
-/// envelope, and so the unit tests can use the simpler shape.
+/// Accepts both the v2 `formulae` envelope and the bare v1 array.
 fn parse_brew_stable_version(stdout: &[u8]) -> Option<String> {
     if let Ok(entries) = serde_json::from_slice::<Vec<BrewInfoEntry>>(stdout) {
         return entries.into_iter().next()?.versions.stable;
@@ -446,77 +460,298 @@ fn brew_formula_lag_message(target_version: &str) -> String {
     )
 }
 
-/// True if the running install can pull `target_version` right now.
-///
-/// Returns `false` only for the specific Homebrew-formula-lag case
-/// (release is on GitHub but the formula hasn't caught up yet). All
-/// other install methods return `true`, as do Homebrew installs where
-/// the formula already has the version, where brew probing fails, or
-/// where install detection fails. Callers use this to suppress the
-/// TUI's "update available" ribbon during the lag window so users
-/// aren't nagged about an update they can't apply yet.
-///
-/// Synchronous (runs `brew info` with a timeout); call from a
-/// `spawn_blocking` task if you're on the tokio runtime.
+/// Whether `aoe update` can reach `target_version` from this install: `false` only for a
+/// Homebrew install whose formula is older, which `update_via_brew` refuses. An unknown
+/// formula version keeps the update on offer.
+fn supports_target(method: &InstallMethod, brew_version: Option<&str>, target: &str) -> bool {
+    match (method, brew_version) {
+        (InstallMethod::Homebrew { .. }, Some(v)) => !is_newer_version(target, v),
+        _ => true,
+    }
+}
+
+/// `false` only while the Homebrew formula lags the release, so the TUI and the Web dashboard
+/// do not offer an update `aoe update` would refuse. Blocking; call from `spawn_blocking` on
+/// tokio, or use [`update_actionable`].
 pub fn install_method_supports_target(target_version: &str) -> bool {
     let Ok(method) = detect_install_method() else {
         return true;
     };
-    if !matches!(method, InstallMethod::Homebrew) {
-        return true;
+    let brew_version = match &method {
+        InstallMethod::Homebrew { brew } => brew_available_version(brew),
+        _ => None,
+    };
+    let supported = supports_target(&method, brew_version.as_deref(), target_version);
+    if !supported {
+        tracing::info!(
+            target: "update.suppress",
+            brew_version = ?brew_version,
+            target_version = %target_version,
+            "suppressing update banner: Homebrew formula lags GitHub release"
+        );
     }
-    match brew_available_version() {
-        Some(v) => {
-            let supported = !is_newer_version(target_version, &v);
-            if !supported {
-                tracing::info!(
-                    target: "update.suppress",
-                    brew_version = %v,
-                    target_version = %target_version,
-                    "suppressing update banner: Homebrew formula lags GitHub release"
-                );
-            }
-            supported
+    supported
+}
+
+/// The formula usually catches up within a few hours, so an hour bounds how long a stale
+/// answer hides or shows the banner.
+const ACTIONABLE_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+struct Actionable {
+    target: String,
+    checked_at: std::time::Instant,
+    supported: bool,
+}
+
+static ACTIONABLE: tokio::sync::Mutex<Option<Actionable>> = tokio::sync::Mutex::const_new(None);
+
+/// [`install_method_supports_target`], cached per target for an hour. The Web dashboard asks on
+/// every poll and tab switch from every Device, and each probe shells out to `brew` twice.
+pub async fn update_actionable(target_version: &str) -> bool {
+    actionable_detached(
+        &ACTIONABLE,
+        target_version,
+        std::time::Instant::now(),
+        install_method_supports_target,
+    )
+    .await
+}
+
+/// Runs the lookup in its own task. A request dropped mid-probe (the client went away) would
+/// otherwise release the lock while the blocking probe keeps running, so the next request starts
+/// a second probe and the first answer is never cached.
+async fn actionable_detached(
+    cache: &'static tokio::sync::Mutex<Option<Actionable>>,
+    target: &str,
+    now: std::time::Instant,
+    probe: impl FnOnce(&str) -> bool + Send + 'static,
+) -> bool {
+    let target = target.to_string();
+    tokio::spawn(async move { actionable_cached(cache, &target, now, probe).await })
+        .await
+        .unwrap_or(true)
+}
+
+/// The lock is held across the probe, so requests that miss together share one probe.
+async fn actionable_cached(
+    cache: &tokio::sync::Mutex<Option<Actionable>>,
+    target: &str,
+    now: std::time::Instant,
+    probe: impl FnOnce(&str) -> bool + Send + 'static,
+) -> bool {
+    let mut entry = cache.lock().await;
+    if let Some(hit) = entry.as_ref().filter(|e| {
+        e.target == target && now.saturating_duration_since(e.checked_at) < ACTIONABLE_TTL
+    }) {
+        return hit.supported;
+    }
+    let owned = target.to_string();
+    let supported = tokio::task::spawn_blocking(move || probe(&owned))
+        .await
+        .unwrap_or(true);
+    *entry = Some(Actionable {
+        target: target.to_string(),
+        checked_at: now,
+        supported,
+    });
+    supported
+}
+
+const CARGO_UPDATE_COMMAND: &str =
+    "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe";
+const NIX_UPDATE_COMMAND: &str = "nix profile upgrade agent-of-empires";
+const INSTALL_SCRIPT_URL: &str =
+    "https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh";
+
+/// The install-script line for an install of unknown origin: into the directory of
+/// `binary_path` when known, on the channel `current_version` is on.
+fn install_script_command(binary_path: Option<&Path>, current_version: &str) -> String {
+    let dir = binary_path
+        .and_then(Path::parent)
+        .map(|dir| {
+            format!(
+                "INSTALL_DIR={} ",
+                shell_words::quote(&dir.display().to_string())
+            )
+        })
+        .unwrap_or_default();
+    let channel = if crate::update::is_nightly(current_version) {
+        " -s -- --channel nightly"
+    } else {
+        ""
+    };
+    format!("curl -fsSL {INSTALL_SCRIPT_URL} | {dir}bash{channel}")
+}
+
+/// How this install updates, as `/api/system/update-status` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallKind {
+    Homebrew,
+    Release,
+    Cargo,
+    Nix,
+    Unknown,
+}
+
+impl From<&InstallMethod> for InstallKind {
+    fn from(method: &InstallMethod) -> Self {
+        match method {
+            InstallMethod::Homebrew { .. } => InstallKind::Homebrew,
+            InstallMethod::Tarball { .. } => InstallKind::Release,
+            InstallMethod::Cargo => InstallKind::Cargo,
+            InstallMethod::Nix => InstallKind::Nix,
+            InstallMethod::Unknown { .. } => InstallKind::Unknown,
         }
-        None => true,
     }
 }
 
-fn update_via_brew(target_version: &str) -> Result<()> {
-    let status = Command::new("brew")
-        .args(["update"])
-        .status()
-        .context("running `brew update`")?;
-    if !status.success() {
-        anyhow::bail!("`brew update` failed (exit {})", status);
+impl InstallKind {
+    /// What to run on the machine running AoE. Where `aoe update` can't act it prints the way
+    /// that can, so it is also the answer for an unknown install.
+    pub fn update_command(self) -> &'static str {
+        match self {
+            InstallKind::Cargo => CARGO_UPDATE_COMMAND,
+            InstallKind::Nix => NIX_UPDATE_COMMAND,
+            InstallKind::Homebrew | InstallKind::Release | InstallKind::Unknown => "aoe update",
+        }
     }
+}
 
-    // Homebrew formulae lag behind GitHub releases by minutes to hours.
-    // If brew's formula is still on an older version, `brew upgrade aoe`
-    // exits 0 silently and leaves the user on the old binary, with the TUI
-    // still nagging about an available update. Detect the lag up front
-    // and bail with a clear explanation instead.
-    if let Some(brew_version) = brew_available_version() {
-        if is_newer_version(target_version, &brew_version) {
-            anyhow::bail!(brew_formula_lag_message(target_version));
+/// The running binary's install as detected once: its kind plus what the kind alone can't say,
+/// which Homebrew owns it and where an unrecognised binary lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedInstall {
+    pub kind: InstallKind,
+    brew: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
+}
+
+impl From<&InstallMethod> for DetectedInstall {
+    fn from(method: &InstallMethod) -> Self {
+        let (brew, binary_path) = match method {
+            InstallMethod::Homebrew { brew } => (Some(brew.clone()), None),
+            InstallMethod::Unknown { binary_path } => (None, Some(binary_path.clone())),
+            _ => (None, None),
+        };
+        DetectedInstall {
+            kind: InstallKind::from(method),
+            brew,
+            binary_path,
+        }
+    }
+}
+
+impl DetectedInstall {
+    fn unknown() -> Self {
+        DetectedInstall {
+            kind: InstallKind::Unknown,
+            brew: None,
+            binary_path: None,
         }
     }
 
-    let status = Command::new("brew")
-        .args(["upgrade", "aoe"])
+    /// What to run on the Daemon's machine to update while update checks are off, where a bare
+    /// `aoe update` finds nothing to do. It targets this install: its own `brew`, its own
+    /// directory, the channel it is on.
+    pub fn update_command_without_checks(&self, current_version: &str) -> String {
+        let nightly = crate::update::is_nightly(current_version);
+        match self.kind {
+            InstallKind::Release if nightly => "aoe update --channel nightly".to_string(),
+            InstallKind::Release => "aoe update --channel stable".to_string(),
+            InstallKind::Homebrew => {
+                let brew = self.brew.as_deref().unwrap_or(Path::new("brew"));
+                format!(
+                    "{} upgrade aoe",
+                    shell_words::quote(&brew.display().to_string())
+                )
+            }
+            InstallKind::Cargo => CARGO_UPDATE_COMMAND.to_string(),
+            InstallKind::Nix => NIX_UPDATE_COMMAND.to_string(),
+            InstallKind::Unknown => {
+                install_script_command(self.binary_path.as_deref(), current_version)
+            }
+        }
+    }
+}
+
+static INSTALL: tokio::sync::OnceCell<DetectedInstall> = tokio::sync::OnceCell::const_new();
+
+/// The running binary's install, detected once per process (it shells out to `brew`).
+/// A detection error counts as unknown.
+pub async fn detected_install() -> DetectedInstall {
+    detect_once(&INSTALL, || {
+        detect_install_method().map_or_else(
+            |_| DetectedInstall::unknown(),
+            |m| DetectedInstall::from(&m),
+        )
+    })
+    .await
+}
+
+pub async fn install_kind() -> InstallKind {
+    detected_install().await.kind
+}
+
+/// In its own task for the same reason as [`actionable_detached`]: a dropped request must not
+/// abandon a detection that is already running.
+async fn detect_once(
+    cell: &'static tokio::sync::OnceCell<DetectedInstall>,
+    detect: impl FnOnce() -> DetectedInstall + Send + 'static,
+) -> DetectedInstall {
+    tokio::spawn(async move {
+        cell.get_or_init(|| async {
+            tokio::task::spawn_blocking(detect)
+                .await
+                .unwrap_or_else(|_| DetectedInstall::unknown())
+        })
+        .await
+        .clone()
+    })
+    .await
+    .unwrap_or_else(|_| DetectedInstall::unknown())
+}
+
+/// `brew` is the install's own Homebrew, so a second prefix on PATH is never updated instead.
+fn update_via_brew(brew: &Path, target_version: &str) -> Result<()> {
+    let mut update_cmd = Command::new(brew);
+    update_cmd.args(["update"]);
+    // Runs inside `IgnoreSignalsGuard`'s window; see `extract_tarball`.
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut update_cmd);
+    let status = update_cmd
         .status()
-        .context("running `brew upgrade aoe`")?;
+        .with_context(|| format!("running `{} update`", brew.display()))?;
     if !status.success() {
-        anyhow::bail!("`brew upgrade aoe` failed (exit {})", status);
+        anyhow::bail!("`{} update` failed (exit {})", brew.display(), status);
+    }
+
+    // A lagging formula makes `brew upgrade aoe` exit 0 without upgrading.
+    let brew_version = brew_available_version(brew);
+    let method = InstallMethod::Homebrew {
+        brew: brew.to_path_buf(),
+    };
+    if !supports_target(&method, brew_version.as_deref(), target_version) {
+        anyhow::bail!(brew_formula_lag_message(target_version));
+    }
+
+    let mut upgrade_cmd = Command::new(brew);
+    upgrade_cmd.args(["upgrade", "aoe"]);
+    #[cfg(unix)]
+    crate::process::reset_signals_on_exec(&mut upgrade_cmd);
+    let status = upgrade_cmd
+        .status()
+        .with_context(|| format!("running `{} upgrade aoe`", brew.display()))?;
+    if !status.success() {
+        anyhow::bail!("`{} upgrade aoe` failed (exit {})", brew.display(), status);
     }
     Ok(())
 }
 
 fn nix_refusal_message() -> String {
-    "aoe was installed via Nix. Update by running:\n\
-     \n    nix run github:agent-of-empires/agent-of-empires\n\
-     \n(or rebuild your flake input)."
-        .to_string()
+    format!(
+        "aoe was installed via Nix. Update by running:\n\n    {NIX_UPDATE_COMMAND}\n\n(check the entry name with `nix profile list`), or, if aoe comes from a flake input (NixOS or home-manager), run `nix flake update <input>` (your flake's name for aoe) and rebuild (`nixos-rebuild switch`, `home-manager switch`, ...)."
+    )
 }
 
 fn print_nix_refusal() {
@@ -524,10 +759,9 @@ fn print_nix_refusal() {
 }
 
 fn cargo_refusal_message() -> String {
-    "aoe was installed via cargo. Update by running:\n\
-     \n    cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe\n\
-     \n(or `git pull && cargo install --path .` from a local clone)."
-        .to_string()
+    format!(
+        "aoe was installed via cargo. Update by running:\n\n    {CARGO_UPDATE_COMMAND}\n\n(or `git pull && cargo install --path .` from a local clone)."
+    )
 }
 
 fn print_cargo_refusal() {
@@ -535,10 +769,11 @@ fn print_cargo_refusal() {
 }
 
 fn unknown_refusal_message(binary_path: &Path) -> String {
+    let line = install_script_command(Some(binary_path), env!("CARGO_PKG_VERSION"));
     format!(
         "Couldn't determine how aoe was installed at {}.\n\
          Reinstall with:\n\
-         \n    curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash\n",
+         \n    {line}\n",
         binary_path.display()
     )
 }
@@ -547,9 +782,6 @@ fn print_unknown_refusal(binary_path: &Path) {
     println!("{}", unknown_refusal_message(binary_path));
 }
 
-/// Render the four-line confirm-prompt block. Used by both the CLI and
-/// the TUI dialog. Produces no trailing newline; caller adds the
-/// "Proceed? [Y/n]" line.
 pub fn format_prompt_block(
     current_version: &str,
     latest_version: &str,
@@ -559,7 +791,7 @@ pub fn format_prompt_block(
     let mut out = String::new();
     out.push_str(&format!("Update v{current_version} → v{latest_version}\n"));
     let (method_label, location_label) = match method {
-        InstallMethod::Homebrew => ("homebrew", "managed by Homebrew".to_string()),
+        InstallMethod::Homebrew { .. } => ("homebrew", "managed by Homebrew".to_string()),
         InstallMethod::Tarball { binary_path } => {
             ("tarball install", binary_path.display().to_string())
         }
@@ -575,32 +807,37 @@ pub fn format_prompt_block(
     out
 }
 
-/// Top-level dispatch. The caller has already chosen the version and
-/// done the user confirmation. `on_progress` is forwarded to the
-/// tarball downloader (other paths ignore it).
 pub async fn perform_update(
     method: &InstallMethod,
     version: &str,
     on_progress: Option<&mut dyn FnMut(u64, Option<u64>)>,
 ) -> Result<()> {
     match method {
-        InstallMethod::Homebrew => update_via_brew(version),
+        InstallMethod::Homebrew { brew } => update_via_brew(brew, version)?,
         InstallMethod::Tarball { binary_path } => {
-            update_via_tarball(binary_path, version, on_progress).await
+            update_via_tarball(binary_path, version, on_progress).await?
         }
         InstallMethod::Nix => {
             print_nix_refusal();
-            Ok(())
+            return Ok(());
         }
         InstallMethod::Cargo => {
             print_cargo_refusal();
-            Ok(())
+            return Ok(());
         }
         InstallMethod::Unknown { binary_path } => {
             print_unknown_refusal(binary_path);
-            Ok(())
+            return Ok(());
         }
     }
+    tracing::info!(
+        target: "update",
+        from = env!("CARGO_PKG_VERSION"),
+        to = version,
+        method = ?method,
+        "update installed"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -613,414 +850,497 @@ mod tests {
     }
 
     #[test]
-    fn classifies_nix_store() {
-        let p = PathBuf::from("/nix/store/abc123-aoe-0.4.5/bin/aoe");
-        assert_eq!(classify_path_prefix(&p, &home()), InstallMethod::Nix);
-    }
-
-    #[test]
-    fn classifies_cargo_bin() {
-        let p = home().join(".cargo/bin/aoe");
-        assert_eq!(classify_path_prefix(&p, &home()), InstallMethod::Cargo);
-    }
-
-    #[test]
-    fn classifies_usr_local_bin_as_tarball() {
-        let p = PathBuf::from("/usr/local/bin/aoe");
-        assert_eq!(
-            classify_path_prefix(&p, &home()),
-            InstallMethod::Tarball { binary_path: p }
-        );
-    }
-
-    #[test]
-    fn classifies_local_bin_as_tarball() {
-        let p = home().join(".local/bin/aoe");
-        assert_eq!(
-            classify_path_prefix(&p, &home()),
-            InstallMethod::Tarball {
-                binary_path: p.clone()
+    fn classify_path_prefix_maps_install_locations() {
+        let home = home();
+        let nix = |_: &Path| InstallMethod::Nix;
+        let cargo = |_: &Path| InstallMethod::Cargo;
+        let brew_at = |brew: &'static str| {
+            move |_: &Path| InstallMethod::Homebrew {
+                brew: PathBuf::from(brew),
             }
-        );
-    }
-
-    #[test]
-    fn classifies_home_bin_as_tarball() {
-        let p = home().join("bin/aoe");
-        assert_eq!(
-            classify_path_prefix(&p, &home()),
-            InstallMethod::Tarball {
-                binary_path: p.clone()
-            }
-        );
-    }
-
-    #[test]
-    fn classifies_random_path_as_unknown() {
-        let p = PathBuf::from("/opt/aoe-custom/bin/aoe");
-        assert_eq!(
-            classify_path_prefix(&p, &home()),
-            InstallMethod::Unknown { binary_path: p }
-        );
-    }
-
-    /// Regression: on macOS `/tmp` is a symlink to `/private/tmp`. If the
-    /// caller passes a canonicalized exe (`/private/tmp/...`) but a
-    /// non-canonicalized home (`/tmp/...`), the parent-prefix comparison
-    /// fails and a perfectly fine tarball install at `~/.local/bin/aoe`
-    /// looks like Unknown.
-    ///
-    /// This test exercises classify_path_prefix specifically — the caller
-    /// is responsible for canonicalizing both sides. The fix lives in
-    /// detect_install_method (canonicalize home too).
-    #[test]
-    fn classifier_requires_consistent_canonicalization() {
-        let raw_home = PathBuf::from("/tmp/test-home");
-        let canon_home = PathBuf::from("/private/tmp/test-home");
-        let canonicalized_exe = canon_home.join(".local/bin/aoe");
-
-        // With raw home + canonicalized exe → misclassifies as Unknown.
-        assert!(matches!(
-            classify_path_prefix(&canonicalized_exe, &raw_home),
-            InstallMethod::Unknown { .. }
-        ));
-
-        // With both canonicalized → correct Tarball classification.
-        assert_eq!(
-            classify_path_prefix(&canonicalized_exe, &canon_home),
-            InstallMethod::Tarball {
-                binary_path: canonicalized_exe.clone()
-            }
-        );
-    }
-
-    /// Real-filesystem regression test: build a symlinked HOME on disk,
-    /// place an aoe binary at $HOME/.local/bin/aoe through the symlink,
-    /// and verify detect_install_method (which does its own canonicalize)
-    /// still classifies it as Tarball, not Unknown.
-    ///
-    /// Skipped if symlink creation fails (e.g., Windows without privileges).
-    #[cfg(unix)]
-    #[test]
-    fn detects_tarball_through_symlinked_home() {
-        use tempfile::TempDir;
-
-        let real_dir = TempDir::new().unwrap();
-        let bin_dir = real_dir.path().join(".local").join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let exe = bin_dir.join("aoe");
-        std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Create a symlink that points at real_dir, then run the classifier
-        // with the symlink path as home and the canonical exe path.
-        let link_dir = TempDir::new().unwrap();
-        let symlinked_home = link_dir.path().join("symlinked-home");
-        std::os::unix::fs::symlink(real_dir.path(), &symlinked_home).unwrap();
-
-        // canonicalized exe goes through real_dir
-        let canon_exe = exe.canonicalize().unwrap();
-        // canonicalized home also goes through real_dir
-        let canon_home = symlinked_home.canonicalize().unwrap();
-
-        // Sanity: the symlinked path differs from the canonical one
-        assert_ne!(symlinked_home, canon_home);
-
-        // With both canonicalized (what detect_install_method does after
-        // the fix), the classifier sees a matching parent.
-        assert_eq!(
-            classify_path_prefix(&canon_exe, &canon_home),
-            InstallMethod::Tarball {
-                binary_path: canon_exe
-            }
-        );
-    }
-
-    #[test]
-    fn brew_takes_priority_when_paths_match() {
-        // brew probe returned a path that canonicalizes to the running binary
-        let exe = PathBuf::from("/opt/homebrew/Cellar/aoe/0.4.5/bin/aoe");
-        let brew_path = Some(exe.clone());
-        let prefix_class = InstallMethod::Unknown {
-            binary_path: exe.clone(),
         };
-        let result = classify_with_brew(prefix_class, brew_path.as_deref(), &exe);
-        assert_eq!(result, InstallMethod::Homebrew);
-    }
-
-    #[test]
-    fn brew_ignored_when_paths_differ() {
-        // brew is installed (probe returned a path) but the running binary
-        // is somewhere else - keep the prefix classification
-        let exe = PathBuf::from("/usr/local/bin/aoe");
-        let brew_path = Some(PathBuf::from("/opt/homebrew/Cellar/aoe/0.4.5/bin/aoe"));
-        let prefix_class = InstallMethod::Tarball {
-            binary_path: exe.clone(),
+        let arm = brew_at("/opt/homebrew/bin/brew");
+        let intel = brew_at("/usr/local/bin/brew");
+        let linuxbrew = brew_at("/home/linuxbrew/.linuxbrew/bin/brew");
+        let tarball = |p: &Path| InstallMethod::Tarball {
+            binary_path: p.to_path_buf(),
         };
-        let result = classify_with_brew(prefix_class.clone(), brew_path.as_deref(), &exe);
-        assert_eq!(result, prefix_class);
-    }
-
-    #[test]
-    fn brew_ignored_when_probe_returned_none() {
-        let exe = PathBuf::from("/usr/local/bin/aoe");
-        let prefix_class = InstallMethod::Tarball {
-            binary_path: exe.clone(),
+        let unknown = |p: &Path| InstallMethod::Unknown {
+            binary_path: p.to_path_buf(),
         };
-        let result = classify_with_brew(prefix_class.clone(), None, &exe);
-        assert_eq!(result, prefix_class);
+        let cases: &[(PathBuf, &dyn Fn(&Path) -> InstallMethod)] = &[
+            (PathBuf::from("/nix/store/abc123-aoe-0.4.5/bin/aoe"), &nix),
+            (home.join(".cargo/bin/aoe"), &cargo),
+            (PathBuf::from("/usr/local/bin/aoe"), &tarball),
+            (home.join(".local/bin/aoe"), &tarball),
+            (home.join("bin/aoe"), &tarball),
+            (PathBuf::from("/opt/aoe-custom/bin/aoe"), &unknown),
+            // #5515: a Cellar binary is Homebrew, run by its own prefix's `brew`.
+            (
+                PathBuf::from("/opt/homebrew/Cellar/aoe/1.22.3/bin/aoe"),
+                &arm,
+            ),
+            (
+                PathBuf::from("/usr/local/Cellar/aoe/1.22.3/bin/aoe"),
+                &intel,
+            ),
+            (
+                PathBuf::from("/home/linuxbrew/.linuxbrew/Cellar/aoe/1.22.3/bin/aoe"),
+                &linuxbrew,
+            ),
+            // Look-alikes stay Unknown.
+            (
+                PathBuf::from("/opt/homebrew/Cellar/aoe-fork/1.0/bin/aoe"),
+                &unknown,
+            ),
+            (
+                PathBuf::from("/opt/homebrew/Cellar/aoe/1.22.3/libexec/aoe"),
+                &unknown,
+            ),
+            (PathBuf::from("/opt/homebrew/Cellar/aoe/bin/aoe"), &unknown),
+            (
+                PathBuf::from("/srv/opt/homebrew/Cellar/aoe/1.22.3/bin/aoe"),
+                &unknown,
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                classify_path_prefix(path, &home),
+                expected(path.as_path()),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
-    fn platform_string_linux_x86_64() {
+    fn only_a_lagging_homebrew_formula_hides_the_update() {
+        let homebrew = InstallMethod::Homebrew {
+            brew: PathBuf::from("brew"),
+        };
+        let tarball = InstallMethod::Tarball {
+            binary_path: home().join(".local/bin/aoe"),
+        };
+        let unknown = InstallMethod::Unknown {
+            binary_path: PathBuf::from("/opt/aoe"),
+        };
+        let cases = [
+            (homebrew.clone(), Some("1.0.0"), false),
+            (homebrew.clone(), Some("1.1.0"), true),
+            (homebrew.clone(), Some("1.2.0"), true),
+            // `brew info` failed: keep the update on offer.
+            (homebrew, None, true),
+            (tarball, Some("1.0.0"), true),
+            (InstallMethod::Cargo, Some("1.0.0"), true),
+            (InstallMethod::Nix, Some("1.0.0"), true),
+            (unknown, Some("1.0.0"), true),
+        ];
+        for (method, brew_version, supported) in cases {
+            assert_eq!(
+                supports_target(&method, brew_version, "1.1.0"),
+                supported,
+                "{method:?} {brew_version:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actionable_probes_once_per_target_and_lifetime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let probe = |answer: bool| {
+            let calls = calls.clone();
+            move |_: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                answer
+            }
+        };
+        let cache = tokio::sync::Mutex::new(None);
+        let now = std::time::Instant::now();
+
+        // Two requests that miss together share one probe.
+        let (a, b) = tokio::join!(
+            actionable_cached(&cache, "1.1.0", now, probe(false)),
+            actionable_cached(&cache, "1.1.0", now, probe(false)),
+        );
+        assert_eq!((a, b, calls.load(Ordering::SeqCst)), (false, false, 1));
+
+        let later = now + ACTIONABLE_TTL - std::time::Duration::from_secs(1);
+        assert!(!actionable_cached(&cache, "1.1.0", later, probe(true)).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "hit within the lifetime");
+
+        assert!(actionable_cached(&cache, "1.2.0", later, probe(true)).await);
         assert_eq!(
-            platform_string_for("linux", "x86_64").unwrap(),
-            "linux-amd64"
+            calls.load(Ordering::SeqCst),
+            2,
+            "a new release probes again"
+        );
+
+        let expired = later + ACTIONABLE_TTL;
+        assert!(!actionable_cached(&cache, "1.2.0", expired, probe(false)).await);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "an expired entry probes again"
         );
     }
 
     #[test]
-    fn platform_string_linux_aarch64() {
+    fn checks_off_command_targets_the_detected_install() {
+        let stable = "1.2.3";
+        let nightly = "1.2.3-nightly.20261203";
+        let fetch = "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh";
+        let cases = [
+            (
+                InstallMethod::Tarball {
+                    binary_path: PathBuf::from("/home/u/.local/bin/aoe"),
+                },
+                "aoe update --channel stable",
+                "aoe update --channel nightly",
+            ),
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("/usr/local/bin/brew"),
+                },
+                "/usr/local/bin/brew upgrade aoe",
+                "/usr/local/bin/brew upgrade aoe",
+            ),
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("brew"),
+                },
+                "brew upgrade aoe",
+                "brew upgrade aoe",
+            ),
+            (
+                InstallMethod::Cargo,
+                CARGO_UPDATE_COMMAND,
+                CARGO_UPDATE_COMMAND,
+            ),
+            (InstallMethod::Nix, NIX_UPDATE_COMMAND, NIX_UPDATE_COMMAND),
+            (
+                InstallMethod::Unknown {
+                    binary_path: PathBuf::from("/opt/aoe/bin/aoe"),
+                },
+                &format!("{fetch} | INSTALL_DIR=/opt/aoe/bin bash"),
+                &format!("{fetch} | INSTALL_DIR=/opt/aoe/bin bash -s -- --channel nightly"),
+            ),
+            (
+                InstallMethod::Unknown {
+                    binary_path: PathBuf::from("/opt/my aoe/aoe"),
+                },
+                &format!("{fetch} | INSTALL_DIR='/opt/my aoe' bash"),
+                &format!("{fetch} | INSTALL_DIR='/opt/my aoe' bash -s -- --channel nightly"),
+            ),
+        ];
+        for (method, on_stable, on_nightly) in cases {
+            let install = DetectedInstall::from(&method);
+            assert_eq!(
+                install.update_command_without_checks(stable),
+                on_stable,
+                "{method:?}"
+            );
+            assert_eq!(
+                install.update_command_without_checks(nightly),
+                on_nightly,
+                "{method:?}"
+            );
+        }
         assert_eq!(
-            platform_string_for("linux", "aarch64").unwrap(),
-            "linux-arm64"
+            DetectedInstall::unknown().update_command_without_checks(stable),
+            install_script_command(None, stable)
         );
     }
 
     #[test]
-    fn platform_string_macos_amd64() {
+    fn unknown_refusal_and_checks_off_command_name_the_same_install_line() {
+        let binary = Path::new("/opt/my aoe/aoe");
+        let line = DetectedInstall::from(&InstallMethod::Unknown {
+            binary_path: binary.to_path_buf(),
+        })
+        .update_command_without_checks(env!("CARGO_PKG_VERSION"));
+        assert!(line.contains("INSTALL_DIR='/opt/my aoe'"), "{line}");
+        assert!(unknown_refusal_message(binary).contains(&format!("    {line}\n")));
+    }
+
+    #[test]
+    fn shell_quoting_survives_a_round_trip() {
+        for dir in [
+            "/opt/aoe/bin",
+            "/opt/my aoe",
+            "/opt/it's",
+            "/opt/$HOME/\"x\"",
+        ] {
+            let line = install_script_command(Some(&Path::new(dir).join("aoe")), "1.2.3");
+            let words = shell_words::split(&line).unwrap();
+            assert!(
+                words.contains(&format!("INSTALL_DIR={dir}")),
+                "{dir}: {words:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_still_caches_its_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: &'static _ = Box::leak(Box::new(tokio::sync::Mutex::new(None)));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let now = std::time::Instant::now();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let first_calls = calls.clone();
+        let first = tokio::spawn(actionable_detached(cache, "1.1.0", now, move |_: &str| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        entered_rx.await.unwrap();
+        // The client goes away while `brew` is still running.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        let second_calls = calls.clone();
+        let second = tokio::spawn(actionable_detached(cache, "1.1.0", now, move |_: &str| {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        release_tx.send(()).unwrap();
+        assert!(
+            !second.await.unwrap(),
+            "the second request reads the first probe's answer"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one probe ran");
+        assert!(cache
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|e| e.target == "1.1.0" && !e.supported));
+    }
+
+    #[test]
+    fn install_kinds_serialise_and_name_the_command_the_cli_prints() {
+        let tarball = InstallMethod::Tarball {
+            binary_path: home().join(".local/bin/aoe"),
+        };
+        let unknown = InstallMethod::Unknown {
+            binary_path: PathBuf::from("/opt/aoe"),
+        };
+        let cases = [
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("brew"),
+                },
+                "homebrew",
+                "aoe update",
+            ),
+            (tarball, "release", "aoe update"),
+            (InstallMethod::Cargo, "cargo", CARGO_UPDATE_COMMAND),
+            (InstallMethod::Nix, "nix", NIX_UPDATE_COMMAND),
+            (unknown, "unknown", "aoe update"),
+        ];
+        for (method, wire, command) in cases {
+            let kind = InstallKind::from(&method);
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire, "{method:?}");
+            assert_eq!(kind.update_command(), command, "{method:?}");
+        }
+        // The dashboard and the CLI refusal name the same command.
+        assert!(cargo_refusal_message().contains(InstallKind::Cargo.update_command()));
+        let nix = nix_refusal_message();
+        assert!(nix.contains(InstallKind::Nix.update_command()));
+        assert!(nix.contains("nix flake update"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_still_caches_the_install_kind() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cell: &'static _ = Box::leak(Box::new(tokio::sync::OnceCell::new()));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let first_calls = calls.clone();
+        let first = tokio::spawn(detect_once(cell, move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            DetectedInstall::from(&InstallMethod::Cargo)
+        }));
+        entered_rx.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        let second_calls = calls.clone();
+        let second = tokio::spawn(detect_once(cell, move || {
+            second_calls.fetch_add(1, Ordering::SeqCst);
+            DetectedInstall::from(&InstallMethod::Nix)
+        }));
+        release_tx.send(()).unwrap();
         assert_eq!(
-            platform_string_for("macos", "x86_64").unwrap(),
-            "darwin-amd64"
+            second.await.unwrap(),
+            DetectedInstall::from(&InstallMethod::Cargo),
+            "the first detection's answer"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one detection ran");
+        assert_eq!(
+            cell.get(),
+            Some(&DetectedInstall::from(&InstallMethod::Cargo))
         );
     }
 
     #[test]
-    fn platform_string_macos_arm64() {
-        assert_eq!(
-            platform_string_for("macos", "aarch64").unwrap(),
-            "darwin-arm64"
-        );
+    fn brew_classification_needs_a_probe_path_equal_to_the_exe() {
+        let brew_exe = PathBuf::from("/opt/homebrew/Cellar/aoe/0.4.5/bin/aoe");
+        let other_exe = PathBuf::from("/usr/local/bin/aoe");
+        let tarball = InstallMethod::Tarball {
+            binary_path: other_exe.clone(),
+        };
+        let cases = [
+            (
+                &brew_exe,
+                Some(brew_exe.as_path()),
+                InstallMethod::Unknown {
+                    binary_path: brew_exe.clone(),
+                },
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("brew"),
+                },
+            ),
+            (
+                &other_exe,
+                Some(brew_exe.as_path()),
+                tarball.clone(),
+                tarball.clone(),
+            ),
+            (&other_exe, None, tarball.clone(), tarball.clone()),
+        ];
+        for (exe, brew_path, prefix_class, expected) in cases {
+            assert_eq!(classify_with_brew(prefix_class, brew_path, exe), expected);
+        }
     }
 
     #[test]
-    fn platform_string_unsupported_arch_errors() {
-        let err = platform_string_for("linux", "riscv64").unwrap_err();
-        assert!(err.to_string().contains("riscv64"));
-    }
-
-    #[test]
-    fn platform_string_unsupported_os_errors() {
-        let err = platform_string_for("windows", "x86_64").unwrap_err();
-        assert!(err.to_string().contains("windows"));
+    fn platform_string_maps_supported_targets_and_rejects_the_rest() {
+        for (os, arch, expected) in [
+            ("linux", "x86_64", "linux-amd64"),
+            ("linux", "aarch64", "linux-arm64"),
+            ("macos", "x86_64", "darwin-amd64"),
+            ("macos", "aarch64", "darwin-arm64"),
+        ] {
+            assert_eq!(platform_string_for(os, arch).unwrap(), expected);
+        }
+        for (os, arch) in [("linux", "riscv64"), ("windows", "x86_64")] {
+            let err = platform_string_for(os, arch).unwrap_err().to_string();
+            assert!(err.contains(arch) || err.contains(os), "{err}");
+        }
     }
 
     #[test]
     #[serial]
-    fn release_tarball_url_format() {
-        let url = release_tarball_url("0.5.0", "linux-amd64");
-        assert_eq!(
-            url,
-            "https://github.com/agent-of-empires/agent-of-empires/releases/download/v0.5.0/aoe-linux-amd64.tar.gz"
-        );
+    fn release_tarball_url_honors_the_base_url_override() {
+        for (base, expected) in [
+            (
+                None,
+                "https://github.com/agent-of-empires/agent-of-empires/releases/download/v0.5.0/aoe-linux-amd64.tar.gz",
+            ),
+            (
+                Some("http://127.0.0.1:9999/releases"),
+                "http://127.0.0.1:9999/releases/v0.5.0/aoe-linux-amd64.tar.gz",
+            ),
+        ] {
+            let _env = match base {
+                Some(base) => {
+                    crate::session::test_support::EnvGuard::set(&[("AOE_UPDATE_BASE_URL", base)])
+                }
+                None => crate::session::test_support::EnvGuard::unset(&["AOE_UPDATE_BASE_URL"]),
+            };
+            assert_eq!(release_tarball_url("0.5.0", "linux-amd64"), expected);
+        }
+    }
+
+    #[test]
+    fn prompt_block_reports_method_location_and_sudo() {
+        let tarball = |p: &str| InstallMethod::Tarball {
+            binary_path: PathBuf::from(p),
+        };
+        let cases = [
+            (
+                tarball("/home/u/.local/bin/aoe"),
+                false,
+                "Update v0.4.5 \u{2192} v0.5.0|Method:    tarball install|Location:  /home/u/.local/bin/aoe",
+            ),
+            (
+                tarball("/usr/local/bin/aoe"),
+                true,
+                "Sudo:      required (write-protected directory)",
+            ),
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("/opt/homebrew/bin/brew"),
+                },
+                false,
+                "Method:    homebrew|Location:  managed by Homebrew",
+            ),
+            (InstallMethod::Nix, false, "Method:    nix"),
+        ];
+        for (method, sudo, needles) in &cases {
+            let s = format_prompt_block("0.4.5", "0.5.0", method, *sudo);
+            for needle in needles.split('|') {
+                assert!(s.contains(needle), "{needle} missing from {s}");
+            }
+            assert_eq!(s.contains("Sudo:"), *sudo);
+        }
     }
 
     #[test]
     #[serial]
-    fn release_tarball_url_respects_env_override() {
-        let key = "AOE_UPDATE_BASE_URL";
-        let prev = std::env::var(key).ok();
-        // SAFETY: single-threaded test context; serial_test ensures no concurrent mutation.
-        unsafe {
-            std::env::set_var(key, "http://127.0.0.1:9999/releases");
-        }
-        let url = release_tarball_url("0.5.0", "linux-amd64");
-        assert_eq!(
-            url,
-            "http://127.0.0.1:9999/releases/v0.5.0/aoe-linux-amd64.tar.gz"
-        );
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-
-    #[test]
-    fn prompt_block_tarball_no_sudo() {
-        let m = InstallMethod::Tarball {
-            binary_path: PathBuf::from("/home/u/.local/bin/aoe"),
-        };
-        let s = format_prompt_block("0.4.5", "0.5.0", &m, false);
-        assert!(s.contains("Update v0.4.5 → v0.5.0"));
-        assert!(s.contains("Method:    tarball install"));
-        assert!(s.contains("Location:  /home/u/.local/bin/aoe"));
-        assert!(!s.contains("Sudo:"));
-    }
-
-    #[test]
-    fn prompt_block_tarball_sudo_required() {
-        let m = InstallMethod::Tarball {
-            binary_path: PathBuf::from("/usr/local/bin/aoe"),
-        };
-        let s = format_prompt_block("0.4.5", "0.5.0", &m, true);
-        assert!(s.contains("Sudo:      required (write-protected directory)"));
-    }
-
-    #[test]
-    fn prompt_block_homebrew_omits_location_path() {
-        let s = format_prompt_block("0.4.5", "0.5.0", &InstallMethod::Homebrew, false);
-        assert!(s.contains("Method:    homebrew"));
-        assert!(s.contains("Location:  managed by Homebrew"));
-    }
-
-    #[test]
-    fn prompt_block_nix() {
-        let s = format_prompt_block("0.4.5", "0.5.0", &InstallMethod::Nix, false);
-        assert!(s.contains("Method:    nix"));
-    }
-
-    #[test]
-    fn nix_refusal_message_contains_nix_run() {
-        assert!(nix_refusal_message().contains("nix run github:agent-of-empires/agent-of-empires"));
-    }
-
-    #[test]
-    fn cargo_refusal_message_contains_cargo_install() {
-        assert!(cargo_refusal_message().contains("cargo install"));
-    }
-
-    #[test]
-    fn unknown_refusal_message_contains_install_script_url() {
-        let s = unknown_refusal_message(Path::new("/opt/weird/aoe"));
-        assert!(s.contains("install.sh"));
-        assert!(s.contains("/opt/weird/aoe"));
-    }
-
-    /// Tests for `sudo_replace` using a PATH-shimmed `sudo` that just
-    /// `exec`s its arguments. Avoids needing real root or a real sudo
-    /// password prompt while still exercising the actual code path.
-    mod sudo_replace_tests {
-        use super::*;
-        use serial_test::serial;
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt;
-        use tempfile::TempDir;
-
-        fn write_sudo_shim(dir: &Path) {
-            let shim = dir.join("sudo");
-            std::fs::write(&shim, "#!/bin/sh\nexec \"$@\"\n").unwrap();
-            #[cfg(unix)]
+    fn sudo_replace_moves_then_chmods_and_propagates_mv_failure() {
+        for (shim_body, ok) in [("exec \"$@\"", true), ("exit 1", false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let shim = dir.path().join("sudo");
+            std::fs::write(&shim, format!("#!/bin/sh\n{shim_body}\n")).unwrap();
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        fn write_failing_sudo_shim(dir: &Path) {
-            let shim = dir.join("sudo");
-            // Returns 1, never execs the wrapped command. Models the user
-            // entering the wrong password or hitting Ctrl+C at the prompt.
-            std::fs::write(&shim, "#!/bin/sh\nexit 1\n").unwrap();
-            #[cfg(unix)]
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        fn with_path_prepended<F: FnOnce()>(prefix: &Path, f: F) {
-            let prev = std::env::var("PATH").unwrap_or_default();
-            let new_path = format!("{}:{}", prefix.display(), prev);
-            // SAFETY: serial_test ensures no concurrent env mutation.
-            unsafe {
-                std::env::set_var("PATH", &new_path);
-            }
-            f();
-            unsafe {
-                std::env::set_var("PATH", &prev);
-            }
-        }
-
-        #[test]
-        #[serial]
-        fn sudo_replace_moves_then_chmods() {
-            let dir = TempDir::new().unwrap();
-            write_sudo_shim(dir.path());
-
             let source = dir.path().join("source");
             std::fs::write(&source, b"new").unwrap();
             let target = dir.path().join("target");
             std::fs::write(&target, b"old").unwrap();
-            #[cfg(unix)]
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-            with_path_prepended(dir.path(), || {
-                sudo_replace(&source, &target).expect("sudo_replace should succeed");
-            });
-
-            assert!(!source.exists(), "source should be moved");
-            assert_eq!(std::fs::read(&target).unwrap(), b"new");
-            #[cfg(unix)]
-            {
+            let _path = crate::session::test_support::path_prepended(dir.path());
+            let result = sudo_replace(&source, &target);
+            if ok {
+                result.expect("sudo_replace should succeed");
+                assert!(!source.exists(), "source should be moved");
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
                 let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o755, "chmod should set 0o755");
+            } else {
+                let err = result
+                    .expect_err("failing sudo should propagate")
+                    .to_string();
+                assert!(err.contains("sudo mv failed"), "{err}");
             }
         }
+    }
 
-        #[test]
-        #[serial]
-        fn sudo_replace_propagates_failure_from_mv() {
-            let dir = TempDir::new().unwrap();
-            write_failing_sudo_shim(dir.path());
-
-            let source = dir.path().join("source");
-            std::fs::write(&source, b"new").unwrap();
-            let target = dir.path().join("target");
-
-            with_path_prepended(dir.path(), || {
-                let err =
-                    sudo_replace(&source, &target).expect_err("failing sudo should propagate");
-                let s = err.to_string();
-                assert!(
-                    s.contains("sudo mv failed"),
-                    "expected mv-failed error, got: {s}"
-                );
-            });
+    #[test]
+    fn parse_brew_stable_version_reads_v1_and_v2_and_rejects_garbage() {
+        let cases: [(&[u8], Option<&str>); 6] = [
+            (br#"[{"versions":{"stable":"1.5.2"}}]"#, Some("1.5.2")),
+            (
+                br#"{"formulae":[{"versions":{"stable":"1.5.2"}}],"casks":[]}"#,
+                Some("1.5.2"),
+            ),
+            (b"not json", None),
+            (b"", None),
+            (b"[]", None),
+            (br#"{"formulae":[],"casks":[]}"#, None),
+        ];
+        for (stdout, expected) in cases {
+            assert_eq!(parse_brew_stable_version(stdout).as_deref(), expected);
         }
     }
 
-    #[test]
-    fn parse_brew_stable_version_handles_v1_array() {
-        let stdout = br#"[{"versions":{"stable":"1.5.2"}}]"#;
-        assert_eq!(parse_brew_stable_version(stdout), Some("1.5.2".to_string()));
-    }
-
-    #[test]
-    fn parse_brew_stable_version_handles_v2_envelope() {
-        let stdout = br#"{"formulae":[{"versions":{"stable":"1.5.2"}}],"casks":[]}"#;
-        assert_eq!(parse_brew_stable_version(stdout), Some("1.5.2".to_string()));
-    }
-
-    #[test]
-    fn parse_brew_stable_version_returns_none_for_garbage() {
-        assert_eq!(parse_brew_stable_version(b"not json"), None);
-        assert_eq!(parse_brew_stable_version(b""), None);
-        assert_eq!(parse_brew_stable_version(b"[]"), None);
-        // v2 envelope with no formulae
-        assert_eq!(
-            parse_brew_stable_version(br#"{"formulae":[],"casks":[]}"#),
-            None
-        );
-    }
-
-    #[test]
-    fn brew_formula_lag_message_is_friendly() {
-        let msg = brew_formula_lag_message("1.5.2");
-        assert!(msg.contains("v1.5.2"));
-        assert!(msg.to_lowercase().contains("homebrew"));
-        assert!(msg.to_lowercase().contains("try again"));
-    }
-
-    /// Hermetic tests for `update_via_brew`: PATH-shim a brew script that
-    /// records its argv so we can assert the right commands ran in the
-    /// right order, and that failures are surfaced.
     mod brew_upgrade_tests {
         use super::*;
         use serial_test::serial;
@@ -1028,10 +1348,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
 
-        /// Brew shim that handles `info aoe --json=v2` (emits the supplied
-        /// stable version as a v1-style top-level array) and records every
-        /// invocation. `fail_on` lets a test simulate a brew subcommand
-        /// failing (matched on the first arg).
         fn write_recording_brew_shim(
             dir: &Path,
             stable_version: &str,
@@ -1043,16 +1359,22 @@ mod tests {
                 Some(cmd) => format!("if [ \"$1\" = \"{cmd}\" ]; then exit 2; fi\n"),
                 None => String::new(),
             };
+            // An empty version models `brew info` printing no JSON at all.
+            let info_branch = match stable_version {
+                "" => String::new(),
+                stable => format!(
+                    "if [ \"$1\" = \"info\" ]; then\n\
+                     printf '[{{\"versions\":{{\"stable\":\"{stable}\"}}}}]'\n\
+                     fi\n"
+                ),
+            };
             let body = format!(
                 "#!/bin/sh\n\
                  echo \"$@\" >> {log}\n\
                  {fail_branch}\
-                 if [ \"$1\" = \"info\" ]; then\n\
-                 printf '[{{\"versions\":{{\"stable\":\"{stable}\"}}}}]'\n\
-                 fi\n\
+                 {info_branch}\
                  exit 0\n",
                 log = log.display(),
-                stable = stable_version,
             );
             std::fs::write(&shim, body).unwrap();
             #[cfg(unix)]
@@ -1060,149 +1382,323 @@ mod tests {
             log
         }
 
-        fn with_path_prepended<F: FnOnce()>(prefix: &Path, f: F) {
-            let prev = std::env::var("PATH").unwrap_or_default();
-            unsafe {
-                std::env::set_var("PATH", format!("{}:{}", prefix.display(), prev));
+        #[test]
+        #[serial]
+        fn brew_upgrade_stops_at_the_first_failing_step() {
+            // (formula version, step the shim fails on, brew calls expected, error substrings)
+            let cases: [(&str, Option<&str>, &[&str], &[&str]); 5] = [
+                (
+                    "1.5.2",
+                    None,
+                    &["update", "info aoe --json=v2", "upgrade aoe"],
+                    &[],
+                ),
+                (
+                    "",
+                    None,
+                    &["update", "info aoe --json=v2", "upgrade aoe"],
+                    &[],
+                ),
+                ("1.5.2", Some("update"), &["update"], &["brew update"]),
+                (
+                    "1.5.2",
+                    Some("upgrade"),
+                    &["update", "info aoe --json=v2", "upgrade aoe"],
+                    &["brew upgrade aoe"],
+                ),
+                (
+                    "1.5.1",
+                    None,
+                    &["update", "info aoe --json=v2"],
+                    &["v1.5.2", "Homebrew"],
+                ),
+            ];
+            for (formula_version, fail_on, expected_calls, expected_error) in cases {
+                let dir = TempDir::new().unwrap();
+                let log = write_recording_brew_shim(dir.path(), formula_version, fail_on);
+
+                // PATH holds the same shim, so a stray PATH `brew` never reaches a real one.
+                let _path = crate::session::test_support::path_prepended(dir.path());
+                let result = update_via_brew(&dir.path().join("brew"), "1.5.2");
+                match expected_error {
+                    [] => {
+                        result.unwrap_or_else(|e| panic!("{formula_version} {fail_on:?}: {e}"));
+                    }
+                    needles => {
+                        let msg = result.expect_err("expected a failure").to_string();
+                        for needle in needles {
+                            assert!(msg.contains(needle), "{needle} missing from {msg}");
+                        }
+                    }
+                }
+
+                let invocations = std::fs::read_to_string(&log).unwrap();
+                assert_eq!(
+                    invocations.lines().collect::<Vec<_>>(),
+                    expected_calls,
+                    "{formula_version} {fail_on:?}"
+                );
             }
-            f();
-            unsafe {
-                std::env::set_var("PATH", &prev);
+        }
+
+        #[test]
+        #[serial]
+        fn brew_update_runs_the_owning_brew_never_paths() {
+            for owner_installed in [true, false] {
+                let owner_dir = TempDir::new().unwrap();
+                let decoy_dir = TempDir::new().unwrap();
+                let decoy_log = write_recording_brew_shim(decoy_dir.path(), "1.5.2", None);
+                let owner_log = owner_installed
+                    .then(|| write_recording_brew_shim(owner_dir.path(), "1.5.2", None));
+                let owner = owner_dir.path().join("brew");
+
+                let _path = crate::session::test_support::path_prepended(decoy_dir.path());
+                let result = update_via_brew(&owner, "1.5.2");
+                match owner_log {
+                    Some(log) => {
+                        result.unwrap();
+                        let calls = std::fs::read_to_string(log).unwrap();
+                        assert_eq!(
+                            calls.lines().collect::<Vec<_>>(),
+                            ["update", "info aoe --json=v2", "upgrade aoe"]
+                        );
+                    }
+                    None => {
+                        let msg = result.expect_err("a missing owner brew fails").to_string();
+                        assert!(msg.contains(&owner.display().to_string()), "{msg}");
+                    }
+                }
+                let decoy_calls = std::fs::read_to_string(&decoy_log).unwrap_or_default();
+                assert!(
+                    decoy_calls.is_empty(),
+                    "owner installed {owner_installed}: PATH's brew ran {decoy_calls:?}"
+                );
             }
-        }
-
-        #[test]
-        #[serial]
-        fn runs_update_info_then_upgrade_aoe() {
-            let dir = TempDir::new().unwrap();
-            let log = write_recording_brew_shim(dir.path(), "1.5.2", None);
-
-            with_path_prepended(dir.path(), || {
-                update_via_brew("1.5.2").expect("brew upgrade should succeed");
-            });
-
-            let invocations = std::fs::read_to_string(&log).unwrap();
-            let lines: Vec<_> = invocations.lines().collect();
-            assert_eq!(lines.len(), 3, "expected 3 brew calls; got {invocations:?}");
-            assert_eq!(lines[0], "update");
-            assert_eq!(lines[1], "info aoe --json=v2");
-            assert_eq!(lines[2], "upgrade aoe");
-        }
-
-        #[test]
-        #[serial]
-        fn brew_update_failure_aborts_before_upgrade() {
-            let dir = TempDir::new().unwrap();
-            let log = write_recording_brew_shim(dir.path(), "1.5.2", Some("update"));
-
-            let err = with_path_prepended_returning(dir.path(), || update_via_brew("1.5.2"));
-            let err = err.expect_err("brew update failure should propagate");
-            assert!(
-                err.to_string().contains("brew update"),
-                "expected `brew update` failure message; got: {err}"
-            );
-
-            let invocations = std::fs::read_to_string(&log).unwrap();
-            let lines: Vec<_> = invocations.lines().collect();
-            assert_eq!(
-                lines,
-                vec!["update"],
-                "info/upgrade should not run after update failure"
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn brew_upgrade_failure_is_reported() {
-            let dir = TempDir::new().unwrap();
-            let log = write_recording_brew_shim(dir.path(), "1.5.2", Some("upgrade"));
-
-            let err = with_path_prepended_returning(dir.path(), || update_via_brew("1.5.2"));
-            let err = err.expect_err("brew upgrade failure should propagate");
-            assert!(
-                err.to_string().contains("brew upgrade aoe"),
-                "expected `brew upgrade aoe` failure message; got: {err}"
-            );
-
-            let invocations = std::fs::read_to_string(&log).unwrap();
-            let lines: Vec<_> = invocations.lines().collect();
-            assert_eq!(lines.len(), 3, "expected update, info, upgrade calls");
-        }
-
-        /// Regression for #913: when the GitHub release is newer than the
-        /// version Homebrew's formula advertises, `update_via_brew` must
-        /// bail loudly. Without the pre-check, `brew upgrade aoe` exits 0
-        /// and leaves the user on the old binary while the TUI keeps
-        /// nagging about an available update.
-        #[test]
-        #[serial]
-        fn bails_when_brew_formula_lags_target() {
-            let dir = TempDir::new().unwrap();
-            // brew has 1.5.1 but we're trying to install 1.5.2
-            let log = write_recording_brew_shim(dir.path(), "1.5.1", None);
-
-            let err = with_path_prepended_returning(dir.path(), || update_via_brew("1.5.2"));
-            let err = err.expect_err("formula lag should fail loudly");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("v1.5.2") && msg.to_lowercase().contains("homebrew"),
-                "expected formula-lag explanation; got: {msg}"
-            );
-
-            let invocations = std::fs::read_to_string(&log).unwrap();
-            let lines: Vec<_> = invocations.lines().collect();
-            assert_eq!(
-                lines,
-                vec!["update", "info aoe --json=v2"],
-                "upgrade should not run when brew is behind"
-            );
-        }
-
-        /// If `brew info` returns no parseable data (older brew, network
-        /// blip, formula not tapped yet), fall back to the legacy
-        /// behavior of just running `brew upgrade aoe`. Better to attempt
-        /// the upgrade than to block users on a parsing edge case.
-        #[test]
-        #[serial]
-        fn proceeds_when_brew_info_returns_no_data() {
-            let dir = TempDir::new().unwrap();
-            // No JSON branch in this shim; `info` emits nothing.
-            let log = dir.path().join("brew.log");
-            let shim = dir.path().join("brew");
-            let body = format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display());
-            std::fs::write(&shim, body).unwrap();
-            #[cfg(unix)]
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-            with_path_prepended(dir.path(), || {
-                update_via_brew("1.5.2").expect("missing JSON should not block upgrade");
-            });
-
-            let invocations = std::fs::read_to_string(&log).unwrap();
-            let lines: Vec<_> = invocations.lines().collect();
-            assert_eq!(lines.len(), 3, "upgrade should still run; got {lines:?}");
-            assert_eq!(lines[2], "upgrade aoe");
-        }
-
-        // PATH-prepended runner that returns a value (Result, in this case).
-        // The plain `with_path_prepended` upstream is FnOnce() -> () which
-        // is fine for assert! but loses the Result.
-        fn with_path_prepended_returning<R, F: FnOnce() -> R>(prefix: &Path, f: F) -> R {
-            let prev = std::env::var("PATH").unwrap_or_default();
-            unsafe {
-                std::env::set_var("PATH", format!("{}:{}", prefix.display(), prev));
-            }
-            let result = f();
-            unsafe {
-                std::env::set_var("PATH", &prev);
-            }
-            result
         }
     }
 
-    /// Hermetic test that the brew probe times out instead of blocking
-    /// forever when `brew` hangs (locked formula DB, network-bound auto-
-    /// update, etc.). Uses a sleep-forever shim on PATH.
+    #[test]
+    fn homebrew_prefixes_are_found_by_their_own_brew() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let custom = Path::new("/home/me/homebrew");
+        let in_a = Path::new("/a/Cellar/aoe/1.5.2/bin/aoe");
+        let in_custom = Path::new("/home/me/homebrew/Cellar/aoe/1.5.2/bin/aoe");
+        let with_brew = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(with_brew.path().join("bin")).unwrap();
+        std::fs::write(homebrew_brew(with_brew.path()), "").unwrap();
+        let without_brew = tempfile::TempDir::new().unwrap();
+        let cellar_aoe = |prefix: &Path| prefix.join("Cellar/aoe/1.5.2/bin/aoe");
+        let (in_unreported, in_brewless) = (
+            cellar_aoe(with_brew.path()),
+            cellar_aoe(without_brew.path()),
+        );
+        // (case, PATH brew's prefix, prefixes whose brew lists aoe, running binary, expected)
+        let cases: [(&str, Option<&Path>, &[&Path], Option<&Path>, &[&Path]); 12] = [
+            ("none", None, &[], None, &[]),
+            ("one", None, &[b], None, &[b]),
+            ("both", None, &[a, b], None, &[a, b]),
+            ("running from a silent prefix", None, &[], Some(in_a), &[a]),
+            (
+                "running from one, both listed",
+                None,
+                &[a, b],
+                Some(in_a),
+                &[a, b],
+            ),
+            (
+                "running outside every Cellar",
+                None,
+                &[],
+                Some(Path::new("/usr/bin/aoe")),
+                &[],
+            ),
+            (
+                "PATH brew at a custom prefix lists aoe",
+                Some(custom),
+                &[custom],
+                None,
+                &[custom],
+            ),
+            (
+                "PATH brew at a custom prefix without aoe",
+                Some(custom),
+                &[a],
+                None,
+                &[a],
+            ),
+            (
+                "PATH brew at a known prefix (no duplicate)",
+                Some(a),
+                &[a],
+                None,
+                &[a],
+            ),
+            (
+                "running from a silent custom prefix",
+                Some(custom),
+                &[],
+                Some(in_custom),
+                &[custom],
+            ),
+            (
+                "running from a custom Cellar PATH's brew doesn't report",
+                Some(custom),
+                &[],
+                Some(&in_unreported),
+                &[with_brew.path()],
+            ),
+            (
+                "running from a Cellar-shaped path with no brew",
+                None,
+                &[],
+                Some(&in_brewless),
+                &[],
+            ),
+        ];
+        for (case, path_prefix, listing, running, expected) in cases {
+            let mut asked = Vec::new();
+            let found = select_homebrew_prefixes(&[a, b], path_prefix, running, |brew| {
+                asked.push(brew.to_path_buf());
+                listing.iter().any(|prefix| homebrew_brew(prefix) == brew)
+            });
+            assert_eq!(
+                found,
+                expected.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>(),
+                "{case}"
+            );
+            // Each candidate's own brew, once, except the running binary's owner: never a prefix twice.
+            let mut candidates = vec![a, b];
+            candidates.extend(path_prefix.filter(|p| ![a, b].contains(p)));
+            candidates.extend(running.and_then(running_cellar_prefix));
+            let owner = running.and_then(|r| cellar_prefix_in(&candidates, r));
+            let expected_asked: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|p| Some(**p) != owner)
+                .map(|p| homebrew_brew(p))
+                .collect();
+            assert_eq!(asked, expected_asked, "{case}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod brew_uninstall_tests {
+        use super::*;
+        use serial_test::serial;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        /// A Homebrew prefix whose `bin/brew` logs its argv and exits `list` / `uninstall`.
+        fn prefix_with_brew(list: i32, uninstall: i32) -> (TempDir, PathBuf) {
+            let prefix = TempDir::new().unwrap();
+            let log = prefix.path().join("brew.log");
+            std::fs::create_dir(prefix.path().join("bin")).unwrap();
+            let brew = homebrew_brew(prefix.path());
+            std::fs::write(
+                &brew,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$1\" in\n  list) exit {list} ;;\n  uninstall) exit {uninstall} ;;\nesac\nexit 0\n",
+                    log = log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (prefix, log)
+        }
+
+        fn calls(log: &Path) -> Vec<String> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        #[test]
+        #[serial]
+        fn detection_and_uninstall_run_each_prefixs_own_brew() {
+            let (installed, installed_log) = prefix_with_brew(0, 0);
+            let (other, other_log) = prefix_with_brew(1, 0);
+            let (pinned, pinned_log) = prefix_with_brew(0, 1);
+            let (custom, custom_log) = prefix_with_brew(0, 0);
+            // The running binary's prefix, unknown to PATH, whose `brew` doesn't list `aoe`.
+            let (running, running_log) = prefix_with_brew(1, 0);
+            let running_aoe = running.path().join("Cellar/aoe/1.5.2/bin/aoe");
+            let without_brew = TempDir::new().unwrap();
+            // PATH's `brew` lives elsewhere and names the custom prefix; it may only be asked that.
+            let decoy = TempDir::new().unwrap();
+            let decoy_log = decoy.path().join("brew.log");
+            let decoy_brew = decoy.path().join("brew");
+            std::fs::write(
+                &decoy_brew,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {log}\n[ \"$1\" = --prefix ] && echo {prefix}\nexit 0\n",
+                    log = decoy_log.display(),
+                    prefix = custom.path().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&decoy_brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _path = crate::session::test_support::path_prepended(decoy.path());
+
+            let path_prefix = path_brew_prefix(BREW_PROBE_TIMEOUT);
+            assert_eq!(path_prefix.as_deref(), Some(custom.path()));
+            let known = [
+                installed.path(),
+                other.path(),
+                pinned.path(),
+                without_brew.path(),
+            ];
+            let found = select_homebrew_prefixes(
+                &known,
+                path_prefix.as_deref(),
+                Some(&running_aoe),
+                |brew| brew_lists_aoe(brew, BREW_INFO_TIMEOUT),
+            );
+            assert_eq!(
+                found,
+                [
+                    installed.path(),
+                    pinned.path(),
+                    custom.path(),
+                    running.path()
+                ]
+            );
+            assert_eq!(calls(&other_log), ["list aoe"]);
+            assert!(calls(&running_log).is_empty());
+
+            for (prefix, log) in [(&installed, &installed_log), (&custom, &custom_log)] {
+                uninstall_via_brew(&homebrew_brew(prefix.path())).unwrap();
+                assert_eq!(calls(log), ["list aoe", "uninstall aoe"]);
+            }
+            uninstall_via_brew(&homebrew_brew(running.path())).unwrap();
+            assert_eq!(calls(&running_log), ["uninstall aoe"]);
+
+            let brew = homebrew_brew(pinned.path());
+            let error = format!(
+                "{:#}",
+                uninstall_via_brew(&brew).expect_err("exit 1 must fail")
+            );
+            assert!(
+                error.contains(&format!("`{} uninstall aoe` failed", brew.display())),
+                "{error}"
+            );
+            assert_eq!(calls(&pinned_log), ["list aoe", "uninstall aoe"]);
+
+            let missing = homebrew_brew(without_brew.path());
+            let error = format!(
+                "{:#}",
+                uninstall_via_brew(&missing).expect_err("no brew must fail")
+            );
+            assert!(error.contains(&missing.display().to_string()), "{error}");
+
+            assert_eq!(
+                calls(&decoy_log),
+                ["--prefix"],
+                "PATH's brew was asked more than its prefix"
+            );
+        }
+    }
+
     mod brew_probe_timeout_tests {
         use super::*;
         use serial_test::serial;
@@ -1220,19 +1716,11 @@ mod tests {
             #[cfg(unix)]
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-            let prev = std::env::var("PATH").unwrap_or_default();
-            let new_path = format!("{}:{}", dir.path().display(), prev);
-            unsafe {
-                std::env::set_var("PATH", &new_path);
-            }
+            let _path = crate::session::test_support::path_prepended(dir.path());
 
             let started = Instant::now();
             let result = probe_brew_aoe_path_with_timeout(Duration::from_millis(300));
             let elapsed = started.elapsed();
-
-            unsafe {
-                std::env::set_var("PATH", &prev);
-            }
 
             assert!(result.is_none(), "hanging brew should return None");
             assert!(

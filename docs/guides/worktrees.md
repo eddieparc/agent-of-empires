@@ -1,109 +1,62 @@
 # Worktrees Reference
 
-Reference documentation for git worktree commands and configuration in `aoe`.
+A managed worktree session gets a branch and checkout, created when the session is created and cleaned up when it is deleted.
 
-For workflow guidance, see the [Workflow Guide](workflow.md).
-
-## CLI vs TUI Behavior
-
-| Feature | CLI | TUI |
-|---------|-----|-----|
-| Create new branch | Use `-b` flag | Always creates new branch |
-| Use existing branch | Omit `-b` flag | "Attach to existing branch" toggle (TUI: `Ctrl+P`; web: in the session step under the branch field, inside the "Advanced" disclosure) |
-| Branch validation | Checks if branch exists | None (always creates) |
-| Pick a base branch | `--base-branch <name>` | `Base` field in `Ctrl+P` overlay |
-
-## CLI Commands
+## Creating one
 
 ```bash
-# Create worktree session (new branch, branched off the repo default)
-aoe add . -w feat/my-feature -b
-
-# Create worktree session (new branch, branched off a specific base)
-aoe add . -w hotfix-1 -b --base-branch release-1.2
-
-# Attach to an existing branch + worktree (or check out the branch into a
-# new worktree if no worktree exists yet). The `-b` flag is what flips
-# between "create a new branch" and "attach"; omitting it = attach.
-aoe add . -w feat/my-feature
-
-# List all worktrees
-aoe worktree list
-
-# Show session info
+aoe add . -w feat/my-feature -b                          # new branch off the repo default
+aoe add . -w hotfix-1 -b --base-branch release-1.2       # new branch off a specific base
+aoe add . -w feat/my-feature                             # attach: re-use or check out that branch
+aoe worktree list                                        # every worktree
 aoe worktree info <session>
-
-# Find orphaned worktrees
-aoe worktree cleanup
-
-# Remove session (prompts for worktree cleanup)
-aoe remove <session>
-
-# Remove session and delete worktree
-aoe remove <session> --delete-worktree
+aoe worktree cleanup                                     # find orphaned worktrees
+aoe remove <session> [--delete-worktree]
 ```
 
-`--base-branch` only matters with `--new-branch` / `-b`. The base is
-resolved against the remote first, then against a local branch with
-that name, so passing a teammate's not-yet-fetched branch works
-without a manual `git fetch`. When omitted, the new branch is based
-on the repository's default branch (`main`/`master`).
+`-b` is what switches between creating a branch and attaching to an existing one. `--base-branch` only matters with `-b`, and is resolved against the remotes first, then a local branch, so a teammate's not-yet-fetched branch works without a manual `git fetch`. Remote selection scores every configured remote, not just `origin`: in a fork plus `upstream` layout where `upstream/main` is ahead, aoe fetches and branches from there even when you typed `main`. Ties break toward `origin`. Without `--base-branch`, the branch starts from the repo's default.
 
-Remote selection scores every configured remote (not just `origin`),
-for both the autodetected default branch (issue \#1029) and an
-explicit `--base-branch` (issue \#1511). In a fork plus `upstream`
-layout where `upstream/main` is ahead of `origin/main`, aoe fetches
-and branches off `upstream/main` even when you typed `main` into the
-wizard's base-branch field. Ties break in favor of `origin` so the
-historical single-remote behavior still applies when there is no
-freshness signal.
+In the TUI, enable the Worktree checkbox under **More options** in the new-session dialog (`n`); the directory is derived from the session title. `Ctrl+P` on the Worktree field sets an explicit name, attaches to an existing branch, picks a base branch, or configures extra repos, and `Ctrl+P` on the Base field opens a branch picker over local and remote-tracking branches. The web wizard's **Worktree** switch, under **More options**, enables its row of controls, including branch and directory name, a base-branch typeahead, and **Attach to existing branch**. Attaching reuses an existing worktree for that branch, or checks it out into a new worktree.
 
-## TUI Keyboard Shortcuts
+## Naming
 
-| Key | Action |
-|-----|--------|
-| `n` | New session dialog |
-| `Tab` | Next field |
-| `Shift+Tab` | Previous field |
-| `Enter` | Submit and create session |
-| `Esc` | Cancel |
+By default, a managed worktree session's title and directory stay tied (`session.tie_workdir_to_name = true`). Scratch, plain tmux and externally attached worktrees are excluded.
 
-In the TUI, enable the Worktree checkbox to create a new branch and worktree. By default, the worktree name is derived from the session title. Press `Ctrl+P` on the Worktree field to set an explicit `Name`, attach to an existing branch, pick a `Base` branch the new branch is based on (defaults to the repo default), or configure extra repos. `Ctrl+P` on the `Base` field opens a branch picker over local and remote-tracking branches.
+- Renaming a session (TUI, web, `aoe session rename`, or `PATCH /api/sessions/{id}`) moves the directory to the title's path-safe slug before committing the title. A failed move leaves the title unchanged.
+- The git branch is never renamed by default, since it may carry an upstream or an open PR. Opt in with the TUI rename dialog's "Also rename git branch", `--rename-branch`, or `rename_branch: true`. The TUI warns when the branch tracks a remote, because the remote branch and any open PR do not follow.
+- A rename that would relocate the checkout or re-point its branch needs a stopped session and is refused while it runs. A title-only rename whose slug leaves the directory unchanged is allowed on a running session from the CLI and REST (the TUI still asks for a stopped session), and leaves a live structured-view worker alone.
 
-The web dashboard's new-session wizard folds the worktree controls behind an "Advanced" disclosure on the session step, leaving only the session title visible by default. Inside Advanced, a "Base branch" disclosure beneath the worktree name input shows a typeahead populated from local + remote branches via `GET /api/git/branches?include_remote=true`. The same Advanced section also exposes an "Attach to existing branch" toggle that flips the request from "create new branch" to "attach to whichever branch is named": when on, the server re-uses any existing worktree for that branch and otherwise checks the branch out into a new worktree. Mirrors the TUI / CLI behavior (CLI: omit `-b`). See #969 and #1514.
+`aoe add -w <branch>` names the session and directory after the branch. Pass `--generated-name` to get a generated name instead (as the TUI and web do without a branch, except that a Structured session created with a first message takes its title and worktree name from that message): the title is a civilization name unused by any session, and it fills `{branch}` in the worktree path template, choosing a name whose resulting path is free. The git branch stays exactly as given. A template without `{branch}`, such as `../wt/{session-id}`, never contains the name.
 
-## Tying the Title and Worktree Directory
-
-By default a worktree session's title and its worktree directory name stay tied: renaming the session moves the directory to match, and a new session's directory leaf is derived from its title (so "Auth refactor" lands in `.../auth-refactor` rather than a random codename). This is controlled by the `session.tie_workdir_to_name` setting (default `true`), which applies only to aoe-managed worktree sessions. Non-worktree (scratch, plain tmux) and attached worktree sessions ignore it.
-
-```toml
-[session]
-tie_workdir_to_name = true
+```bash
+aoe add . -w feat/my-feature -b --generated-name
 ```
 
-When tied:
+It conflicts with `--title`. When attaching to a branch that already has a worktree, that directory is kept and only the title is generated. It is refused with `--repo`/`--project`, whose workspace directory comes from `workspace_path_template`. With `session.tie_workdir_to_name` off, the new directory still uses the generated name.
 
-- Renaming a session (TUI rename, web inline rename, `aoe session rename`, or `PATCH /api/sessions/{id}`) moves the worktree directory to the title's path-safe slug first, then sets the title only if the move succeeds, so the two cannot drift on a partial failure.
-- The git branch is never swept in by a title rename by default. To rename it too, check "Also rename git branch" in the TUI rename dialog, pass `--rename-branch` to `aoe session rename`, or send `rename_branch: true` to the PATCH. It stays opt-in because a branch may carry an upstream or an open PR; the TUI toggle warns when the branch tracks a remote, since the remote branch (and any open PR) won't follow the local rename.
-- The session must be stopped first. Moving the directory of a running worktree is unsafe, so a tied rename of a running session is refused with a clear message. Stop the session, or disable the setting, to relabel it freely.
-- Naming collapses into the single rename action: the standalone "edit workdir name" affordance is hidden (TUI and web) and the standalone CLI / REST workdir-name edit is rejected, since the directory now follows the title.
-
-Toggle the setting off (TUI settings, web settings, or the toml above) to relabel sessions freely while running and to edit the directory name independently of the title.
+Disable `session.tie_workdir_to_name` in settings or configuration to relabel running sessions freely and edit the directory name independently.
 
 ## Editing the Workdir Name After Creation
 
-When `session.tie_workdir_to_name` is **off**, a worktree session's workdir (worktree directory) name is edited independently of its title. The worktree directory is moved in place via `git worktree move`, keeping its parent directory and swapping only the final path component (the new name's path-safe slug). Renaming the underlying git branch is opt-in, since a session may already have meaningful work or an upstream on its branch.
-
-This supports only sessions whose worktree is aoe-managed (`worktree_info.managed_by_aoe = true`), and the session must not be running; otherwise you get a clear validation error and no change is made. The session title is left untouched.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or discarded a stopped sandbox. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|
-| CLI | `aoe session set-worktree-name <session> --name <new-name>` (add `--rename-branch` to also rename the git branch) |
-| TUI | Select the session, press `W` (or open the command palette and pick "Edit worktree workdir name"). Toggle "Also rename git branch" in the dialog. |
-| Web | Right-click the session row, choose "Edit workdir name", enter a name, and optionally check "Also rename git branch". |
-| REST | `PATCH /api/sessions/{id}/worktree-name` with `{ "name": "<new-name>", "rename_branch": <bool> }` |
+| CLI | `aoe session set-worktree-name <session> --name <new-name> [--rename-branch]` |
+| TUI | Select the session and press `W`, or use **Edit worktree workdir name** in the command palette |
+| Web | Right-click the row and choose **More > Rename workdir** |
+| REST | `PATCH /api/sessions/{id}/worktree-name` with `{ "name": "<new-name>", "rename_branch": false }` |
 
-The new directory and branch persist across reload and restart. See #1723 and #1927.
+Use `--profile` to select the session's profile. If omitted, the CLI uses the Daemon's default profile. You can omit `<session>` only from a local AoE agent pane; remote Daemons require a session ID or title.
+
+### When the Directory Moves Outside aoe
+
+AoE records a worktree's path and reconciles it against `git worktree list` by branch. The Daemon owns canonical session rows and can find a moved checkout during a workdir edit. Exactly one matching live worktree permits repair; multiple matches leave the recorded path unchanged rather than guessing. A snapshot may briefly retain the old path.
+
+- aoe locks the worktrees it creates, so an out-of-band `git worktree move` needs `git worktree unlock <path>` first.
+- A plain `mv` is not recoverable on its own. It leaves git's record naming the old path, which is indistinguishable from a deleted checkout, so aoe reports the worktree as missing and changes nothing. Run `git worktree repair <new-path>` from the repo to bring git's record up to date, and aoe will then find it.
+
+Reconciliation is point-in-time, not a filesystem watcher. A directory moved after reconciliation can stay stale until a later reconciliation or restart.
 
 ## Configuration
 
@@ -113,80 +66,67 @@ enabled = false
 path_template = "../{repo-name}-worktrees/{branch}"
 bare_repo_path_template = "./{branch}"
 auto_cleanup = true
-show_branch_in_tui = true
 delete_branch_on_cleanup = false
 init_submodules = true
 ```
 
-### Skipping submodule init
+Template variables are `{repo-name}` (repository folder name), `{branch}` (slashes become hyphens), and `{session-id}` (the first 8 characters of the session UUID), so `../wt/{branch}-{session-id}` or `./worktrees/{branch}` both work. Use `[session] row_tag = "branch"` to show branch tags in the TUI list.
 
-`init_submodules = false` skips the `git submodule update --init --recursive` step that runs after `git worktree add` when the checkout contains a `.gitmodules` file. Useful for repos that vendor deep submodule trees (e.g. OpenROAD-flow-scripts, llvm-project, chromium) where every new session would otherwise sit in `Creating…` for minutes while submodules clone. Per-invocation override on the CLI: `aoe add --worktree <branch> --no-submodules`.
+`path_template`, `bare_repo_path_template` and `workspace_path_template` also expand a leading `~` and `$VAR` / `${VAR}` before anything else, so `$XDG_CACHE_HOME/aoe-worktrees/{repo-name}/{branch}` is an absolute path. An unset or empty variable fails session creation with an error naming it, except `$XDG_CACHE_HOME`, `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME` and `$XDG_STATE_HOME`, which fall back to their XDG defaults under your home directory when unset, empty or relative. Write `$$` for a literal `$`. Only these three settings expand variables, and repo-level config cannot set them.
 
-On the delete side, aoe runs `git submodule deinit -f --all` before `git worktree remove` for any worktree with `.gitmodules`, so the panic-button `Force` checkbox is not required just because the worktree has submodules. If git still refuses (e.g. a partially-broken submodule), aoe falls back to clearing `<main>/.git/worktrees/<name>/modules/` and pruning the stale entry manually.
+Variables are read from the process that creates the worktree. For sessions created in the web dashboard that is the `aoe serve` daemon, whose environment under systemd or launchd often differs from your shell, so a template can work from the TUI and fail on the web.
 
-### Template Variables
+### Bare repos
 
-| Variable | Description |
-|----------|-------------|
-| `{repo-name}` | Repository folder name |
-| `{branch}` | Branch name (slashes converted to hyphens) |
-| `{session-id}` | First 8 characters of session UUID |
+Bare repos are auto-detected and use `bare_repo_path_template` instead, so worktrees land as siblings inside the project directory.
 
-### Path Template Examples
+### Submodules
 
-```toml
-# Default (sibling directory), used for non-bare repos
-path_template = "../{repo-name}-worktrees/{branch}"
+After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodule update --init --recursive`. Set `init_submodules = false` (or pass `--no-submodules`) for repos vendoring deep submodule trees, where every new session would otherwise sit in `Creating…` for minutes. On delete, AoE runs `git worktree remove`. If Git refuses because of submodules, AoE removes `<main>/.git/worktrees/<name>/modules/` and the checkout, then prunes the stale entry.
 
-# Nested in repo
-path_template = "./worktrees/{branch}"
+## Cleanup
 
-# With session ID for uniqueness
-path_template = "../wt/{branch}-{session-id}"
-```
+Deleting a session prompts to remove an AoE-managed worktree, or pass
+`--delete-worktree`. Manual worktrees and non-worktree sessions are left alone.
 
-## Worktree Warnings
+### Trashing relocates the worktree
 
-Two classes of non-fatal failures surface through the same warning channel during session create. AOE does not abort the session; instead it captures the failure and surfaces it so you know what to investigate.
+Trashing a managed worktree session moves its checkout into a sibling `.aoe-trash/<session-id>` holding directory via `git worktree move`. If relocation fails, the session remains in the trash and its recorded path is unchanged. The default branch checkout is protected as described below. A worktree that another session also uses stays where it is.
 
-| Surface | Where warnings appear |
-|---|---|
-| CLI (`aoe add`) | `⚠ <message>` line on stderr after `✓ Worktree created successfully` |
-| TUI | `Worktree warnings` info dialog opens after the session is added |
-| Web | Toast per warning, plus `warnings: string[]` on the `POST /api/sessions` response body |
+Restore moves the worktree back to its original path. If that path is occupied, the session stays in the trash and nothing is overwritten; clear the conflict and retry. Restoring leaves the agent stopped. Start it explicitly when ready to resume. Purging a trashed session removes the worktree from the holding directory. The Daemon reconciles interrupted relocations and publishes the resulting rows to the TUI.
 
-### Post-checkout hooks
+Without Force, purge preserves a dirty worktree and retains its session for retry. A workspace purge also stops when a sibling was restored, preserving the owner and its shared worktree.
 
-Some repos install pre-commit hooks at the `post-checkout` stage (`uv-sync`, `npm install`, LFS smudge, etc.) that fire when `git worktree add` checks out the new branch. If such a hook fails, the worktree directory and its `.git` pointer have already been created, and the worktree is usable.
+Native daemon clients can abandon a stuck purge using its current reservation generation. Abandon removes the session record and schedules runtime cleanup; it does not cancel a hook or cleanup already underway, and does not start another worktree or branch removal.
 
-Common cause: the hook calls a tool (uv, npm, pip) that needs network access or credentials the new worktree does not yet have. Re-run the hook manually inside the worktree once the environment is set up, or disable it for AOE-created worktrees by configuring `core.hooksPath` per checkout.
+**Purging first moves the worktree** to a sibling `.aoe-purge-<session-id>`, marked by an `aoe-purge` file in its git admin directory, which `git worktree list` still shows but aoe hides from sessions, then removes it. A failed removal moves it back. A purge interrupted by a crash is finished on the next purge attempt while its session still exists; otherwise (web deletes remove the session first) `aoe worktree cleanup` lists the `.aoe-purge-<session-id>` checkout as orphaned once no process is still purging it, and can remove it.
+
+**The default branch's checkout is never removed.** A bare-repo layout keeps
+that checkout available to other tooling. AoE refuses to remove it or delete
+its branch, reports the refusal, and deletes the session record instead.
+Force does not bypass this protection. Detection uses the bare repository's
+`HEAD` and every remote's `refs/remotes/<remote>/HEAD`, falling back to `main`
+and `master` only when neither identifies a default. Use git explicitly if
+you intend to remove a protected checkout.
+
+An external `git worktree lock` is not a deletion guard: AoE unlocks worktrees before intentional removal or moving, including external locks. AoE attempts to lock new worktrees; a lock failure warns without aborting creation.
+
+## Warnings during create
+
+Non-fatal failures surface through one channel instead of aborting the session: a `⚠` line on stderr for `aoe add`, a **Worktree warnings** dialog in the TUI, and a toast plus `warnings: string[]` on the `POST /api/sessions` response for the web.
+
+### Repo hooks do not run
+
+AoE never runs the repo's git hooks when it creates a worktree, because a sandboxed session could have written them. That includes `post-checkout` hooks such as `uv-sync`, `npm install` or LFS smudge installed by pre-commit. Run that setup by hand in the new worktree, or from an [`on_create` hook](repo-config.md#hooks). See [Git config and hooks](sandbox.md#git-config-and-hooks).
 
 ### Fetch failures
 
-Before checking out the new branch, AOE runs `git fetch <remote> <branch>` so the worktree starts from the latest remote state. Network errors, missing remotes, SSH key issues, and 10s timeouts no longer pass silently; they surface as warnings shaped like:
-
-```text
-git fetch <remote> <branch> failed for <repo>: <stderr>
-```
-
-The session is still created when the fetch fails. The worktree branches off whatever local ref already exists, which may be stale. Multi-repo sessions emit one warning per repo whose fetch failed, so a single bad remote in a workspace of five repos shows up as one toast rather than aborting the whole workspace. See issue \#1511 for the rationale.
-
-## Cleanup Behavior
-
-| Scenario | Cleanup Prompt? |
-|----------|-----------------|
-| aoe-managed worktree | Yes |
-| Manual worktree | No |
-| `--delete-worktree` flag | Yes (deletes worktree) |
-| Non-worktree session | No |
-
-## Bare Repos
-
-AOE auto-detects bare repos and uses `bare_repo_path_template` (default `./{branch}`) instead of `path_template`, creating worktrees as siblings within the project directory. See [Workflow](workflow.md) for the bare-repo setup.
+AoE fetches the selected branch before checkout. Network errors, missing
+remotes, SSH failures and timeouts surface as `git fetch <remote> <branch>
+failed for <repo>: <stderr>`. If a usable ref remains, creation can continue
+from it, although it may be stale. An explicit base with no usable ref fails
+with `BranchNotFound`. Multi-repo workspaces report each failed repo.
 
 ## File Locations
 
-| Item | Path |
-|------|------|
-| Config | `~/.agent-of-empires/config.toml` |
-| Sessions | `~/.agent-of-empires/profiles/<profile>/sessions.json` |
+Configuration and session data live under the app directory; see [File Locations](configuration.md#file-locations).

@@ -1,8 +1,8 @@
-//! Update check functionality
+//! Update check functionality.
 
 pub mod install;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -13,70 +13,62 @@ use crate::session::{get_app_dir, get_update_settings};
 const GITHUB_OWNER: &str = "agent-of-empires";
 const GITHUB_REPO: &str = "agent-of-empires";
 
-/// Resolve the GitHub API base URL, honoring `AOE_UPDATE_API_BASE` for
-/// hermetic tests. The override mirrors `AOE_UPDATE_BASE_URL` (which
-/// covers tarball downloads); tests that need to exercise the CLI
-/// without rate-limiting GitHub set both.
+pub const UPDATE_CHECK_INTERVAL_HOURS: u64 = 24;
+
+/// `AOE_UPDATE_API_BASE` overrides the GitHub API base for hermetic tests.
 fn github_api_base() -> String {
     std::env::var("AOE_UPDATE_API_BASE")
         .unwrap_or_else(|_| crate::github::DEFAULT_GITHUB_API_BASE.to_string())
 }
 
-/// Public release-page URL for a given version tag. Stable enough to
-/// hardcode (GitHub redirects from `/releases/tag/vX.Y.Z` even when the
-/// release is later edited). Used by the web update banner. See #984.
 pub fn release_page_url(version: &str) -> String {
-    let tag = if version.starts_with('v') {
-        version.to_string()
-    } else {
-        format!("v{}", version)
-    };
     format!(
         "https://github.com/agent-of-empires/agent-of-empires/releases/tag/{}",
-        tag
+        release_tag(version)
     )
 }
 
-#[derive(Debug, Clone)]
+const NIGHTLY_TAG_PREFIX: &str = "nightly-";
+
+/// Nightly builds are versioned `X.Y.Z-nightly.YYYYMMDD` and tagged `nightly-YYYYMMDD`,
+/// outside `v*` so release tooling never mistakes one for a stable release.
+pub fn release_tag(version: &str) -> String {
+    let version = version.trim_start_matches('v');
+    match version.split_once("-nightly.") {
+        Some((_, date)) => format!("{NIGHTLY_TAG_PREFIX}{date}"),
+        None => format!("v{version}"),
+    }
+}
+
+pub(crate) fn is_nightly(version: &str) -> bool {
+    version.contains("-nightly.")
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpdateInfo {
     pub available: bool,
     pub current_version: String,
     pub latest_version: String,
 }
 
-/// Coarse update-staleness signal by semver distance, derived from the cached
-/// update check. Carries no raw version string, only the magnitude of the gap,
-/// so telemetry can answer "are installs on patched/recent versions" without
-/// leaking which version anyone runs. See `crate::telemetry`.
+/// Semver distance only, never a version string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateStatus {
-    /// No usable cache (never checked, or a malformed/unparsable cached latest).
     Unknown,
-    /// The cached latest is not newer than the running build.
     Current,
-    /// Behind by a patch only (major and minor match).
     PatchBehind,
-    /// Behind by a minor (major matches).
     MinorBehind,
-    /// Behind by a major.
     MajorBehind,
 }
 
-/// Coarse "how many releases behind" signal, counted from the cached release
-/// list. Complements [`UpdateStatus`]: a `major_behind` + `one_behind` pair
-/// reveals a thin/fallback cache that only fetched the latest release, while
-/// `minor_behind` + `several_behind` is a genuinely lagging install.
+/// Complements `UpdateStatus`: `major_behind` with `one_behind` reveals a thin fallback cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleasesBehind {
-    /// No cache to count from.
     Unknown,
-    /// On the cached latest.
     Current,
-    /// Exactly one cached release is newer (or the cache only knows the latest).
     OneBehind,
-    /// Two or more cached releases are newer.
     SeveralBehind,
 }
 
@@ -89,10 +81,12 @@ pub struct ReleaseInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UpdateCache {
-    checked_at: chrono::DateTime<chrono::Utc>,
+    checked_at: crate::time::Timestamp,
     latest_version: String,
     #[serde(default)]
     releases: Vec<ReleaseInfo>,
+    #[serde(default)]
+    nightly: bool,
 }
 
 fn cache_path() -> Result<PathBuf> {
@@ -105,6 +99,15 @@ fn load_cache() -> Option<UpdateCache> {
     serde_json::from_str(&content).ok()
 }
 
+/// A cache written by a build on the other channel describes the wrong releases. Only a
+/// nightly cache may be empty: stable falls back to `releases/latest` instead.
+fn load_cache_for(current_version: &str) -> Option<UpdateCache> {
+    load_cache().filter(|cache| {
+        cache.nightly == is_nightly(current_version)
+            && (cache.nightly || !cache.latest_version.is_empty())
+    })
+}
+
 fn save_cache(cache: &UpdateCache) -> Result<()> {
     let path = cache_path()?;
     let content = serde_json::to_string_pretty(cache)?;
@@ -114,96 +117,116 @@ fn save_cache(cache: &UpdateCache) -> Result<()> {
 
 #[tracing::instrument(target = "update.fetch", skip_all, fields(current = %current_version, force))]
 pub async fn check_for_update(current_version: &str, force: bool) -> Result<UpdateInfo> {
+    check(current_version, force, false)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// A forced check that also returns the newest nightly ahead of a stable `current_version`,
+/// taken from the same release list; `None` when checks are off or the list has none.
+pub async fn check_for_update_with_nightly(
+    current_version: &str,
+) -> Result<(UpdateInfo, Option<String>)> {
+    check(current_version, true, true).await
+}
+
+async fn check(
+    current_version: &str,
+    force: bool,
+    want_nightly: bool,
+) -> Result<(UpdateInfo, Option<String>)> {
     let settings = get_update_settings();
 
-    // Mode=off skips network entirely; return a "no update" stub so callers
-    // can keep their unconditional shape without branching on the mode.
     if !settings.update_check_mode.is_enabled() {
-        return Ok(UpdateInfo {
+        let info = UpdateInfo {
             available: false,
             current_version: current_version.to_string(),
             latest_version: String::new(),
-        });
+        };
+        return Ok((info, None));
     }
 
     if !force {
-        if let Some(cache) = load_cache() {
-            let age = chrono::Utc::now() - cache.checked_at;
-            let max_age = chrono::Duration::hours(settings.check_interval_hours as i64);
+        if let Some(cache) = load_cache_for(current_version) {
+            let age = crate::time::Timestamp::now() - cache.checked_at;
+            let max_age = crate::time::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
 
-            // Invalidate cache if current version is newer than cached latest
-            // (user upgraded and cache is stale)
+            // The user upgraded past the cached latest, so the cache is stale.
             let current_is_newer = is_newer_version(current_version, &cache.latest_version);
 
             if age < max_age && !current_is_newer {
-                tracing::info!(
+                tracing::debug!(
                     target: "update.cache",
-                    age_hours = age.num_hours(),
+                    age_hours = age.whole_hours(),
                     latest = %cache.latest_version,
                     "update cache hit"
                 );
                 let available = is_newer_version(&cache.latest_version, current_version);
-                return Ok(UpdateInfo {
+                let info = UpdateInfo {
                     available,
                     current_version: current_version.to_string(),
                     latest_version: cache.latest_version,
-                });
+                };
+                return Ok((info, None));
             }
             tracing::info!(
                 target: "update.cache",
-                age_hours = age.num_hours(),
+                age_hours = age.whole_hours(),
                 current_is_newer,
                 "update cache miss; refetching"
             );
         }
     }
 
-    let client = crate::github::GitHubClient::unauthenticated(crate::github::GitHubClientConfig {
-        api_base: github_api_base(),
-        user_agent: crate::github::DEFAULT_USER_AGENT.to_string(),
-        timeout: std::time::Duration::from_secs(5),
-    })?;
+    let client = github_client()?;
 
-    // Fetch all releases (includes body/release notes)
-    let releases = match fetch_releases(&client).await {
+    let want_nightly = want_nightly && !is_nightly(current_version);
+    let (releases, nightly) = match fetch_releases(&client, current_version, want_nightly).await {
         Ok(r) => r,
+        // Nightlies have no fallback; caching an empty list would report "up to date".
+        Err(e) if is_nightly(current_version) => return Err(e),
         Err(e) => {
             tracing::debug!(target: "update.fetch", "Failed to fetch releases: {e}");
-            Vec::new()
+            (Vec::new(), None)
         }
     };
+
+    let nightly = nightly.filter(|v| is_newer_version(v, current_version));
 
     let latest_version = releases
         .first()
         .map(|r| r.version.clone())
         .unwrap_or_default();
 
-    if latest_version.is_empty() {
-        // Fall back to the latest-release endpoint if the releases list failed.
+    // `releases/latest` never returns a prerelease, so it cannot stand in for a nightly.
+    if latest_version.is_empty() && !is_nightly(current_version) {
         let release = client.latest_release(GITHUB_OWNER, GITHUB_REPO).await?;
         let release_info = release_info_from(release);
         let version = release_info.version.clone();
 
         let cache = UpdateCache {
-            checked_at: chrono::Utc::now(),
+            checked_at: crate::time::Timestamp::now(),
             latest_version: version.clone(),
             releases: vec![release_info],
+            nightly: false,
         };
         if let Err(e) = save_cache(&cache) {
             warn!("Failed to save update cache: {}", e);
         }
 
-        return Ok(UpdateInfo {
+        let info = UpdateInfo {
             available: is_newer_version(&version, current_version),
             current_version: current_version.to_string(),
             latest_version: version,
-        });
+        };
+        return Ok((info, nightly));
     }
 
     let cache = UpdateCache {
-        checked_at: chrono::Utc::now(),
+        checked_at: crate::time::Timestamp::now(),
         latest_version: latest_version.clone(),
         releases,
+        nightly: is_nightly(current_version),
     };
     if let Err(e) = save_cache(&cache) {
         warn!("Failed to save update cache: {}", e);
@@ -218,31 +241,163 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
         "version compared"
     );
 
-    Ok(UpdateInfo {
+    let info = UpdateInfo {
         available,
         current_version: current_version.to_string(),
         latest_version,
-    })
+    };
+    Ok((info, nightly))
+}
+
+fn github_client() -> Result<crate::github::GitHubClient> {
+    Ok(crate::github::GitHubClient::unauthenticated(
+        crate::github::GitHubClientConfig {
+            api_base: github_api_base(),
+            user_agent: crate::github::DEFAULT_USER_AGENT.to_string(),
+            timeout: std::time::Duration::from_secs(5),
+        },
+    )?)
 }
 
 #[tracing::instrument(target = "update.fetch", skip_all)]
-async fn fetch_releases(client: &crate::github::GitHubClient) -> Result<Vec<ReleaseInfo>> {
-    let releases = client.list_releases(GITHUB_OWNER, GITHUB_REPO, 20).await?;
-    Ok(releases.into_iter().map(release_info_from).collect())
+async fn fetch_releases(
+    client: &crate::github::GitHubClient,
+    current_version: &str,
+    want_nightly: bool,
+) -> Result<(Vec<ReleaseInfo>, Option<String>)> {
+    // Stable tags interleave with nightlies, so finding the newest nightly needs a deep page.
+    let per_page = if want_nightly { 100 } else { 20 };
+    let releases = client
+        .list_releases(GITHUB_OWNER, GITHUB_REPO, per_page)
+        .await?;
+    let nightly = want_nightly
+        .then(|| channel_releases(releases.clone(), true).into_iter().next())
+        .flatten()
+        .map(|r| r.version);
+    Ok((
+        channel_releases(releases, is_nightly(current_version)),
+        nightly,
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Channel {
+    Stable,
+    Nightly,
+}
+
+/// An explicit `aoe update` destination: a channel's newest release, or one exact tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Channel(Channel),
+    Tag(String),
+}
+
+/// Version of the release `target` names, read live (never from the update cache).
+#[tracing::instrument(target = "update.fetch", skip_all)]
+pub async fn resolve_target(target: &Target) -> Result<String> {
+    let client = github_client()?;
+    let release = match target {
+        // `releases/latest` never returns a prerelease.
+        Target::Channel(Channel::Stable) => Some(release_info_from(
+            client.latest_release(GITHUB_OWNER, GITHUB_REPO).await?,
+        )),
+        Target::Channel(Channel::Nightly) => {
+            let releases = client.list_releases(GITHUB_OWNER, GITHUB_REPO, 100).await?;
+            channel_releases(releases, true).into_iter().next()
+        }
+        Target::Tag(tag) => {
+            let release = client
+                .release_by_tag(GITHUB_OWNER, GITHUB_REPO, &release_tag_for(tag))
+                .await
+                .map_err(|e| match e {
+                    crate::github::GitHubError::NotFound { .. } => {
+                        anyhow::anyhow!("no release found for {tag}")
+                    }
+                    other => anyhow::Error::from(other).context(format!("looking up {tag}")),
+                })?;
+            let consistent =
+                release.tag_name == release_tag_for(tag) && tag_matches_title(&release);
+            let info = (!release.draft).then(|| release_info_from(release));
+            if let Some(info) = &info {
+                let typed = tag.trim_start_matches('v');
+                let wrong_prefix = typed.contains("-nightly.") && info.version != typed;
+                if wrong_prefix || !consistent {
+                    anyhow::bail!("no release found for {tag}");
+                }
+            }
+            info
+        }
+    };
+    release
+        .filter(|r| parse_version(&r.version).is_some())
+        .map(|r| r.version)
+        .with_context(|| match target {
+            Target::Channel(channel) => format!("no {channel:?} release found").to_lowercase(),
+            Target::Tag(tag) => format!("no release found for {tag}"),
+        })
+}
+
+/// The release tag a user-typed `--version` names: a `nightly-*` tag as is, otherwise a
+/// version (`1.25.0`, `v1.25.0`, `1.26.1-nightly.20261127`) mapped like `release_tag`.
+fn release_tag_for(input: &str) -> String {
+    if input.starts_with(NIGHTLY_TAG_PREFIX) {
+        input.to_string()
+    } else {
+        release_tag(input)
+    }
+}
+
+/// Stable to nightly, or any downgrade, may leave data an older binary cannot read.
+pub fn needs_migration_warning(current_version: &str, target_version: &str) -> bool {
+    (is_nightly(target_version) && !is_nightly(current_version))
+        || is_newer_version(current_version, target_version)
+}
+
+/// A channel only sees its own releases: stable the non-prereleases, nightly the nightlies.
+fn channel_releases(
+    releases: Vec<crate::github::GitHubRelease>,
+    nightly: bool,
+) -> Vec<ReleaseInfo> {
+    releases
+        .into_iter()
+        .filter(|r| {
+            !r.draft
+                && r.prerelease == nightly
+                && r.tag_name.starts_with(NIGHTLY_TAG_PREFIX) == nightly
+                && tag_matches_title(r)
+        })
+        .map(release_info_from)
+        .filter(|r| parse_version(&r.version).is_some())
+        .collect()
+}
+
+/// The installer rebuilds the download tag from the version, so it must map back to the
+/// release's own tag.
+fn tag_matches_title(release: &crate::github::GitHubRelease) -> bool {
+    release_tag(&release_info_from(release.clone()).version) == release.tag_name
 }
 
 fn release_info_from(release: crate::github::GitHubRelease) -> ReleaseInfo {
+    // A nightly tag only carries its date, so the version comes from the release name.
+    let version = if release.tag_name.starts_with(NIGHTLY_TAG_PREFIX) {
+        release
+            .name
+            .as_deref()
+            .and_then(|name| name.split_whitespace().last())
+            .unwrap_or_default()
+    } else {
+        release.tag_name.as_str()
+    };
     ReleaseInfo {
-        version: release.tag_name.trim_start_matches('v').to_string(),
+        version: version.trim_start_matches('v').to_string(),
         body: release.body.unwrap_or_default(),
         published_at: release.published_at,
     }
 }
 
-/// Get cached release notes, filtered to show only releases newer than from_version.
-/// Returns releases in newest-first order.
 pub fn get_cached_releases(from_version: Option<&str>) -> Vec<ReleaseInfo> {
-    let cache = match load_cache() {
+    let cache = match load_cache_for(env!("CARGO_PKG_VERSION")) {
         Some(c) => c,
         None => return vec![],
     };
@@ -261,65 +416,52 @@ fn filter_releases(releases: Vec<ReleaseInfo>, from_version: Option<&str>) -> Ve
 }
 
 pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
-    let latest_parts = version_parts(latest);
-    let current_parts = version_parts(current);
-
-    for i in 0..latest_parts.len().max(current_parts.len()) {
-        let l = latest_parts.get(i).copied().unwrap_or(0);
-        let c = current_parts.get(i).copied().unwrap_or(0);
-        if l > c {
-            return true;
-        }
-        if l < c {
-            return false;
-        }
+    match (parse_version(latest), parse_version(current)) {
+        (Some(latest), Some(current)) => latest.cmp_precedence(&current).is_gt(),
+        _ => false,
     }
-    false
 }
 
-fn version_parts(v: &str) -> Vec<u32> {
-    v.split('.').filter_map(|s| s.parse().ok()).collect()
+/// Whether both versions parse as semver. An unorderable pair, such as a
+/// manifest's `1.0` against `1.1`, needs another signal to call one newer.
+pub(crate) fn versions_are_orderable(latest: &str, current: &str) -> bool {
+    parse_version(latest).is_some() && parse_version(current).is_some()
 }
 
-/// Classify the semver distance between the running build and a cached latest.
-/// Pure (no I/O) so the bucketing is unit-testable without app-dir/env coupling.
-/// An empty or unparsable cached latest is [`UpdateStatus::Unknown`], never
-/// silently treated as `Current`.
+fn parse_version(v: &str) -> Option<semver::Version> {
+    semver::Version::parse(v.trim().trim_start_matches('v')).ok()
+}
+
+/// An empty or unparsable latest is `Unknown`, never `Current`.
 fn classify_update_status(current: &str, cached_latest: Option<&str>) -> UpdateStatus {
-    let Some(latest) = cached_latest.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(latest) = cached_latest.and_then(parse_version) else {
         return UpdateStatus::Unknown;
     };
-    let latest_parts = version_parts(latest);
-    if latest_parts.is_empty() {
+    let Some(current) = parse_version(current) else {
         return UpdateStatus::Unknown;
-    }
-    if !is_newer_version(latest, current) {
+    };
+    if latest.cmp_precedence(&current).is_le() {
         return UpdateStatus::Current;
     }
-    let current_parts = version_parts(current);
-    let part = |parts: &[u32], i: usize| parts.get(i).copied().unwrap_or(0);
-    if part(&latest_parts, 0) > part(&current_parts, 0) {
+    if latest.major > current.major {
         UpdateStatus::MajorBehind
-    } else if part(&latest_parts, 1) > part(&current_parts, 1) {
+    } else if latest.minor > current.minor {
         UpdateStatus::MinorBehind
     } else {
         UpdateStatus::PatchBehind
     }
 }
 
-/// Classify how many cached releases are newer than the running build. Pure (no
-/// I/O). When the cached latest is newer but the release list does not enumerate
-/// it (an old or fallback cache that only stored the latest), reports the
-/// conservative [`ReleasesBehind::OneBehind`] rather than overstating the depth.
+/// A newer latest missing from the list reports `OneBehind` rather than overstating.
 fn classify_releases_behind(
     current: &str,
     cached_latest: Option<&str>,
     releases: &[ReleaseInfo],
 ) -> ReleasesBehind {
-    let Some(latest) = cached_latest.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(latest) = cached_latest.filter(|v| parse_version(v).is_some()) else {
         return ReleasesBehind::Unknown;
     };
-    if version_parts(latest).is_empty() {
+    if parse_version(current).is_none() {
         return ReleasesBehind::Unknown;
     }
     if !is_newer_version(latest, current) {
@@ -336,11 +478,8 @@ fn classify_releases_behind(
     }
 }
 
-/// Read the cached update check (no network) and classify both version-health
-/// signals in one pass. Returns [`UpdateStatus::Unknown`] / [`ReleasesBehind::Unknown`]
-/// when no cache exists. Used by telemetry; the opt-in gate is the caller's job.
 pub fn cached_version_health(current: &str) -> (UpdateStatus, ReleasesBehind) {
-    let cache = load_cache();
+    let cache = load_cache_for(current);
     let latest = cache.as_ref().map(|c| c.latest_version.as_str());
     let releases: &[ReleaseInfo] = cache.as_ref().map(|c| c.releases.as_slice()).unwrap_or(&[]);
     (
@@ -349,23 +488,27 @@ pub fn cached_version_health(current: &str) -> (UpdateStatus, ReleasesBehind) {
     )
 }
 
-pub async fn print_update_notice() {
-    let settings = get_update_settings();
-    // CLI nag fires only when both the global mode allows notifications
-    // and the user has not opted out of CLI nags specifically.
-    if !settings.update_check_mode.notifies() || !settings.notify_in_cli {
-        return;
+/// The notice a command appends after its output, or `None` when the check is
+/// off, fails, or nothing is newer. Returned rather than printed so a caller
+/// that owns its own streams can place it after them.
+pub async fn update_notice() -> Option<String> {
+    if !get_update_settings().update_check_mode.notifies() {
+        return None;
     }
+    let info = check_for_update(env!("CARGO_PKG_VERSION"), false)
+        .await
+        .ok()?;
+    info.available.then(|| {
+        format!(
+            "\n💡 Update available: v{} → v{} (run: aoe update)\n",
+            info.current_version, info.latest_version
+        )
+    })
+}
 
-    let version = env!("CARGO_PKG_VERSION");
-
-    if let Ok(info) = check_for_update(version, false).await {
-        if info.available {
-            eprintln!(
-                "\n💡 Update available: v{} → v{} (run: aoe update)",
-                info.current_version, info.latest_version
-            );
-        }
+pub async fn print_update_notice() {
+    if let Some(notice) = update_notice().await {
+        eprint!("{notice}");
     }
 }
 
@@ -374,36 +517,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_version_comparison() {
-        assert!(is_newer_version("1.0.1", "1.0.0"));
-        assert!(is_newer_version("1.1.0", "1.0.9"));
-        assert!(is_newer_version("2.0.0", "1.9.9"));
-        assert!(!is_newer_version("1.0.0", "1.0.0"));
-        assert!(!is_newer_version("1.0.0", "1.0.1"));
+    fn is_newer_version_is_strict_so_a_rerun_never_invalidates_the_cache() {
+        for (candidate, baseline, newer) in [
+            ("1.0.1", "1.0.0", true),
+            ("1.1.0", "1.0.9", true),
+            ("2.0.0", "1.9.9", true),
+            ("0.5.0", "0.4.5", true),
+            ("1.0.0", "1.0.0", false),
+            ("0.4.5", "0.4.5", false),
+            ("1.0.0", "1.0.1", false),
+            ("0.4.0", "0.4.5", false),
+            ("1.22.2-nightly.20261108", "1.22.1", true),
+            ("1.22.2-nightly.20261109", "1.22.2-nightly.20261108", true),
+            ("1.22.2", "1.22.2-nightly.20261108", true),
+            ("1.22.2-nightly.20261108", "1.22.2", false),
+        ] {
+            assert_eq!(
+                is_newer_version(candidate, baseline),
+                newer,
+                "{candidate} vs {baseline}"
+            );
+        }
     }
 
     #[test]
-    fn test_cache_should_invalidate_when_current_newer_than_cached() {
-        // When user upgrades to a version newer than cached latest,
-        // the cache should be invalidated to fetch fresh release notes.
-        // This test documents the version comparison used for cache invalidation.
-        let cached_latest = "0.4.5";
-        let current_version = "0.5.0";
+    fn nightly_versions_map_to_dated_tags() {
+        for (version, tag) in [
+            ("1.22.1", "v1.22.1"),
+            ("v1.22.1", "v1.22.1"),
+            ("1.22.2-nightly.20261108", "nightly-20261108"),
+        ] {
+            assert_eq!(release_tag(version), tag, "{version}");
+        }
+    }
 
-        // current > cached means cache is stale
-        let current_is_newer = is_newer_version(current_version, cached_latest);
-        assert!(current_is_newer, "0.5.0 should be newer than 0.4.5");
-
-        // Same version means cache is valid
-        let same_version = is_newer_version("0.4.5", "0.4.5");
-        assert!(
-            !same_version,
-            "same version should not trigger invalidation"
+    /// A fresh cache from the other channel, or an empty stable one, must not answer the
+    /// check. An empty nightly cache does, so polls do not refetch while no nightly exists.
+    #[tokio::test]
+    async fn check_for_update_refetches_over_a_cache_from_the_other_channel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let releases = serde_json::json!([
+            {
+                "tag_name": "nightly-20261109",
+                "name": "Agent of Empires v1.22.2-nightly.20261109",
+                "prerelease": true,
+            },
+            { "tag_name": "v1.22.1", "name": "Agent of Empires v1.22.1" },
+        ]);
+        let app = axum::Router::new().route(
+            "/repos/agent-of-empires/agent-of-empires/releases",
+            axum::routing::get(move || std::future::ready(axum::Json(releases.clone()))),
         );
+        tokio::spawn(async move { axum::serve(listener, app).await });
 
-        // Older current version (downgrade) should not invalidate
-        let downgrade = is_newer_version("0.4.0", "0.4.5");
-        assert!(!downgrade, "downgrade should not trigger invalidation");
+        for (current, cached_latest, cached_nightly, expected) in [
+            ("1.22.0", "1.22.3-nightly.20261201", true, "1.22.1"),
+            ("1.22.0", "", false, "1.22.1"),
+            (
+                "1.22.2-nightly.20261101",
+                "9.9.9",
+                false,
+                "1.22.2-nightly.20261109",
+            ),
+            ("1.22.2-nightly.20261101", "", true, ""),
+        ] {
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = crate::session::test_support::EnvGuard::set(&[
+                ("HOME", home.path().as_os_str()),
+                ("XDG_CONFIG_HOME", home.path().as_os_str()),
+                ("AOE_UPDATE_API_BASE", std::ffi::OsStr::new(&base)),
+            ]);
+            save_cache(&UpdateCache {
+                checked_at: crate::time::Timestamp::now(),
+                latest_version: cached_latest.to_string(),
+                releases: vec![],
+                nightly: cached_nightly,
+            })
+            .unwrap();
+
+            let info = check_for_update(current, false).await.unwrap();
+            assert_eq!(info.latest_version, expected, "{current}");
+        }
+    }
+
+    #[test]
+    fn each_channel_only_sees_its_own_releases() {
+        let gh =
+            |tag: &str, name: &str, prerelease: bool, draft: bool| crate::github::GitHubRelease {
+                tag_name: tag.to_string(),
+                name: Some(name.to_string()),
+                body: None,
+                published_at: None,
+                draft,
+                prerelease,
+                assets: vec![],
+            };
+        let releases = || {
+            vec![
+                gh(
+                    "nightly-20261109",
+                    "Agent of Empires v1.22.2-nightly.20261109",
+                    true,
+                    false,
+                ),
+                gh("v1.22.1", "Agent of Empires v1.22.1", false, false),
+                gh(
+                    "nightly-20261108",
+                    "Agent of Empires v1.22.2-nightly.20261108",
+                    true,
+                    false,
+                ),
+                gh("v1.23.0-rc.1", "rc", true, false),
+                gh("nightly-20261110", "renamed by hand", true, false),
+                gh("v1.23.0", "draft", false, true),
+            ]
+        };
+        for (current, expected) in [
+            ("1.22.0", &["1.22.1"][..]),
+            (
+                "1.22.2-nightly.20261107",
+                &["1.22.2-nightly.20261109", "1.22.2-nightly.20261108"][..],
+            ),
+        ] {
+            let versions: Vec<String> = channel_releases(releases(), is_nightly(current))
+                .into_iter()
+                .map(|r| r.version)
+                .collect();
+            assert_eq!(versions, expected, "{current}");
+        }
+    }
+
+    #[test]
+    fn release_tag_for_accepts_tags_and_every_printed_version_form() {
+        for (input, tag) in [
+            ("nightly-20261108", "nightly-20261108"),
+            ("1.22.2-nightly.20261108", "nightly-20261108"),
+            ("v1.22.2-nightly.20261108", "nightly-20261108"),
+            ("v1.22.0", "v1.22.0"),
+            ("1.22.0", "v1.22.0"),
+        ] {
+            assert_eq!(release_tag_for(input), tag, "{input}");
+        }
+    }
+
+    #[test]
+    fn migration_warning_covers_nightly_entry_and_downgrades_only() {
+        for (current, target, warn) in [
+            ("1.22.1", "1.22.2-nightly.20261108", true),
+            ("1.22.2-nightly.20261109", "1.22.2-nightly.20261108", true),
+            ("1.22.2-nightly.20261109", "1.22.1", true),
+            ("1.22.1", "1.22.0", true),
+            ("1.22.2-nightly.20261108", "1.22.2-nightly.20261109", false),
+            ("1.22.2-nightly.20261108", "1.22.2", false),
+            ("1.22.1", "1.23.0", false),
+        ] {
+            assert_eq!(
+                needs_migration_warning(current, target),
+                warn,
+                "{current} -> {target}"
+            );
+        }
     }
 
     fn make_release(version: &str) -> ReleaseInfo {
@@ -415,113 +689,84 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_releases_returns_all_when_no_filter() {
-        let releases = vec![
-            make_release("0.5.0"),
-            make_release("0.4.3"),
-            make_release("0.4.2"),
+    fn filter_releases_keeps_only_what_is_newer_than_from_version() {
+        let all = ["0.5.0", "0.4.3", "0.4.2", "0.4.1"];
+        // (available versions, from_version, versions the caller should see)
+        let cases: [(&[&str], Option<&str>, &[&str]); 6] = [
+            (&all[..3], None, &["0.5.0", "0.4.3", "0.4.2"]),
+            (&all, Some("0.4.3"), &["0.5.0"]),
+            (&all[..2], Some("0.5.0"), &[]),
+            (&all[..2], Some("0.3.0"), &["0.5.0", "0.4.3"]),
+            (&[], Some("0.4.3"), &[]),
+            (&[], None, &[]),
         ];
-
-        let filtered = filter_releases(releases.clone(), None);
-
-        assert_eq!(filtered.len(), 3);
-        assert_eq!(filtered[0].version, "0.5.0");
-        assert_eq!(filtered[1].version, "0.4.3");
-        assert_eq!(filtered[2].version, "0.4.2");
+        for (available, from_version, expected) in cases {
+            let releases = available.iter().map(|v| make_release(v)).collect();
+            let versions: Vec<String> = filter_releases(releases, from_version)
+                .into_iter()
+                .map(|r| r.version)
+                .collect();
+            assert_eq!(versions, expected, "{available:?} from {from_version:?}");
+        }
     }
 
     #[test]
-    fn test_filter_releases_stops_at_from_version() {
-        let releases = vec![
-            make_release("0.5.0"),
-            make_release("0.4.3"),
-            make_release("0.4.2"),
-            make_release("0.4.1"),
-        ];
-
-        let filtered = filter_releases(releases, Some("0.4.3"));
-
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].version, "0.5.0");
-    }
-
-    #[test]
-    fn test_filter_releases_returns_empty_when_from_version_is_latest() {
-        let releases = vec![make_release("0.5.0"), make_release("0.4.3")];
-
-        let filtered = filter_releases(releases, Some("0.5.0"));
-
-        assert!(filtered.is_empty());
-    }
-
-    #[test]
-    fn test_filter_releases_returns_all_when_from_version_not_found() {
-        let releases = vec![make_release("0.5.0"), make_release("0.4.3")];
-
-        let filtered = filter_releases(releases.clone(), Some("0.3.0"));
-
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn test_classify_update_status_buckets_by_semver_distance() {
+    fn classify_update_status_and_releases_behind() {
         use UpdateStatus::*;
-        // No cache / empty / unparsable latest => Unknown, never Current.
         assert_eq!(classify_update_status("1.2.3", None), Unknown);
         assert_eq!(classify_update_status("1.2.3", Some("")), Unknown);
         assert_eq!(classify_update_status("1.2.3", Some("   ")), Unknown);
         assert_eq!(classify_update_status("1.2.3", Some("garbage")), Unknown);
-        // Latest not newer => Current.
+        assert_eq!(classify_update_status("garbage", Some("1.3.0")), Unknown);
         assert_eq!(classify_update_status("1.2.3", Some("1.2.3")), Current);
         assert_eq!(classify_update_status("1.2.3", Some("1.2.0")), Current);
-        // Distance buckets.
         assert_eq!(classify_update_status("1.2.3", Some("1.2.4")), PatchBehind);
         assert_eq!(classify_update_status("1.2.3", Some("1.3.0")), MinorBehind);
         assert_eq!(classify_update_status("1.2.3", Some("2.0.0")), MajorBehind);
-    }
+        assert_eq!(
+            classify_update_status("1.2.3", Some("1.2.4-nightly.20261108")),
+            PatchBehind
+        );
 
-    #[test]
-    fn test_classify_releases_behind_counts_cached_releases() {
-        use ReleasesBehind::*;
-        let releases = vec![
+        let releases = [
             make_release("1.3.0"),
             make_release("1.2.5"),
             make_release("1.2.3"),
             make_release("1.2.0"),
         ];
-        // No cache => Unknown.
-        assert_eq!(classify_releases_behind("1.2.3", None, &[]), Unknown);
-        // Latest not newer => Current.
-        assert_eq!(
-            classify_releases_behind("1.3.0", Some("1.3.0"), &releases),
-            Current
-        );
-        // Two cached releases newer than 1.2.3 (1.3.0, 1.2.5) => SeveralBehind.
-        assert_eq!(
-            classify_releases_behind("1.2.3", Some("1.3.0"), &releases),
-            SeveralBehind
-        );
-        // Exactly one newer => OneBehind.
-        assert_eq!(
-            classify_releases_behind("1.2.5", Some("1.3.0"), &releases),
-            OneBehind
-        );
-        // Thin/fallback cache: latest newer but list does not enumerate it =>
-        // conservative OneBehind, not overstated.
-        assert_eq!(
-            classify_releases_behind("1.2.3", Some("9.9.9"), &[]),
-            OneBehind
-        );
-    }
-
-    #[test]
-    fn test_filter_releases_handles_empty_list() {
-        let releases: Vec<ReleaseInfo> = vec![];
-
-        let filtered = filter_releases(releases.clone(), Some("0.4.3"));
-        assert!(filtered.is_empty());
-
-        let filtered = filter_releases(releases, None);
-        assert!(filtered.is_empty());
+        for (current, latest, cached, expected) in [
+            ("1.2.3", None, &[][..], ReleasesBehind::Unknown),
+            (
+                "1.3.0",
+                Some("1.3.0"),
+                &releases[..],
+                ReleasesBehind::Current,
+            ),
+            (
+                "1.2.3",
+                Some("1.3.0"),
+                &releases[..],
+                ReleasesBehind::SeveralBehind,
+            ),
+            (
+                "1.2.5",
+                Some("1.3.0"),
+                &releases[..],
+                ReleasesBehind::OneBehind,
+            ),
+            ("1.2.3", Some("9.9.9"), &[][..], ReleasesBehind::OneBehind),
+            (
+                "garbage",
+                Some("1.3.0"),
+                &releases[..],
+                ReleasesBehind::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                classify_releases_behind(current, latest, cached),
+                expected,
+                "{current} -> {latest:?}"
+            );
+        }
     }
 }

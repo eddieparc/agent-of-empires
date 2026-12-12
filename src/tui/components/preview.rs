@@ -20,14 +20,18 @@ use crate::tui::styles::Theme;
 /// frame. See `PreviewCache::ensure_parsed` for the parse-and-cache
 /// contract.
 pub struct CachedPreview<'a> {
-    /// `None` means the source `content` was empty (no pane bytes
-    /// yet, or just cleared); callers render their own placeholder.
+    /// `None` means the source `content` was empty.
     pub text: Option<&'a Text<'static>>,
+    /// No frame has landed for the displayed session yet, so an empty
+    /// `text` says nothing about its pane: paint nothing rather than the
+    /// "No output available" hint, which would blink while a just-selected
+    /// session fills.
+    pub pending: bool,
 }
 
 impl<'a> CachedPreview<'a> {
-    pub fn from_text(text: Option<&'a Text<'static>>) -> Self {
-        Self { text }
+    pub fn new(text: Option<&'a Text<'static>>, pending: bool) -> Self {
+        Self { text, pending }
     }
 }
 
@@ -35,9 +39,9 @@ impl<'a> CachedPreview<'a> {
 /// optional sandbox line, optional worktree block) for `instance`.
 ///
 /// Exposed at the module level so callers outside `Preview::render_with_cache`
-/// can compute the same split. In particular, the live-send sync resize
-/// in `HomeView::finalize_live_send_resize` needs to size the tmux pane
-/// to the OUTPUT portion, not the full inner. The output portion is
+/// can compute the same split. In particular, render queues the live-send
+/// worker to size the tmux pane to the OUTPUT portion, not the full inner. The
+/// output portion is
 /// `inner.height - agent_info_height(inst) - 1`: subtract the info
 /// header, then subtract one more row for the inner ` Output ` banner
 /// that `render_output_cached` draws on top of the output sub-rect (a
@@ -154,17 +158,18 @@ impl Preview {
         frame: &mut Frame,
         area: Rect,
         instance: &Instance,
-        terminal_running: bool,
+        terminal_presence: crate::session::PanePresence,
         cached_output: CachedPreview<'_>,
         scroll_offset: u16,
         theme: &Theme,
         compact: bool,
         show_info: bool,
+        activate_key: &str,
     ) {
+        use crate::session::PanePresence;
         // One source of truth for the header / banner / output split. Compact
         // viewports and the hidden-header toggle both collapse to "output owns
-        // the whole area" inside `PreviewLayout::compute`, symmetric with the
-        // Structured view's `render_with_cache`.
+        // the whole area" inside `PreviewLayout::compute`.
         let layout =
             PreviewLayout::compute(area, compact, show_info, terminal_info_height(instance));
 
@@ -185,12 +190,13 @@ impl Preview {
                 Line::from(vec![
                     Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
                     Span::styled(
-                        if terminal_running {
-                            "Running"
-                        } else {
-                            "Not started"
+                        match terminal_presence {
+                            PanePresence::Alive => "Running",
+                            PanePresence::Dead => "Exited",
+                            PanePresence::Absent => "Not started",
+                            PanePresence::Unknown => "Unknown",
                         },
-                        Style::default().fg(if terminal_running {
+                        Style::default().fg(if terminal_presence == PanePresence::Alive {
                             theme.terminal_active
                         } else {
                             theme.dimmed
@@ -212,10 +218,8 @@ impl Preview {
         // `output.height` is the authoritative visible-row count; no separate
         // banner subtraction (that lives entirely in `PreviewLayout::compute`).
         let visible_height = layout.output.height as usize;
-        // Use the pre-parsed cache when the terminal is up; suppress
-        // it otherwise so the "press Enter to start terminal" hint
-        // can take the inner area instead of a stale capture.
-        let parsed_output = if terminal_running {
+        // Preserve captured output for exited or temporarily unobservable panes.
+        let parsed_output = if terminal_presence != PanePresence::Absent {
             cached_output.text
         } else {
             None
@@ -223,9 +227,8 @@ impl Preview {
         let line_count = parsed_output.map_or(0, |t| t.lines.len());
 
         // The inner ` Terminal Output ` banner is present exactly when the info
-        // section is (see `PreviewLayout`): with it hidden the outer block title
-        // already names the view and the scroll indicator is hoisted there by
-        // the caller, so the body claims the freed row.
+        // section is: with it hidden the outer block title already names the
+        // view, so the body claims the freed row.
         if let Some(banner) = layout.banner {
             let mut block = Block::default()
                 .borders(Borders::TOP)
@@ -245,29 +248,34 @@ impl Preview {
         }
 
         let inner = layout.output;
-        if !terminal_running {
-            let hint = Paragraph::new("Press Enter to start terminal")
-                .style(Style::default().fg(theme.dimmed))
-                .alignment(Alignment::Center);
+        if terminal_presence == PanePresence::Absent {
+            let hint = Paragraph::new(if activate_key.is_empty() {
+                "Terminal not started".to_string()
+            } else {
+                format!("Press {activate_key} to start terminal")
+            })
+            .style(Style::default().fg(theme.dimmed))
+            .alignment(Alignment::Center);
             frame.render_widget(hint, inner);
         } else if let Some(output_text) = parsed_output {
-            let paragraph_scroll = compute_scroll(line_count, visible_height, scroll_offset);
-
-            // ratatui's `Paragraph::new` takes ownership of the
-            // `Text`, so we clone the cached parse here. The clone
-            // walks the parsed `Vec<Line<'static>>` (one allocation
-            // per Span's `Cow`) but is still much cheaper than
-            // re-running `ansi-to-tui` on the raw pane bytes, which
-            // is what this whole caching dance avoids.
-            let paragraph = Paragraph::new(output_text.clone())
-                .style(Style::default().fg(theme.text))
-                .scroll((paragraph_scroll, 0));
-
-            frame.render_widget(paragraph, inner);
-        } else {
-            let hint = Paragraph::new("No output available")
-                .style(Style::default().fg(theme.dimmed))
-                .alignment(Alignment::Center);
+            render_scrolled_output(
+                frame,
+                inner,
+                output_text,
+                line_count,
+                visible_height,
+                scroll_offset,
+                Style::default().fg(theme.text),
+            );
+        } else if !cached_output.pending {
+            let hint = Paragraph::new(match terminal_presence {
+                PanePresence::Unknown => "Terminal status unavailable".to_string(),
+                PanePresence::Dead if activate_key.is_empty() => "Terminal exited".to_string(),
+                PanePresence::Dead => format!("Terminal exited; press {activate_key} to restart"),
+                _ => "No output available".to_string(),
+            })
+            .style(Style::default().fg(theme.dimmed))
+            .alignment(Alignment::Center);
             frame.render_widget(hint, inner);
         }
     }
@@ -285,9 +293,7 @@ impl Preview {
         show_info: bool,
     ) {
         // One source of truth for the split. With the header hidden or the
-        // viewport compact, `PreviewLayout::compute` returns `info: None` /
-        // `banner: None` and the output claims the whole pane (the outer block
-        // already says "Preview", so an inner banner would be redundant chrome).
+        // viewport compact the output claims the whole pane.
         let layout = PreviewLayout::compute(area, compact, show_info, agent_info_height(instance));
         if let Some(info_area) = layout.info {
             Self::render_info(frame, info_area, instance, theme, idle_decay_window);
@@ -303,7 +309,7 @@ impl Preview {
         );
     }
 
-    fn render_info(
+    pub(crate) fn render_info(
         frame: &mut Frame,
         area: Rect,
         instance: &Instance,
@@ -339,22 +345,32 @@ impl Preview {
             ]),
             Line::from(vec![
                 Span::styled("Status:  ", Style::default().fg(theme.dimmed)),
-                Span::styled(
-                    format!("{:?}", instance.status),
-                    Style::default().fg(match instance.status {
-                        crate::session::Status::Running => theme.running,
-                        crate::session::Status::Waiting => theme.waiting,
-                        crate::session::Status::Idle => {
-                            theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
-                        }
-                        crate::session::Status::Unknown => theme.waiting,
-                        crate::session::Status::Stopped => theme.dimmed,
-                        crate::session::Status::Error => theme.error,
-                        crate::session::Status::Starting => theme.dimmed,
-                        crate::session::Status::Deleting => theme.waiting,
-                        crate::session::Status::Creating => theme.accent,
-                    }),
-                ),
+                {
+                    // A dormant (idle-reaped, resumable) structured worker
+                    // reads "Dormant" in dim amber, distinct from a deliberate
+                    // Stop or a live Idle. See #2250.
+                    let (label, color) = if instance.is_shown_dormant() {
+                        ("Dormant".to_string(), theme.dormant())
+                    } else {
+                        (
+                            format!("{:?}", instance.status),
+                            match instance.status {
+                                crate::session::Status::Running => theme.running,
+                                crate::session::Status::Waiting => theme.waiting,
+                                crate::session::Status::Idle => {
+                                    theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
+                                }
+                                crate::session::Status::Unknown => theme.waiting,
+                                crate::session::Status::Stopped => theme.dimmed,
+                                crate::session::Status::Error => theme.error,
+                                crate::session::Status::Starting => theme.dimmed,
+                                crate::session::Status::Deleting => theme.waiting,
+                                crate::session::Status::Creating => theme.accent,
+                            },
+                        )
+                    };
+                    Span::styled(label, Style::default().fg(color))
+                },
             ]),
         ]);
 
@@ -408,9 +424,9 @@ impl Preview {
         scroll_offset: u16,
         theme: &Theme,
     ) {
-        // `output.height` is the visible-row count straight from `PreviewLayout`;
-        // there is no banner subtraction here (the banner, when present, sits in
-        // its own row above `output`).
+        // `output.height` is the visible-row count straight from
+        // `PreviewLayout`. The error path below returns early, so `parsed_output`
+        // is the caller's cached parse by the time the Paragraph uses it.
         let visible_height = output.height as usize;
         // The error path below returns early, so by the time we use
         // `parsed_output` for the output Paragraph the error case has
@@ -419,9 +435,8 @@ impl Preview {
         let parsed_output = cached_output.text;
         let line_count = parsed_output.map_or(0, |t| t.lines.len());
 
-        // The inner ` Output ` banner is drawn only when `PreviewLayout` gave us
-        // a banner row (info header shown, non-compact). The outer block already
-        // names the session when it's hidden, so the body claims the freed row.
+        // The inner ` Output ` banner is drawn only when `PreviewLayout` gave a
+        // banner row; otherwise the body claims the freed row.
         if let Some(banner) = banner {
             let mut block = Block::default()
                 .borders(Borders::TOP)
@@ -441,7 +456,7 @@ impl Preview {
         }
         let inner = output;
 
-        if let Some(error) = &instance.last_error {
+        if let Some(error) = instance.last_error.as_deref() {
             let mut error_lines: Vec<Line> = vec![
                 Line::from(Span::styled(
                     "Error:",
@@ -461,23 +476,16 @@ impl Preview {
         }
 
         if let Some(output_text) = parsed_output {
-            let paragraph_scroll = compute_scroll(line_count, visible_height, scroll_offset);
-
-            // ratatui's `Paragraph::new` takes ownership of the
-            // `Text`, so we clone the cached parse here. The clone
-            // walks the parsed `Vec<Line<'static>>` (one allocation
-            // per Span's Cow), which is a few-millisecond operation
-            // but well under the cost of re-running `ansi-to-tui` on
-            // the raw bytes; the latter is what this whole caching
-            // dance avoids. If a cheaper "render Paragraph by
-            // reference" path appears in a future ratatui release,
-            // we can revisit.
-            let paragraph = Paragraph::new(output_text.clone())
-                .style(Style::default().fg(theme.text))
-                .scroll((paragraph_scroll, 0));
-
-            frame.render_widget(paragraph, inner);
-        } else {
+            render_scrolled_output(
+                frame,
+                inner,
+                output_text,
+                line_count,
+                visible_height,
+                scroll_offset,
+                Style::default().fg(theme.text),
+            );
+        } else if !cached_output.pending {
             let hint = Paragraph::new("No output available")
                 .style(Style::default().fg(theme.dimmed))
                 .alignment(Alignment::Center);
@@ -516,6 +524,43 @@ pub(crate) fn compute_scroll(line_count: usize, visible_height: usize, user_offs
     bottom.saturating_sub(user_offset)
 }
 
+/// The half-open range of line indices `[top, end)` that a `visible_height`
+/// viewport shows at `scroll_offset` into a `line_count`-line snapshot. Pure so
+/// the slice math is unit-tested without a `Frame`.
+pub(crate) fn visible_line_range(
+    line_count: usize,
+    visible_height: usize,
+    scroll_offset: u16,
+) -> (usize, usize) {
+    let top = (compute_scroll(line_count, visible_height, scroll_offset) as usize).min(line_count);
+    let end = top.saturating_add(visible_height).min(line_count);
+    (top, end)
+}
+
+/// Render only the visible window of `text` into `area`.
+///
+/// `Paragraph::new(text).scroll((n, 0))` clones and lays out the WHOLE parsed
+/// `Text` every frame, so a deep frozen snapshot (the reading capture can run to
+/// thousands of lines) made a fast wheel flick stutter: each frame paid an
+/// O(total-lines) clone plus layout, and at a high event rate the renders
+/// couldn't keep up. Slicing to just the `visible_height` rows at the current
+/// offset first keeps every frame O(visible), so scroll cost is flat no matter
+/// how much scrollback is held. Rendered at scroll 0 because the slice already
+/// starts at the top visible row.
+fn render_scrolled_output(
+    frame: &mut Frame,
+    area: Rect,
+    text: &Text<'static>,
+    line_count: usize,
+    visible_height: usize,
+    scroll_offset: u16,
+    style: Style,
+) {
+    let (top, end) = visible_line_range(line_count, visible_height, scroll_offset);
+    let visible: Vec<Line<'static>> = text.lines[top..end].to_vec();
+    frame.render_widget(Paragraph::new(Text::from(visible)).style(style), area);
+}
+
 /// Render a tmux-style ` [offset/max] ` indicator when the user has scrolled
 /// back. Returns `None` while live-following or when the content fits in view.
 pub fn format_scroll_indicator(
@@ -534,7 +579,12 @@ pub fn format_scroll_indicator(
 /// Parse a captured ANSI string into a ratatui `Text`.
 ///
 /// Visible at the module level so `PreviewCache::ensure_parsed` can
-/// call it from `src/tui/home/mod.rs` to drive the cache.
+/// call it from `src/tui/home/preview.rs` to drive the cache.
+///
+/// OSC 8 is stripped rather than carried: `ansi-to-tui` drops the visible text
+/// around an ST-terminated OSC (#1181), and a ratatui cell has no attribute to
+/// hold a hyperlink target anyway. The targets are kept beside the text in
+/// `PreviewCache::links` and re-anchored by `crate::tui::links`.
 pub fn parse_output_text(content: &str) -> Text<'static> {
     let cleaned = crate::tmux::utils::strip_osc_st(content);
     cleaned.into_text().unwrap_or_else(|_| Text::from(cleaned))
@@ -547,20 +597,12 @@ fn shorten_path(path: &str) -> String {
         if let (Ok(canonical_path), Ok(canonical_home)) =
             (path_buf.canonicalize(), home.canonicalize())
         {
-            let path_str = canonical_path.to_string_lossy();
-            if let Some(home_str) = canonical_home.to_str() {
-                if let Some(stripped) = path_str.strip_prefix(home_str) {
-                    return format!("~{}", stripped);
-                }
-            }
-            return path_str.into_owned();
+            return crate::util::collapse_home(
+                &canonical_path.to_string_lossy(),
+                &canonical_home.to_string_lossy(),
+            );
         }
-
-        if let Some(home_str) = home.to_str() {
-            if let Some(stripped) = path.strip_prefix(home_str) {
-                return format!("~{}", stripped);
-            }
-        }
+        return crate::util::collapse_home(path, &home.to_string_lossy());
     }
     path.to_string()
 }
@@ -569,39 +611,37 @@ fn shorten_path(path: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Pins `$HOME` so the read inside `shorten_path` cannot see a value another
+    /// test set. `isolate_home` holds the process-global env lock for the guard's
+    /// lifetime and restores `$HOME` on Drop, before the tempdir is deleted.
     #[test]
-    fn test_shorten_path_with_home() {
-        if let Some(home) = dirs::home_dir() {
-            if let Some(home_str) = home.to_str() {
-                let path = format!("{}/projects/myapp", home_str);
-                let shortened = shorten_path(&path);
-                assert_eq!(shortened, "~/projects/myapp");
-            }
+    #[serial_test::serial]
+    fn shorten_path_abbreviates_home() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let home_str = home.path().to_str().expect("utf-8 temp home");
+
+        for (case, path, expect) in [
+            (
+                "a path under home",
+                format!("{home_str}/projects/myapp"),
+                "~/projects/myapp",
+            ),
+            ("home itself", home_str.to_string(), "~"),
+            // A sibling whose name merely starts with the home path.
+            (
+                "a similar prefix",
+                format!("{home_str}extra/not/home"),
+                &*format!("{home_str}extra/not/home"),
+            ),
+            (
+                "a trailing slash",
+                format!("{home_str}/projects/"),
+                "~/projects/",
+            ),
+        ] {
+            assert_eq!(shorten_path(&path), expect, "{case}");
         }
-    }
-
-    #[test]
-    fn test_shorten_path_without_home_prefix() {
-        let path = "/tmp/some/path";
-        let shortened = shorten_path(path);
-        assert_eq!(shortened, "/tmp/some/path");
-    }
-
-    #[test]
-    fn test_shorten_path_exact_home() {
-        if let Some(home) = dirs::home_dir() {
-            if let Some(home_str) = home.to_str() {
-                let shortened = shorten_path(home_str);
-                assert_eq!(shortened, "~");
-            }
-        }
-    }
-
-    #[test]
-    fn test_shorten_path_relative() {
-        let path = "relative/path";
-        let shortened = shorten_path(path);
-        assert_eq!(shortened, "relative/path");
     }
 
     #[test]
@@ -611,31 +651,8 @@ mod tests {
         assert_eq!(shortened, "");
     }
 
-    #[test]
-    fn test_shorten_path_similar_prefix_not_home() {
-        if let Some(home) = dirs::home_dir() {
-            if let Some(home_str) = home.to_str() {
-                let path = format!("{}extra/not/home", home_str);
-                let shortened = shorten_path(&path);
-                assert_eq!(shortened, format!("~extra/not/home"));
-            }
-        }
-    }
-
-    #[test]
-    fn test_shorten_path_preserves_trailing_slash() {
-        if let Some(home) = dirs::home_dir() {
-            if let Some(home_str) = home.to_str() {
-                let path = format!("{}/projects/", home_str);
-                let shortened = shorten_path(&path);
-                assert_eq!(shortened, "~/projects/");
-            }
-        }
-    }
-
-    // Single source of truth for the preview split. These pin down the row
-    // arithmetic that #1521 / #1570 / #1604 each got wrong in a different
-    // derivation; now there is only one.
+    // Single source of truth for the preview split, pinning the row arithmetic
+    // that #1521 / #1570 / #1604 each got wrong in a different derivation.
     fn rect(x: u16, y: u16, w: u16, h: u16) -> Rect {
         Rect {
             x,
@@ -683,9 +700,7 @@ mod tests {
     }
 
     // End to end: a captured screen exactly as tall as the banner-less output,
-    // live-following (offset 0). The scroll must be 0 so the top row (a fresh
-    // shell's cursor) stays on screen. This is the #1604 "first row hidden"
-    // regression, now expressed against the single layout source.
+    // live-following. Scroll must be 0 so the top row stays on screen (#1604).
     #[test]
     fn full_height_capture_does_not_scroll_when_banner_hidden() {
         let area = rect(0, 0, 80, 40);
@@ -717,6 +732,18 @@ mod tests {
     }
 
     #[test]
+    fn visible_line_range_slices_only_the_viewport() {
+        // Content fits: the whole snapshot is the window.
+        assert_eq!(visible_line_range(5, 10, 0), (0, 5));
+        // Live edge (offset 0): the last `visible_height` lines.
+        assert_eq!(visible_line_range(100, 20, 0), (80, 100));
+        // Walked back 15: window slides up by 15, still 20 rows tall.
+        assert_eq!(visible_line_range(100, 20, 15), (65, 85));
+        // Saturated past the top: pinned to the first 20 rows, never negative.
+        assert_eq!(visible_line_range(100, 20, 500), (0, 20));
+    }
+
+    #[test]
     fn scroll_indicator_hidden_when_live() {
         assert_eq!(format_scroll_indicator(100, 20, 0), None);
     }
@@ -742,28 +769,27 @@ mod tests {
         );
     }
 
-    // `agent_info_height` drives both the preview layout split in
-    // `render_with_cache` and the live-send sync resize in
-    // `HomeView::finalize_live_send_resize`. A one-row drift here brings
-    // the shifted-preview bug right back, so each branch of the formula
-    // gets a dedicated case.
+    // `agent_info_height` drives both the preview layout split and the live-send
+    // worker geometry, so each branch of the formula gets a case: a one-row drift
+    // brings the shifted-preview bug back.
     mod agent_info_height {
         use super::super::agent_info_height;
         use crate::session::{Instance, SandboxInfo, WorktreeInfo};
-        use chrono::Utc;
+        use crate::time::Timestamp;
 
         fn worktree(base_branch: Option<&str>) -> WorktreeInfo {
             WorktreeInfo {
                 branch: "feature/x".into(),
                 main_repo_path: "/repo".into(),
                 managed_by_aoe: true,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 base_branch: base_branch.map(str::to_string),
             }
         }
 
         fn enabled_sandbox() -> SandboxInfo {
             SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "img".into(),
@@ -771,6 +797,9 @@ mod tests {
                 extra_env: None,
                 custom_instruction: None,
                 before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
             }
         }
 
@@ -819,17 +848,16 @@ mod tests {
         }
     }
 
-    // Terminal-view counterpart of `agent_info_height`. Same drift-guard
-    // motivation: the live-send sync resize against a terminal target
-    // sizes the tmux pane to `inner - terminal_info_height - 1`. A wrong
-    // formula here brings the shifted-preview bug back in Terminal view.
+    // Terminal-view counterpart of `agent_info_height`, guarding the same drift:
+    // the live-send resize sizes the pane to `inner - terminal_info_height - 1`.
     mod terminal_info_height {
         use super::super::terminal_info_height;
         use crate::session::{Instance, SandboxInfo, WorktreeInfo};
-        use chrono::Utc;
+        use crate::time::Timestamp;
 
         fn enabled_sandbox() -> SandboxInfo {
             SandboxInfo {
+                provider: None,
                 enabled: true,
                 container_id: None,
                 image: "img".into(),
@@ -837,6 +865,9 @@ mod tests {
                 extra_env: None,
                 custom_instruction: None,
                 before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
             }
         }
 
@@ -871,10 +902,89 @@ mod tests {
                 branch: "feature/x".into(),
                 main_repo_path: "/repo".into(),
                 managed_by_aoe: true,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 base_branch: Some("main".into()),
             });
             assert_eq!(terminal_info_height(&inst), 3);
+        }
+    }
+
+    /// Rows of a rendered terminal preview, for the hint assertions below.
+    fn terminal_preview_rows(
+        presence: crate::session::PanePresence,
+        pending: bool,
+        activate_key: &str,
+    ) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let theme = crate::tui::styles::load_theme("empire");
+        let instance = Instance::new("pane", "/tmp/pane");
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                Preview::render_terminal_preview(
+                    frame,
+                    frame.area(),
+                    &instance,
+                    presence,
+                    CachedPreview::new(None, pending),
+                    0,
+                    &theme,
+                    false,
+                    false,
+                    activate_key,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_preview_hint_waits_for_the_first_frame() {
+        let hint = |pending| {
+            terminal_preview_rows(crate::session::PanePresence::Alive, pending, "Enter")
+                .iter()
+                .any(|row| row.contains("No output available"))
+        };
+        assert!(
+            hint(false),
+            "an empty frame for the displayed session paints the hint"
+        );
+        assert!(
+            !hint(true),
+            "no frame yet for the displayed session paints nothing"
+        );
+    }
+
+    /// Absent and exited panes name the effective activation key, or drop the prompt when
+    /// activation is unbound.
+    #[test]
+    fn pane_hints_name_the_activation_key() {
+        use crate::session::PanePresence::{Absent, Dead};
+        let cases = [
+            (Absent, "Enter", "Press Enter to start terminal"),
+            (Absent, "Ctrl+Enter", "Press Ctrl+Enter to start terminal"),
+            (Absent, "", "Terminal not started"),
+            (
+                Dead,
+                "Ctrl+Enter",
+                "Terminal exited; press Ctrl+Enter to restart",
+            ),
+            (Dead, "", "Terminal exited"),
+        ];
+        for (presence, key, want) in cases {
+            let rows = terminal_preview_rows(presence, false, key);
+            assert!(
+                rows.iter().any(|row| row.trim() == want),
+                "{presence:?} {key:?}: {rows:?}"
+            );
         }
     }
 }

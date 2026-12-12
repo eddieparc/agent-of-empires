@@ -1,11 +1,12 @@
 import { useWebSettings } from "../hooks/useWebSettings";
+import { CARD, CAPTION } from "../lib/surfaces";
 import {
   MAX_PERSISTENT_TERMINALS,
   MIN_PERSISTENT_TERMINALS,
   normalizePersistentTerminalLimit,
 } from "../lib/persistentTerminals";
-
-const FONT_SIZES = Array.from({ length: 23 }, (_, i) => i + 6); // 6..28
+import { FontSizeControl } from "./settings/FontSizeControl";
+import { MobileKeysSettings } from "./settings/MobileKeysSettings";
 
 export function TerminalSettings() {
   const { settings, update } = useWebSettings();
@@ -13,74 +14,30 @@ export function TerminalSettings() {
 
   return (
     <div>
-      <h3 className="font-mono text-sm uppercase tracking-widest text-text-muted mb-4">Terminal</h3>
+      <h3 className={CAPTION}>This browser</h3>
 
-      <div className="space-y-4">
-        <div>
-          <label className="block text-[13px] text-text-secondary mb-2">Mobile font size</label>
-          <div className="flex items-center gap-3">
-            <input
-              type="range"
-              min={6}
-              max={28}
-              step={1}
-              value={settings.mobileFontSize}
-              onChange={(e) => update({ mobileFontSize: Number(e.target.value) })}
-              className="flex-1 accent-brand-600 h-1.5"
-            />
-            <select
-              value={settings.mobileFontSize}
-              onChange={(e) => update({ mobileFontSize: Number(e.target.value) })}
-              className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-16 text-center"
-            >
-              {FONT_SIZES.map((s) => (
-                <option key={s} value={s}>
-                  {s}px
-                </option>
-              ))}
-            </select>
-          </div>
-          <p className="text-[11px] text-text-muted mt-1">
-            Font size for web terminal sessions on mobile devices, including tmux-backed sessions. Pinch the terminal
-            with two fingers to zoom; the new size is saved here.
-          </p>
-        </div>
+      <div className={`${CARD} py-4 space-y-4`}>
+        <FontSizeControl
+          label="Mobile font size"
+          testIdPrefix="terminal-mobile-font-size"
+          value={settings.mobileFontSize}
+          onChange={(value) => update({ mobileFontSize: value })}
+          description="Font size for web terminal sessions on mobile devices, including tmux-backed sessions. Pinch the terminal with two fingers to zoom; the new size is saved here."
+        />
 
-        <div>
-          <label className="block text-[13px] text-text-secondary mb-2">Desktop font size</label>
-          <div className="flex items-center gap-3">
-            <input
-              type="range"
-              min={6}
-              max={28}
-              step={1}
-              value={settings.desktopFontSize}
-              onChange={(e) => update({ desktopFontSize: Number(e.target.value) })}
-              className="flex-1 accent-brand-600 h-1.5"
-            />
-            <select
-              value={settings.desktopFontSize}
-              onChange={(e) => update({ desktopFontSize: Number(e.target.value) })}
-              className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-16 text-center"
-            >
-              {FONT_SIZES.map((s) => (
-                <option key={s} value={s}>
-                  {s}px
-                </option>
-              ))}
-            </select>
-          </div>
-          <p className="text-[11px] text-text-muted mt-1">
-            Font size for web terminal sessions on desktop, including tmux-backed sessions. Hold Ctrl and scroll over
-            the terminal (or pinch on a trackpad) to zoom; the new size is saved here.
-          </p>
-        </div>
+        <FontSizeControl
+          label="Desktop font size"
+          testIdPrefix="terminal-desktop-font-size"
+          value={settings.desktopFontSize}
+          onChange={(value) => update({ desktopFontSize: value })}
+          description="Font size for web terminal sessions on desktop, including tmux-backed sessions. Hold Ctrl and scroll over the terminal (or pinch on a trackpad) to zoom; the new size is saved here."
+        />
 
         <div>
           <label className="flex items-center justify-between gap-3 cursor-pointer">
             <div>
-              <div className="text-[13px] text-text-secondary">Auto-open keyboard on mobile</div>
-              <p className="text-[11px] text-text-muted mt-1">
+              <div className="text-[13px] md:text-body text-text-secondary">Auto-open keyboard on mobile</div>
+              <p className="text-[11px] md:text-meta text-text-muted mt-1">
                 Open the soft keyboard when you select a session. Turn off for monitoring-first workflows.
               </p>
             </div>
@@ -97,10 +54,11 @@ export function TerminalSettings() {
           <div className="space-y-3">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div>
-                <div className="text-[13px] text-text-secondary">
-                  Keep terminals alive <span className="font-mono text-[11px] text-text-muted">(Beta)</span>
+                <div className="text-[13px] md:text-body text-text-secondary">
+                  Keep terminals alive{" "}
+                  <span className="font-mono text-[11px] md:text-meta text-text-muted">(Beta)</span>
                 </div>
-                <p className="text-[11px] text-text-muted mt-1">
+                <p className="text-[11px] md:text-meta text-text-muted mt-1">
                   Keep recently viewed web terminals mounted for faster switching across many sessions. Uses more
                   browser memory and keeps extra terminal connections open.
                 </p>
@@ -115,7 +73,9 @@ export function TerminalSettings() {
 
             {settings.persistentTerminals && (
               <div>
-                <label className="block text-[13px] text-text-secondary mb-2">Terminal keep-alive limit</label>
+                <label className="block text-[13px] md:text-body text-text-secondary mb-2">
+                  Terminal keep-alive limit
+                </label>
                 <div className="flex items-center gap-3">
                   <input
                     type="range"
@@ -144,7 +104,7 @@ export function TerminalSettings() {
                     className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-16 text-center"
                   />
                 </div>
-                <p className="text-[11px] text-text-muted mt-1">
+                <p className="text-[11px] md:text-meta text-text-muted mt-1">
                   Higher limits improve switching across large workspaces but keep more total terminal renderers,
                   sockets, and tmux attachments alive.
                 </p>
@@ -152,6 +112,24 @@ export function TerminalSettings() {
             )}
           </div>
         </div>
+
+        <label className="flex items-center justify-between gap-3 cursor-pointer">
+          <div>
+            <div className="text-[13px] md:text-body text-text-secondary">Scrollbar for full-screen apps</div>
+            <p className="text-[11px] md:text-meta text-text-muted mt-1">
+              Show scroll arrows and a drag handle beside agents that use the whole screen and take mouse input. Uses a
+              few terminal columns; hidden on touch devices.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.showForwardScrollbar}
+            onChange={(e) => update({ showForwardScrollbar: e.target.checked })}
+            className="accent-brand-600 w-4 h-4 shrink-0"
+          />
+        </label>
+
+        <MobileKeysSettings />
       </div>
     </div>
   );

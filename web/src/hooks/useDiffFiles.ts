@@ -1,77 +1,91 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getSessionDiffFiles, reportTelemetrySeen } from "../lib/api";
+import type { DiffScope } from "../lib/diffScope";
 import type { RepoBase, RichDiffFile } from "../lib/types";
+import { useLatestRef } from "./useLatestRef";
 
 const POLL_INTERVAL = 10_000;
+const DEFAULT_BASES: RepoBase[] = [{ base_branch: "main", repo_path: "" }];
 
 interface UseDiffFilesResult {
   files: RichDiffFile[];
-  /** One entry per repo whose diff was computed. Single-repo sessions
-   *  get a one-element array; workspace sessions get one entry per
-   *  workspace member with each repo's default branch. See #1047. */
   perRepoBases: RepoBase[];
   warning: string | null;
   loading: boolean;
-  /** Monotonically increasing revision counter; bumps when the file list changes. */
+  /** Bumps on bases, warning or scope changes only. */
   revision: number;
   refresh: () => void;
+  /** The scope the shown files were computed for. */
+  scope: DiffScope;
 }
 
-export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDiffFilesResult {
+export function useDiffFiles(
+  sessionId: string | null,
+  enabled: boolean,
+  requestedScope: DiffScope = "branch",
+): UseDiffFilesResult {
   const [files, setFiles] = useState<RichDiffFile[]>([]);
-  const [perRepoBases, setPerRepoBases] = useState<RepoBase[]>([{ base_branch: "main" }]);
+  const [scope, setScope] = useState<DiffScope>(requestedScope);
+  const [perRepoBases, setPerRepoBases] = useState<RepoBase[]>(DEFAULT_BASES);
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const lastFingerprintRef = useRef("");
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lastFilesFingerprintRef = useRef("");
+  const lastMetaFingerprintRef = useRef("");
   const requestIdRef = useRef(0);
-  // Session the `diff_panel` usage signal last fired for, so opening the panel
-  // reports once per session rather than on every 10s poll tick or re-render.
+  const pendingRef = useRef(0);
+  const currentSessionIdRef = useRef(sessionId);
   const diffPanelSeenForRef = useRef<string | null>(null);
-  // Mirrors `enabled` so fetchFiles can read the current panel state without
-  // taking it as a dep (which would tear down and re-run the fetch effects).
-  const enabledRef = useRef(enabled);
+  const enabledRef = useLatestRef(enabled);
 
   const fetchFiles = useCallback(async () => {
     if (!sessionId) return;
-    const reqId = ++requestIdRef.current;
     const capturedSessionId = sessionId;
-    const resp = await getSessionDiffFiles(capturedSessionId);
-    // Drop stale responses: another fetch started, or session changed mid-flight
-    if (reqId !== requestIdRef.current || capturedSessionId !== sessionId) return;
+    if (capturedSessionId !== currentSessionIdRef.current) return;
+    const reqId = ++requestIdRef.current;
+    const shown = requestedScope;
+    pendingRef.current += 1;
+    let resp: Awaited<ReturnType<typeof getSessionDiffFiles>>;
+    try {
+      resp = await getSessionDiffFiles(capturedSessionId, shown);
+    } finally {
+      pendingRef.current -= 1;
+    }
+    if (reqId !== requestIdRef.current || capturedSessionId !== currentSessionIdRef.current) return;
     if (resp) {
-      const fingerprint = JSON.stringify(resp.files);
-      if (fingerprint !== lastFingerprintRef.current) {
-        lastFingerprintRef.current = fingerprint;
+      // Bases and warning can change with an identical file list (#3329). Only they bump
+      // `revision`: a list-only change is tracked per file by the consumer.
+      const filesFingerprint = JSON.stringify(resp.files);
+      const metaFingerprint = JSON.stringify({
+        per_repo_bases: resp.per_repo_bases,
+        warning: resp.warning ?? null,
+        scope: shown,
+      });
+      if (filesFingerprint !== lastFilesFingerprintRef.current || metaFingerprint !== lastMetaFingerprintRef.current) {
+        const metaChanged = metaFingerprint !== lastMetaFingerprintRef.current;
+        lastFilesFingerprintRef.current = filesFingerprint;
+        lastMetaFingerprintRef.current = metaFingerprint;
+        setScope(shown);
         setFiles(resp.files);
         setPerRepoBases(resp.per_repo_bases);
         setWarning(resp.warning ?? null);
-        setRevision((r) => r + 1);
+        if (metaChanged) setRevision((r) => r + 1);
       }
-      // The diff list loaded successfully: report diff_panel once per session.
-      // Gated on enabledRef so a background fetch fired on session change while
-      // the panel is closed does not count, and on the per-session ref so the
-      // 10s poll does not re-fire it.
       if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
         diffPanelSeenForRef.current = capturedSessionId;
         reportTelemetrySeen("diff_panel");
       }
     }
     setLoading(false);
-  }, [sessionId]);
+  }, [sessionId, enabledRef, requestedScope]);
 
-  // Keep enabledRef in sync with the latest panel state.
-  useEffect(() => {
-    enabledRef.current = enabled;
-  }, [enabled]);
-
-  // Reset state when sessionId changes (render-time, avoids effect-based setState)
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (sessionId !== trackedSessionId) {
     setTrackedSessionId(sessionId);
+    setFiles([]);
+    setPerRepoBases(DEFAULT_BASES);
+    setWarning(null);
     if (sessionId === null) {
-      setFiles([]);
       setLoading(false);
       setRevision(0);
     } else {
@@ -79,10 +93,15 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     }
   }
 
-  // Fetch on session change; invalidate any in-flight requests.
-  useEffect(() => {
+  // Layout phase: drop in-flight responses before they can land on the new session.
+  useLayoutEffect(() => {
+    currentSessionIdRef.current = sessionId;
     requestIdRef.current += 1;
-    lastFingerprintRef.current = "";
+    lastFilesFingerprintRef.current = "";
+    lastMetaFingerprintRef.current = "";
+  }, [sessionId]);
+
+  useEffect(() => {
     if (!sessionId) return;
     const timer = setTimeout(() => {
       void fetchFiles();
@@ -90,18 +109,21 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     return () => clearTimeout(timer);
   }, [sessionId, fetchFiles]);
 
-  // Poll when enabled
+  // Opening the panel fetches at once, so diff_panel reports now rather than on the next poll tick.
+  // A request already in flight reads `enabled` when it lands, so a second one would only supersede it.
+  const wasEnabledRef = useRef(enabled);
   useEffect(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    if (enabled && sessionId) {
-      intervalRef.current = setInterval(() => void fetchFiles(), POLL_INTERVAL);
-    }
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-    };
+    const opened = enabled && !wasEnabledRef.current;
+    wasEnabledRef.current = enabled;
+    // Reacts to the panel opening, which no handler in this hook observes.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (opened && sessionId && pendingRef.current === 0) void fetchFiles();
+  }, [enabled, sessionId, fetchFiles]);
+
+  useEffect(() => {
+    if (!enabled || !sessionId) return;
+    const id = setInterval(() => void fetchFiles(), POLL_INTERVAL);
+    return () => clearInterval(id);
   }, [enabled, sessionId, fetchFiles]);
 
   return {
@@ -111,5 +133,6 @@ export function useDiffFiles(sessionId: string | null, enabled: boolean): UseDif
     loading,
     revision,
     refresh: fetchFiles,
+    scope,
   };
 }

@@ -3,103 +3,232 @@
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use tui_input::Input;
+use unicode_width::UnicodeWidthChar;
 
-use rattles::presets::prelude as spinners;
-
-use super::{NewSessionDialog, FIELD_HELP, HELP_DIALOG_WIDTH};
+use super::{NewSessionDialog, FIELD_HELP, HELP_DIALOG_WIDTH, WT_WORKSPACE_FIELD};
 use crate::tui::components::{
     focused_input_spans, input_scroll, profile_cycler_spans, render_text_field,
-    render_text_field_with_ghost, render_tool_config_overlay, set_prefixed_input_cursor_position,
-    tool_config_suffix_spans, tool_cycler_spans, visible_slice,
+    render_text_field_with_ghost, render_tool_config_overlay, rendered_width,
+    set_prefixed_input_cursor_position, tool_cycler_spans, tool_row_suffix_spans,
+    truncate_to_width, visible_slice, ListPicker,
 };
 use crate::tui::styles::Theme;
 
+/// What [`NewSessionDialog::render_list_field`] needs to draw one editable
+/// list: the two it serves differ only in wording and whether the add/edit
+/// input offers a ghost completion.
+struct ListField<'a> {
+    label: &'static str,
+    /// Plural noun in the collapsed `[N <unit>]` summary.
+    unit: &'static str,
+    hint: &'static str,
+    empty_hint: &'static str,
+    entries: &'a [String],
+    selected: usize,
+    expanded: bool,
+    editing: Option<&'a Input>,
+    adding_new: bool,
+    ghost: Option<String>,
+    focused: bool,
+}
+
+/// The first row of a field's rect: fields reserve a spacer row below their
+/// content, which the hover tint leaves alone.
+fn label_row(rect: Rect) -> Rect {
+    Rect {
+        height: rect.height.min(1),
+        ..rect
+    }
+}
+
+/// A main-form toggle: `Label: [x] text`, accented while on.
+fn checkbox_line(
+    label: &'static str,
+    on: bool,
+    text: &'static str,
+    focused: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let label_style = if focused {
+        Style::default().fg(theme.accent).underlined()
+    } else {
+        Style::default().fg(theme.text)
+    };
+    let (checkbox, checkbox_style, text_style) = if on {
+        (
+            "[x]",
+            Style::default().fg(theme.accent).bold(),
+            Style::default().fg(theme.accent),
+        )
+    } else {
+        (
+            "[ ]",
+            Style::default().fg(theme.dimmed),
+            Style::default().fg(theme.dimmed),
+        )
+    };
+    Line::from(vec![
+        Span::styled(label, label_style),
+        Span::raw(" "),
+        Span::styled(checkbox, checkbox_style),
+        Span::styled(text, text_style),
+    ])
+}
+
+/// Hoverable rows of a config overlay: list entries first, since the list
+/// field's own rect spans them, then each field's label row.
+fn overlay_hover_rects(entries: &[(usize, Rect)], fields: &[(usize, Rect)]) -> Vec<Rect> {
+    entries
+        .iter()
+        .map(|(_, r)| *r)
+        .chain(fields.iter().map(|(_, r)| label_row(*r)))
+        .collect()
+}
+
+const PROMPT_MAX_ROWS: usize = 4;
+/// The Ctrl+O editor is as wide as the New Session dialog it opens over.
+const PROMPT_EDITOR_WIDTH: u16 = 80;
+
+/// Splits `text` into rows of at most `cols` display cells, as `(index of
+/// the row's first char, row text)`. A newline starts a row; a long line
+/// breaks after its last space that fits, else mid-word. A row that fills
+/// the width is followed by an empty one, which is where the cursor goes.
+/// Untrusted characters show as in [`prompt_display`], one char per char.
+pub(super) fn wrap_prompt(text: &str, cols: usize) -> Vec<(usize, String)> {
+    let cols = cols.max(1);
+    let cells = |row: &[char]| row.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    let mut rows: Vec<(usize, Vec<char>)> = vec![(0, Vec::new())];
+    let mut count = 0;
+    for (index, ch) in text.chars().enumerate() {
+        count = index + 1;
+        if ch == '\n' {
+            rows.push((index + 1, Vec::new()));
+            continue;
+        }
+        let ch = prompt_display_char(ch);
+        let width = ch.width().unwrap_or(0);
+        let (first, row) = rows.last_mut().expect("one row");
+        if !row.is_empty() && cells(row) + width > cols {
+            let after_space = row.iter().rposition(|c| *c == ' ').map(|p| p + 1);
+            let split = after_space
+                .filter(|&p| cells(&row[p..]) + width <= cols)
+                .unwrap_or(row.len());
+            let carried = row.split_off(split);
+            let next = *first + split;
+            rows.push((next, carried));
+        }
+        rows.last_mut().expect("one row").1.push(ch);
+    }
+    if rows.last().is_some_and(|(_, row)| cells(row) >= cols) {
+        rows.push((count, Vec::new()));
+    }
+    rows.into_iter()
+        .map(|(first, row)| (first, row.into_iter().collect()))
+        .collect()
+}
+
+/// Provider text is untrusted: one cell per char, with newlines shown as `⏎`
+/// and other control or bidi characters replaced, so nothing can move the
+/// terminal or reorder the line.
+fn prompt_display(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' => '⏎',
+            c => prompt_display_char(c),
+        })
+        .collect()
+}
+
+fn prompt_display_char(c: char) -> char {
+    match c {
+        c if c.is_control() => '\u{fffd}',
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+        c => c,
+    }
+}
+
+/// Hard-wraps `line` into rows of at most `cols` display cells. Zero-width
+/// chars stay on the current row so they never start one by themselves.
+pub(super) fn wrap_cells(line: &str, cols: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in line.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > 0 && used + w > cols {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("one row").push(c);
+        used += w;
+    }
+    rows
+}
+
 impl NewSessionDialog {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Rebuilt every frame: layout changes (a profile gains/loses
-        // its description row, scratch toggles off worktree, etc.) move
-        // every subsequent field, so stale rects would point at the
-        // wrong row. Clearing here also wipes rects when an overlay
-        // mode replaces the main form, so a click during sandbox /
-        // tool / worktree config mode doesn't snap focus to whatever
-        // main-form field used to be under that cell.
+        // Rebuilt every frame: a layout change moves every later field, so a
+        // stale rect points at the wrong row. Clearing here also empties them
+        // while an overlay replaces the main form.
         self.focusable_rects.clear();
+        self.list_entry_rects.clear();
+        self.confirm_create_rects.clear();
+        self.hover_rects.clear();
 
-        // If loading, render the loading overlay instead
-        if self.loading {
-            self.render_loading(frame, area, theme);
-            return;
-        }
-
-        // If in sandbox config mode, render that overlay instead
         if self.sandbox_config_mode {
             self.render_sandbox_config(frame, area, theme);
             return;
         }
 
-        // If in tool config mode, render that overlay instead
         if self.tool_config_mode {
             self.render_tool_config(frame, area, theme);
             return;
         }
 
-        // If in worktree config mode, render that overlay instead
         if self.worktree_config_mode {
             self.render_worktree_config(frame, area, theme);
             return;
         }
 
-        let has_profile_selection = self.has_profile_selection();
         let has_tool_selection = self.available_tools.len() > 1;
-        let is_host_only = self.selected_tool_host_only();
-        let has_sandbox = self.docker_available && !is_host_only;
-        let has_yolo = !self.selected_tool_always_yolo();
+        let fields = self.field_indices();
         let dialog_width = 80;
-        // Capture the full overlay area up front so the centered-pop
-        // pickers at the bottom of this function don't accidentally
-        // use a per-field `area` that the loop below shadows on every
-        // row. Without this the dir / group / branch / projects
-        // pickers anchor against whichever Layout chunk the local
-        // `area` last pointed at (typically the Group row) and render
-        // as a tiny strip inside the underlying dialog.
+        // Captured before the loop below shadows `area` per field, or the
+        // centered pickers anchor to whichever row it last held.
         let full_area = area;
-        // When the selected profile has a description, the profile row needs
-        // an extra line to render it beneath the name. We compute this once
-        // here so the layout constraint and the renderer agree on height.
-        let profile_field_height: u16 =
-            if has_profile_selection && self.selected_profile_description().is_some() {
-                3
-            } else {
-                2
-            };
+        // A profile description adds a line under the name; computed once so
+        // the constraint and the renderer agree on the height.
+        let profile_field_height: u16 = if self.selected_profile_description().is_some() {
+            2
+        } else {
+            1
+        };
 
-        // Build constraints dynamically based on visible fields only
         let mut constraints = Vec::new();
-        if has_profile_selection {
-            constraints.push(Constraint::Length(profile_field_height)); // Profile
+        if self.prompt_origin.is_some() {
+            // From and attribution lines, then the Prompt row.
+            constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
-        constraints.extend([
-            Constraint::Length(2), // Title
-            Constraint::Length(2), // Path
-            Constraint::Length(2), // Tool (always shown, interactive or not)
-        ]);
-        if has_yolo {
-            constraints.push(Constraint::Length(2)); // YOLO mode checkbox
+        // Path, Agent and Title; the Agent row shows even when there is nothing to pick.
+        constraints.extend([Constraint::Length(1); 3]);
+        for (field, height) in [
+            (fields.issue_text, 1),
+            (fields.more, 1),
+            (fields.profile, profile_field_height),
+            (fields.structured, 1),
+            (fields.yolo, 1),
+            (fields.mcp_access, 1),
+            (fields.worktree, 1),
+            (fields.sandbox, 1),
+            (fields.group, 1),
+        ] {
+            if field != super::FieldIndices::ABSENT {
+                constraints.push(Constraint::Length(height));
+            }
         }
-        if !is_host_only {
-            constraints.push(Constraint::Length(2)); // Worktree Branch
-        }
-        if has_sandbox {
-            constraints.push(Constraint::Length(2)); // Sandbox checkbox (summary only)
-        }
-        constraints.push(Constraint::Length(2)); // Group (always, at the bottom)
+        constraints.push(Constraint::Length(1)); // Spacer
 
-        // For errors, calculate how many lines we need based on the text length.
-        // Inner width = dialog_width - 2 (border) - 2 (margin) = 76.
-        // The regular hint line reserves 2 rows so the per-field keybind
-        // hints can wrap (e.g. when both path-shortcut hints and the global
-        // Ctrl+T scratch chip are present at once) instead of getting
-        // truncated mid-word at the modal edge.
+        // Inner width is 76: dialog width less borders and margin. The hint
+        // line reserves 2 rows so per-field hints wrap instead of truncating.
         let error_lines: u16 = if let Some(error) = &self.error_message {
             let inner_width = (dialog_width - 4) as usize;
             let error_text = format!("✗ Error: {}", error);
@@ -110,7 +239,6 @@ impl NewSessionDialog {
         };
         constraints.push(Constraint::Min(error_lines)); // Hints/errors
 
-        // Compute dialog height from actual constraints
         let fields_height: u16 = constraints
             .iter()
             .map(|c| match c {
@@ -121,19 +249,24 @@ impl NewSessionDialog {
             .sum();
         let dialog_height = fields_height + 4; // +2 border, +2 margin
 
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .title(" New Session ")
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        if self.render_open_picker(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            "New Session",
+            theme,
+        ) {
+            return;
+        }
+        let block = crate::tui::dialogs::dialog_block(" New Session ", theme);
+        let (_, inner) = crate::tui::dialogs::render_dialog_frame(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            block,
+        );
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -141,159 +274,197 @@ impl NewSessionDialog {
             .constraints(constraints)
             .split(inner);
 
-        // Render fields sequentially, tracking chunk index to match dynamic constraints
         let mut ci = 0; // chunk index
 
-        // Field index calculations (must match handle_key).
-        // Field order: [profile], path, title, [tool], ...
-        let base = if has_profile_selection { 1 } else { 0 };
-        let title_field = base + 1;
-        let mut fi = base + 2 + if has_tool_selection { 1 } else { 0 };
-        let yolo_mode_field = if has_yolo {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let worktree_field = if !is_host_only {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let sandbox_field = if has_sandbox {
-            let f = fi;
-            fi += 1;
-            f
-        } else {
-            usize::MAX
-        };
-        let group_field = fi;
+        if let Some(origin) = &self.prompt_origin {
+            let from = format!(
+                "From {} · {} · {}",
+                origin.provider, origin.source_ref, origin.reason
+            );
+            let lines = vec![
+                Line::styled(prompt_display(&from), Style::default().fg(theme.dimmed)),
+                self.attribution_line(theme),
+            ];
+            frame.render_widget(Paragraph::new(lines), chunks[ci]);
+            ci += 1;
 
-        // Profile picker (only when multiple profiles)
-        if has_profile_selection {
+            // Newlines from the Ctrl+O editor show as one cell each, so the cursor still lines up.
+            let prompt_focused = self.focused_field == fields.prompt;
+            let shown = Input::new(prompt_display(self.prompt.value()));
+            let shown = if prompt_focused {
+                shown.with_cursor(self.prompt.cursor())
+            } else {
+                shown.with_cursor(0)
+            };
             let area = chunks[ci];
-            self.render_profile_field(frame, area, theme);
-            self.focusable_rects.push((0, area));
+            render_text_field(
+                frame,
+                area,
+                "Prompt:",
+                &shown,
+                prompt_focused,
+                Some("(optional first message for the agent)"),
+                theme,
+            );
+            self.focusable_rects.push((fields.prompt, area));
             ci += 1;
         }
 
-        // Path (rendered first so the user picks the working directory
-        // before naming the session).
-        let path_field_idx = self.path_field();
-        let path_placeholder = if self.focused_field == path_field_idx {
-            Some("(Ctrl+P to browse directories)")
-        } else {
-            None
-        };
+        let path_placeholder = self
+            .path
+            .value()
+            .is_empty()
+            .then_some("(type or paste a folder; Ctrl+P to browse, Ctrl+T for scratch)");
         let area = chunks[ci];
         self.render_path_field(frame, area, path_placeholder, theme);
-        self.focusable_rects.push((path_field_idx, area));
+        self.focusable_rects.push((fields.path, area));
         ci += 1;
 
-        // Title
-        let area = chunks[ci];
-        render_text_field(
-            frame,
-            area,
-            "Title:",
-            &self.title,
-            self.focused_field == title_field,
-            Some("(random civ)"),
-            theme,
-        );
-        self.focusable_rects.push((title_field, area));
-        ci += 1;
-
-        // Tool (always shown, interactive or read-only). The cycler itself is
-        // shared with the Restart dialog via `tool_cycler_spans`; the New
-        // dialog appends its own config summary and Ctrl+P hint afterwards.
-        let tool_field = base + 2;
-        let is_tool_focused = has_tool_selection && self.focused_field == tool_field;
+        // Cycler and suffix ordering are shared with the Restart dialog.
+        let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
+        let selected_tool = self.available_tools[self.tool_index].as_str();
+        let shown_tool = crate::agents::labels_for(selected_tool)
+            .map_or_else(|| selected_tool.to_owned(), |labels| labels.0);
         let mut tool_spans = tool_cycler_spans(
-            "Tool:",
-            self.available_tools[self.tool_index].as_str(),
+            "Agent:",
+            &shown_tool,
             self.tool_index,
             self.available_tools.len(),
+            true,
             is_tool_focused,
             theme,
         );
         let has_config =
             !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
-        tool_spans.extend(tool_config_suffix_spans(has_config, is_tool_focused, theme));
+        // Ahead of the focus hints, which the dialog's width may clip.
+        if self.prompt_undeliverable() {
+            tool_spans.push(Span::styled(
+                "  won't receive the prompt",
+                Style::default().fg(theme.waiting),
+            ));
+        }
+        tool_spans.extend(tool_row_suffix_spans(
+            selected_tool,
+            has_config,
+            is_tool_focused,
+            theme,
+        ));
         let area = chunks[ci];
         frame.render_widget(Paragraph::new(Line::from(tool_spans)), area);
-        // Push the tool rect only when interactive (multiple tools).
-        // A read-only tool row shouldn't accept focus on click.
+        // A read-only tool row must not accept focus on click.
         if has_tool_selection {
-            self.focusable_rects.push((tool_field, area));
+            self.focusable_rects.push((fields.tool, area));
         }
         ci += 1;
 
-        // YOLO Mode checkbox (hidden for AlwaysYolo agents like pi)
-        if has_yolo {
-            let is_yolo_focused = self.focused_field == yolo_mode_field;
-            let yolo_label_style = if is_yolo_focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
+        let area = chunks[ci];
+        let title_focused = self.focused_field == fields.title;
+        // A long prefilled title reads from its start until the field is focused.
+        let title = if title_focused {
+            self.title.clone()
+        } else {
+            self.title.clone().with_cursor(0)
+        };
+        render_text_field(
+            frame,
+            area,
+            "Title:",
+            &title,
+            title_focused,
+            Some("(random civ)"),
+            theme,
+        );
+        self.focusable_rects.push((fields.title, area));
+        ci += 1;
 
-            let yolo_checkbox = if self.yolo_mode { "[x]" } else { "[ ]" };
-            let yolo_checkbox_style = if self.yolo_mode {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
+        if fields.issue_text != super::FieldIndices::ABSENT {
+            let line = checkbox_line(
+                "Issue text:",
+                self.issue_text_enabled,
+                " Add the GitHub issue to the prompt. Not checked by AoE.",
+                self.focused_field == fields.issue_text,
+                theme,
+            );
+            ci = self.push_row(frame, &chunks, ci, fields.issue_text, line);
+        }
 
-            let yolo_line = Line::from(vec![
-                Span::styled("YOLO Mode:", yolo_label_style),
-                Span::raw(" "),
-                Span::styled(yolo_checkbox, yolo_checkbox_style),
-                Span::styled(
-                    " Skip permission prompts",
-                    if self.yolo_mode {
-                        Style::default().fg(theme.accent)
-                    } else {
-                        Style::default().fg(theme.dimmed)
-                    },
-                ),
-            ]);
+        let line = self.more_options_line(self.focused_field == fields.more, theme);
+        ci = self.push_row(frame, &chunks, ci, fields.more, line);
+
+        if fields.profile != super::FieldIndices::ABSENT {
             let area = chunks[ci];
-            frame.render_widget(Paragraph::new(yolo_line), area);
-            self.focusable_rects.push((yolo_mode_field, area));
+            self.render_profile_field(frame, area, fields.profile, theme);
+            self.focusable_rects.push((fields.profile, area));
             ci += 1;
         }
 
-        // Worktree checkbox (with config summary) -- hidden for host-only agents
-        if !is_host_only {
-            let is_wt_focused = self.focused_field == worktree_field;
-            let label_style = if is_wt_focused {
+        if fields.structured != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Structured:",
+                self.structured_enabled,
+                " Structured view instead of terminal",
+                self.focused_field == fields.structured,
+                theme,
+            );
+            if self.structured_enabled {
+                line.push_span(Span::styled(
+                    "  (runs under aoe serve)",
+                    Style::default().fg(theme.dimmed),
+                ));
+            }
+            ci = self.push_row(frame, &chunks, ci, fields.structured, line);
+        }
+
+        if fields.yolo != super::FieldIndices::ABSENT {
+            let line = checkbox_line(
+                "YOLO Mode:",
+                self.yolo_mode,
+                " Skip permission prompts",
+                self.focused_field == fields.yolo,
+                theme,
+            );
+            ci = self.push_row(frame, &chunks, ci, fields.yolo, line);
+        }
+
+        if fields.mcp_access != super::FieldIndices::ABSENT {
+            use aoe_daemon_client::McpAccess;
+            let focused = self.focused_field == fields.mcp_access;
+            let label_style = if focused {
                 Style::default().fg(theme.accent).underlined()
             } else {
                 Style::default().fg(theme.text)
             };
-            let checkbox = if self.worktree_enabled { "[x]" } else { "[ ]" };
-            let checkbox_style = if self.worktree_enabled {
+            let (value, mut note) = match self.mcp_access {
+                McpAccess::Inherit => ("inherit", " Project, profile or global setting"),
+                McpAccess::Tree => ("own tree", " Itself, its sessions and its siblings"),
+                McpAccess::Profile => ("whole profile", " Every live session in its profile"),
+                McpAccess::Full => ("everything", " No limit"),
+            };
+            if self.sandbox_enabled && self.mcp_access != McpAccess::Inherit {
+                note = " A sandbox holds it to its own tree, no siblings";
+            }
+            let value_style = if self.mcp_access == McpAccess::Inherit {
+                Style::default().fg(theme.dimmed)
+            } else {
                 Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
             };
-            let text_style = if self.worktree_enabled {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let mut spans = vec![
-                Span::styled("Worktree:", label_style),
+            let line = Line::from(vec![
+                Span::styled("AoE tools:", label_style),
                 Span::raw(" "),
-                Span::styled(checkbox, checkbox_style),
-                Span::styled(" Create worktree", text_style),
-            ];
+                Span::styled(format!("‹ {value} ›"), value_style),
+                Span::styled(note, Style::default().fg(theme.dimmed)),
+            ]);
+            ci = self.push_row(frame, &chunks, ci, fields.mcp_access, line);
+        }
 
+        if fields.worktree != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Worktree:",
+                self.worktree_enabled,
+                " Create worktree",
+                self.focused_field == fields.worktree,
+                theme,
+            );
             if self.worktree_enabled {
                 let name = self.worktree_branch.value().trim();
                 let branch_mode = if self.create_new_branch {
@@ -301,94 +472,67 @@ impl NewSessionDialog {
                 } else {
                     "existing"
                 };
-                let repos_count = self.workspace_repos.len();
-                let summary = match (name.is_empty(), repos_count) {
-                    (true, 0) => None,
-                    (true, n) => Some(format!("  (auto, {}, {} repos)", branch_mode, n)),
-                    (false, 0) => Some(format!("  ({}, {})", name, branch_mode)),
-                    (false, n) => Some(format!("  ({}, {}, {} repos)", name, branch_mode, n)),
+                let layout = match self.workspace_repos.len() {
+                    0 if self.workspace_effective() => Some("workspace".to_string()),
+                    0 => None,
+                    n => Some(format!("{} repos", n)),
+                };
+                let summary = match (name.is_empty(), layout) {
+                    (true, None) => None,
+                    (true, Some(l)) => Some(format!("  (auto, {}, {})", branch_mode, l)),
+                    (false, None) => Some(format!("  ({}, {})", name, branch_mode)),
+                    (false, Some(l)) => Some(format!("  ({}, {}, {})", name, branch_mode, l)),
                 };
                 if let Some(summary) = summary {
-                    spans.push(Span::styled(summary, Style::default().fg(theme.dimmed)));
+                    line.push_span(Span::styled(summary, Style::default().fg(theme.dimmed)));
                 }
-            }
-
-            if self.worktree_enabled {
-                spans.push(Span::styled(
+                line.push_span(Span::styled(
                     "  (Ctrl+P to configure)",
                     Style::default().fg(theme.dimmed),
                 ));
             }
-
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((worktree_field, area));
-            ci += 1;
+            ci = self.push_row(frame, &chunks, ci, fields.worktree, line);
         }
 
-        // Sandbox checkbox with summary (only when a container runtime is available)
-        if has_sandbox {
-            let is_sandbox_focused = self.focused_field == sandbox_field;
-            let sandbox_label_style = if is_sandbox_focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
-
-            let checkbox = if self.sandbox_enabled { "[x]" } else { "[ ]" };
-            let checkbox_style = if self.sandbox_enabled {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let mut spans = vec![
-                Span::styled("Sandbox:", sandbox_label_style),
-                Span::raw(" "),
-                Span::styled(checkbox, checkbox_style),
-                Span::styled(
-                    " Run in container",
-                    if self.sandbox_enabled {
-                        Style::default().fg(theme.accent)
-                    } else {
-                        Style::default().fg(theme.dimmed)
-                    },
-                ),
-            ];
-
+        if fields.sandbox != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Sandbox:",
+                self.sandbox_enabled,
+                " Run in container",
+                self.focused_field == fields.sandbox,
+                theme,
+            );
             if self.sandbox_enabled {
-                spans.push(Span::styled(
+                line.push_span(Span::styled(
                     "  (Ctrl+P to configure)",
                     Style::default().fg(theme.dimmed),
                 ));
             }
-
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((sandbox_field, area));
-            ci += 1;
+            ci = self.push_row(frame, &chunks, ci, fields.sandbox, line);
         }
 
-        // Group (always visible, at the bottom before hints)
-        let group_placeholder =
-            if !self.existing_groups.is_empty() && self.focused_field == group_field {
-                Some("(Ctrl+P to browse groups)")
-            } else {
-                None
-            };
-        let area = chunks[ci];
-        render_text_field_with_ghost(
-            frame,
-            area,
-            "Group:",
-            &self.group,
-            self.focused_field == group_field,
-            group_placeholder,
-            self.group_ghost_text(),
-            theme,
-        );
-        self.focusable_rects.push((group_field, area));
-        ci += 1;
+        if fields.group != super::FieldIndices::ABSENT {
+            let group_placeholder =
+                if !self.existing_groups.is_empty() && self.focused_field == fields.group {
+                    Some("(Ctrl+P to browse groups)")
+                } else {
+                    None
+                };
+            let area = chunks[ci];
+            render_text_field_with_ghost(
+                frame,
+                area,
+                "Group:",
+                &self.group,
+                self.focused_field == fields.group,
+                group_placeholder,
+                self.group_ghost_text(),
+                theme,
+            );
+            self.focusable_rects.push((fields.group, area));
+            ci += 1;
+        }
+        ci += 1; // Spacer
 
         // Hints/errors (last chunk)
         let hint_chunk = ci;
@@ -404,16 +548,22 @@ impl NewSessionDialog {
             } else {
                 Style::default().fg(theme.dimmed)
             };
-            let line = Line::from(vec![
-                Span::styled(
-                    "⚠ Path does not exist. Create? ",
-                    Style::default().fg(theme.error),
-                ),
-                Span::styled("[y]es", yes_style),
-                Span::raw(" "),
-                Span::styled("[N]o", no_style),
-            ]);
-            frame.render_widget(Paragraph::new(line), chunks[hint_chunk]);
+            let prompt = Span::styled(
+                "⚠ Path does not exist. Create? ",
+                Style::default().fg(theme.error),
+            );
+            let yes = Span::styled("[y]es", yes_style);
+            let no = Span::styled("[N]o", no_style);
+            let row = chunks[hint_chunk];
+            let yes_x = row.x + prompt.width() as u16;
+            let no_x = yes_x + yes.width() as u16 + 1;
+            for (choice, x, width) in [(true, yes_x, yes.width()), (false, no_x, no.width())] {
+                let width = (width as u16).min(row.right().saturating_sub(x));
+                self.confirm_create_rects
+                    .push((choice, Rect::new(x, row.y, width, 1)));
+            }
+            let line = Line::from(vec![prompt, yes, Span::raw(" "), no]);
+            frame.render_widget(Paragraph::new(line), row);
         } else if let Some(error) = &self.error_message {
             let error_text = format!("✗ Error: {}", error);
             let error_paragraph = Paragraph::new(error_text)
@@ -424,11 +574,7 @@ impl NewSessionDialog {
             let mut hint_spans = Vec::new();
             hint_spans.push(Span::styled("Tab", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" next  "));
-            if has_tool_selection {
-                hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
-                hint_spans.push(Span::raw(" tool  "));
-            }
-            if self.focused_field == self.path_field() {
+            if self.focused_field == fields.path {
                 if self.ghost_text().is_some() {
                     hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
                     hint_spans.push(Span::raw(" accept  "));
@@ -438,9 +584,9 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Home/Ctrl+A", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" start  "));
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
-                hint_spans.push(Span::raw(" browse  "));
+                hint_spans.push(Span::raw(" recent  "));
             }
-            if self.focused_field == group_field && !self.existing_groups.is_empty() {
+            if self.focused_field == fields.group && !self.existing_groups.is_empty() {
                 if self.group_ghost_text().is_some() {
                     hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
                     hint_spans.push(Span::raw(" accept  "));
@@ -448,11 +594,19 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" groups  "));
             }
-            if self.focused_field == tool_field {
+            if self.focused_field == fields.tool {
+                hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" agent  "));
+                let last = self.available_tools.len().min(9);
+                hint_spans.push(Span::styled(
+                    format!("1-{last}"),
+                    Style::default().fg(theme.hint),
+                ));
+                hint_spans.push(Span::raw(" pick  "));
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" configure  "));
             }
-            if self.focused_field == worktree_field && self.worktree_enabled {
+            if self.focused_field == fields.worktree && self.worktree_enabled {
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" configure  "));
             }
@@ -462,7 +616,7 @@ impl NewSessionDialog {
             // about to type a path can see "you can skip this entirely with
             // Ctrl+T". When scratch is already on, the chip flips to the
             // undo verb and styles as accent so it reads as the active state.
-            let path_focused = self.focused_field == self.path_field();
+            let path_focused = self.focused_field == fields.path;
             let (scratch_key_style, scratch_label) = if self.scratch {
                 (
                     Style::default().fg(theme.accent).bold(),
@@ -476,10 +630,22 @@ impl NewSessionDialog {
             hint_spans.push(Span::styled("Ctrl+T", scratch_key_style));
             hint_spans.push(Span::raw(scratch_label));
 
-            hint_spans.push(Span::styled("Enter", Style::default().fg(theme.hint)));
-            hint_spans.push(Span::raw(" create  "));
-            hint_spans.push(Span::styled("?", Style::default().fg(theme.hint)));
-            hint_spans.push(Span::raw(" help  "));
+            let (enter, verb) = match (self.focused_field == fields.more, self.more_options) {
+                (false, _) => ("Enter", " launch  "),
+                (true, false) => ("Enter/Space", " unfold  "),
+                (true, true) => ("Enter/Space", " fold  "),
+            };
+            hint_spans.push(Span::styled(enter, Style::default().fg(theme.hint)));
+            hint_spans.push(Span::raw(verb));
+            if self.has_prompt() {
+                hint_spans.push(Span::styled("Ctrl+O", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" long prompt  "));
+            }
+            // On the Prompt row `?` is text.
+            if self.focused_field != fields.prompt {
+                hint_spans.push(Span::styled("?", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" help  "));
+            }
             hint_spans.push(Span::styled("Esc", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" cancel"));
             frame.render_widget(
@@ -488,33 +654,174 @@ impl NewSessionDialog {
             );
         }
 
+        let rects = self
+            .focusable_rects
+            .iter()
+            .map(|(_, r)| label_row(*r))
+            .chain(self.confirm_create_rects.iter().map(|(_, r)| *r))
+            .collect();
+        self.paint_hover(frame, rects, theme);
+
         if self.show_help {
             self.render_help_overlay(frame, full_area, theme);
         }
 
-        if self.group_picker.is_active() {
-            self.group_picker.render(frame, full_area, theme);
-        }
-
-        if self.branch_picker.is_active() {
-            self.branch_picker.render(frame, full_area, theme);
-        }
-
-        if self.projects_picker.is_active() {
-            self.projects_picker.render(frame, full_area, theme);
-        }
-
-        if self.dir_picker.is_active() {
-            self.dir_picker.render(frame, full_area, theme);
+        if self.prompt_editor {
+            self.render_prompt_editor(frame, full_area, theme);
         }
     }
 
-    fn render_profile_field(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// While a picker is open it takes the form's place inside the dialog's own frame, titled
+    /// "<dialog> › <picker>" (just "<picker>" when the frame is too narrow for both): the form's
+    /// width and top edge, grown down to fit the picker's rows.
+    /// Returns whether one was drawn.
+    fn render_open_picker(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        width: u16,
+        form_height: u16,
+        dialog: &str,
+        theme: &Theme,
+    ) -> bool {
+        let form = crate::tui::dialogs::centered_rect(area, width, form_height);
+        // The frame takes the form's width, which a narrow terminal cuts below `width`; the border
+        // and the title's padding take 4 columns.
+        let room = (form.width as usize).saturating_sub(4);
+        let own = if self.dir_picker.is_active() {
+            "Browse: ...".len()
+        } else if let Some(picker) = self.open_list_picker() {
+            rendered_width(picker.title())
+        } else {
+            return false;
+        };
+        let mut prefix = format!("{dialog} \u{203a} ");
+        if rendered_width(&prefix) + own > room {
+            prefix.clear();
+        }
+        let title_room = room.saturating_sub(rendered_width(&prefix));
+        let (title, body_height) = if self.dir_picker.is_active() {
+            (
+                self.dir_picker.browse_title(title_room),
+                self.dir_picker.body_height(),
+            )
+        } else if let Some(picker) = self.open_list_picker() {
+            (
+                truncate_to_width(picker.title(), title_room),
+                picker.body_height(),
+            )
+        } else {
+            return false;
+        };
+        let height = form_height.max(body_height + 2).min(area.height);
+        // Down from the form's top edge, moved up only as far as the screen's bottom needs.
+        let y = form.y.min(area.bottom().saturating_sub(height));
+        let rect = Rect::new(form.x, y, form.width, height);
+        frame.render_widget(Clear, rect);
+        let block = crate::tui::dialogs::dialog_block(format!(" {prefix}{title} "), theme);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        if self.dir_picker.is_active() {
+            self.dir_picker.render_in(frame, inner, theme);
+        } else if let Some(picker) = self.open_list_picker_mut() {
+            picker.render_in(frame, inner, theme);
+        }
+        true
+    }
+
+    /// The list picker on top when several are open, in the order they used to stack.
+    fn open_list_picker(&self) -> Option<&ListPicker> {
+        [
+            &self.recent_picker,
+            &self.projects_picker,
+            &self.branch_picker,
+            &self.group_picker,
+        ]
+        .into_iter()
+        .find(|picker| picker.is_active())
+    }
+
+    fn open_list_picker_mut(&mut self) -> Option<&mut ListPicker> {
+        [
+            &mut self.recent_picker,
+            &mut self.projects_picker,
+            &mut self.branch_picker,
+            &mut self.group_picker,
+        ]
+        .into_iter()
+        .find(|picker| picker.is_active())
+    }
+
+    /// Under the From line: whose prompt this is, and the Ctrl+O editor that shows its source.
+    fn attribution_line(&self, theme: &Theme) -> Line<'static> {
+        let dim = Style::default().fg(theme.dimmed);
+        let Some(origin) = &self.prompt_origin else {
+            return Line::default();
+        };
+        let (text, verb) = if self.prompt.value().trim().is_empty() {
+            ("Prompt: none".to_string(), " view source")
+        } else {
+            (
+                format!("Prompt from {}, not checked by AoE", origin.provider),
+                " view or edit",
+            )
+        };
+        Line::from(vec![
+            Span::styled(
+                crate::tui::components::truncate_to_width(&prompt_display(&text), 56),
+                dim,
+            ),
+            Span::styled(" \u{b7} ", dim),
+            Span::styled("Ctrl+O", Style::default().fg(theme.hint)),
+            Span::styled(verb, dim),
+        ])
+    }
+
+    /// `▸ More options · <what differs>` folded, `▾ More options` unfolded.
+    fn more_options_line(&self, focused: bool, theme: &Theme) -> Line<'static> {
+        let label_style = if focused {
+            Style::default().fg(theme.accent).underlined()
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let arrow = if self.more_options { "▾ " } else { "▸ " };
+        let mut spans = vec![
+            Span::styled(arrow, Style::default().fg(theme.dimmed)),
+            Span::styled("More options", label_style),
+        ];
+        let summary = self.folded_summary();
+        if !self.more_options && !summary.is_empty() {
+            spans.push(Span::styled(
+                format!(
+                    " \u{b7} {}",
+                    crate::tui::components::truncate_to_width(&summary, 58)
+                ),
+                Style::default().fg(theme.dimmed),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    /// Draws a one-line row into the next chunk and registers it for focus.
+    fn push_row(
+        &mut self,
+        frame: &mut Frame,
+        chunks: &[Rect],
+        ci: usize,
+        field: usize,
+        line: Line<'static>,
+    ) -> usize {
+        frame.render_widget(Paragraph::new(line), chunks[ci]);
+        self.focusable_rects.push((field, chunks[ci]));
+        ci + 1
+    }
+
+    fn render_profile_field(&self, frame: &mut Frame, area: Rect, field: usize, theme: &Theme) {
         let spans = profile_cycler_spans(
             "Profile:",
             self.selected_profile(),
             self.available_profiles.len(),
-            self.focused_field == 0,
+            self.focused_field == field,
             theme,
         );
 
@@ -584,7 +891,10 @@ impl NewSessionDialog {
 
         if value.is_empty() && !is_focused {
             if let Some(placeholder_text) = placeholder {
-                spans.push(Span::styled(placeholder_text, value_style));
+                spans.push(Span::styled(
+                    placeholder_text,
+                    Style::default().fg(theme.dimmed),
+                ));
             }
         } else if is_focused {
             let scroll = input_scroll(&self.path, available_width);
@@ -604,7 +914,7 @@ impl NewSessionDialog {
             spans.extend(field_spans);
             // Only show ghost when end of input is visible
             if end_visible {
-                if let Some(ghost) = self.ghost_text() {
+                if let Some(ghost) = self.ghost_text().or(placeholder) {
                     spans.push(Span::styled(ghost, Style::default().fg(theme.dimmed)));
                 }
             }
@@ -650,13 +960,19 @@ impl NewSessionDialog {
         } else {
             2
         };
+        let hook_env_list_height: u16 = if self.hook_env.expanded {
+            (2 + self.hook_env.entries.len() as u16).clamp(4, 8)
+        } else {
+            2
+        };
         let inherited_height: u16 = 2 + self.inherited_settings.len().max(1) as u16;
 
         let constraints = vec![
-            Constraint::Length(2),                // Image
-            Constraint::Length(env_list_height),  // Environment
-            Constraint::Length(inherited_height), // Inherited settings
-            Constraint::Min(1),                   // Hints
+            Constraint::Length(2),                    // Image
+            Constraint::Length(env_list_height),      // Environment
+            Constraint::Length(hook_env_list_height), // Host hook env
+            Constraint::Length(inherited_height),     // Inherited settings
+            Constraint::Min(1),                       // Hints
         ];
 
         let fields_height: u16 = constraints
@@ -669,19 +985,14 @@ impl NewSessionDialog {
             .sum();
         let dialog_height = fields_height + 4;
 
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .title(" Sandbox Configuration ")
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let block = crate::tui::dialogs::dialog_block(" Sandbox Configuration ", theme);
+        let (_, inner) = crate::tui::dialogs::render_dialog_frame(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            block,
+        );
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -705,8 +1016,50 @@ impl NewSessionDialog {
         ci += 1;
 
         // Environment
-        self.render_env_field(frame, chunks[ci], self.sandbox_focused_field == 1, theme);
+        self.list_entry_rects = self.render_list_field(
+            frame,
+            chunks[ci],
+            theme,
+            ListField {
+                label: "Environment",
+                unit: "items",
+                hint: " (a)dd (d)el (Enter)edit (Esc)close",
+                empty_hint: "    (press 'a' to add KEY or KEY=VALUE)",
+                entries: &self.extra_env,
+                selected: self.env_selected_index,
+                expanded: self.env_list_expanded,
+                editing: self.env_editing_input.as_ref(),
+                adding_new: self.env_adding_new,
+                ghost: None,
+                focused: self.sandbox_focused_field == 1,
+            },
+        );
         self.sandbox_config_rects.push((1, chunks[ci]));
+        ci += 1;
+
+        // Host hook env; at most one list is expanded, so at most one has entry rects.
+        let hook_entry_rects = self.render_list_field(
+            frame,
+            chunks[ci],
+            theme,
+            ListField {
+                label: "Host hook env",
+                unit: "items",
+                hint: " before_start hook only (a)dd (d)el (Enter)edit (Esc)close",
+                empty_hint: "    (press 'a' to add KEY or KEY=VALUE)",
+                entries: &self.hook_env.entries,
+                selected: self.hook_env.selected_index,
+                expanded: self.hook_env.expanded,
+                editing: self.hook_env.editing_input.as_ref(),
+                adding_new: self.hook_env.adding_new,
+                ghost: None,
+                focused: self.sandbox_focused_field == 2,
+            },
+        );
+        if !hook_entry_rects.is_empty() {
+            self.list_entry_rects = hook_entry_rects;
+        }
+        self.sandbox_config_rects.push((2, chunks[ci]));
         ci += 1;
 
         // Inherited settings (always visible, not focusable)
@@ -723,6 +1076,13 @@ impl NewSessionDialog {
             Span::raw(" back"),
         ];
         frame.render_widget(Paragraph::new(Line::from(hint_spans)), chunks[ci]);
+
+        let rects = if self.env_editing_input.is_some() || self.hook_env.editing_input.is_some() {
+            Vec::new()
+        } else {
+            overlay_hover_rects(&self.list_entry_rects, &self.sandbox_config_rects)
+        };
+        self.paint_hover(frame, rects, theme);
 
         if self.show_help {
             self.render_help_overlay(frame, area, theme);
@@ -745,6 +1105,8 @@ impl NewSessionDialog {
             self.tool_config_focused_field,
             theme,
         );
+        let rects = overlay_hover_rects(&[], &self.tool_config_rects);
+        self.paint_hover(frame, rects, theme);
 
         if self.show_help {
             self.render_help_overlay(frame, area, theme);
@@ -761,12 +1123,23 @@ impl NewSessionDialog {
             2
         };
 
+        // Errors share the hint row, so size it to the wrapped text the way the
+        // main dialog does; a long git error would otherwise clip to one line.
+        let hint_height: u16 = if let Some(error) = &self.error_message {
+            let inner_width = dialog_width - 4;
+            let error_text = format!("✗ Error: {}", error);
+            (error_text.len() as u16).div_ceil(inner_width).clamp(1, 6)
+        } else {
+            1
+        };
+
         let constraints = vec![
             Constraint::Length(2),            // Name
             Constraint::Length(2),            // New Branch checkbox
             Constraint::Length(2),            // Base Branch
             Constraint::Length(repos_height), // Extra Repos
-            Constraint::Min(1),               // Hints
+            Constraint::Length(2),            // Workspace checkbox
+            Constraint::Min(hint_height),     // Hints or error
         ];
 
         let fields_height: u16 = constraints
@@ -779,21 +1152,26 @@ impl NewSessionDialog {
             .sum();
         let dialog_height = fields_height + 4;
 
+        if self.render_open_picker(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            "Worktree Configuration",
+            theme,
+        ) {
+            return;
+        }
         let title = " Worktree Configuration ";
 
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .title(title)
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let block = crate::tui::dialogs::dialog_block(title, theme);
+        let (_, inner) = crate::tui::dialogs::render_dialog_frame(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            block,
+        );
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -868,324 +1246,247 @@ impl NewSessionDialog {
         }
 
         // Extra Repos
-        self.render_extra_repos_field(
+        self.list_entry_rects = self.render_list_field(
             frame,
             chunks[3],
-            self.worktree_config_focused_field == 3,
             theme,
+            ListField {
+                label: "Extra Repos",
+                unit: "repos",
+                hint: " (a)dd (d)el (Enter)edit (Ctrl+P)browse (Esc)close",
+                empty_hint: "    (press 'a' to add repo path)",
+                entries: &self.workspace_repos,
+                selected: self.workspace_repo_selected_index,
+                expanded: self.workspace_repos_expanded,
+                editing: self.workspace_repo_editing_input.as_ref(),
+                adding_new: self.workspace_repo_adding_new,
+                ghost: self
+                    .workspace_repo_ghost
+                    .as_ref()
+                    .map(|g| g.ghost_text.clone()),
+                focused: self.worktree_config_focused_field == 3,
+            },
         );
         self.worktree_config_rects.push((3, chunks[3]));
 
-        // Hints
-        let mut hint_spans = vec![
-            Span::styled("Tab", Style::default().fg(theme.hint)),
-            Span::raw(" next  "),
-            Span::styled("Space", Style::default().fg(theme.hint)),
-            Span::raw(" toggle  "),
-            Span::styled("Ctrl+P", Style::default().fg(theme.hint)),
-            Span::raw(" branches  "),
-            Span::styled("Enter", Style::default().fg(theme.hint)),
-            Span::raw(" done  "),
-            Span::styled("Esc", Style::default().fg(theme.hint)),
-            Span::raw(" back"),
-        ];
-        if self.worktree_config_focused_field == 3 && !self.workspace_repos_expanded {
-            hint_spans = vec![
+        {
+            let is_focused = self.worktree_config_focused_field == WT_WORKSPACE_FIELD;
+            let label_style = if is_focused {
+                Style::default().fg(theme.accent).underlined()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            let on = self.workspace_effective();
+            let (checkbox_style, text_style) = if on {
+                (
+                    Style::default().fg(theme.accent).bold(),
+                    Style::default().fg(theme.accent),
+                )
+            } else {
+                (
+                    Style::default().fg(theme.dimmed),
+                    Style::default().fg(theme.dimmed),
+                )
+            };
+            let text = if self.workspace_forced() {
+                " Workspace directory (required by extra repos)"
+            } else if !self.create_new_branch {
+                " Workspace directory (new branches only)"
+            } else {
+                " Workspace directory"
+            };
+            let line = Line::from(vec![
+                Span::styled("Workspace:", label_style),
+                Span::raw(" "),
+                Span::styled(if on { "[x]" } else { "[ ]" }, checkbox_style),
+                Span::styled(text, text_style),
+            ]);
+            frame.render_widget(Paragraph::new(line), chunks[4]);
+            self.worktree_config_rects
+                .push((WT_WORKSPACE_FIELD, chunks[4]));
+        }
+
+        // Hints, or the pending error (branch listing failures land here so
+        // Ctrl+P always produces visible feedback). See #3166.
+        if let Some(error) = &self.error_message {
+            let error_paragraph = Paragraph::new(format!("✗ Error: {}", error))
+                .style(Style::default().fg(theme.error))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(error_paragraph, chunks[5]);
+        } else {
+            let mut hint_spans = vec![
                 Span::styled("Tab", Style::default().fg(theme.hint)),
                 Span::raw(" next  "),
+                Span::styled("Space", Style::default().fg(theme.hint)),
+                Span::raw(" toggle  "),
+            ];
+            if self.worktree_config_focused_field != WT_WORKSPACE_FIELD {
+                hint_spans.extend([
+                    Span::styled("Ctrl+P", Style::default().fg(theme.hint)),
+                    Span::raw(" branches  "),
+                ]);
+            }
+            hint_spans.extend([
                 Span::styled("Enter", Style::default().fg(theme.hint)),
-                Span::raw(" edit repos  "),
-                Span::styled("Ctrl+R", Style::default().fg(theme.hint)),
-                Span::raw(" pick project  "),
+                Span::raw(" done  "),
                 Span::styled("Esc", Style::default().fg(theme.hint)),
                 Span::raw(" back"),
-            ];
+            ]);
+            if self.worktree_config_focused_field == 3 && !self.workspace_repos_expanded {
+                hint_spans = vec![
+                    Span::styled("Tab", Style::default().fg(theme.hint)),
+                    Span::raw(" next  "),
+                    Span::styled("Enter", Style::default().fg(theme.hint)),
+                    Span::raw(" edit repos  "),
+                    Span::styled("Ctrl+R", Style::default().fg(theme.hint)),
+                    Span::raw(" pick project  "),
+                    Span::styled("Esc", Style::default().fg(theme.hint)),
+                    Span::raw(" back"),
+                ];
+            }
+            frame.render_widget(Paragraph::new(Line::from(hint_spans)), chunks[5]);
         }
-        frame.render_widget(Paragraph::new(Line::from(hint_spans)), chunks[4]);
+
+        let rects = if self.workspace_repo_editing_input.is_some() {
+            Vec::new()
+        } else {
+            overlay_hover_rects(&self.list_entry_rects, &self.worktree_config_rects)
+        };
+        self.paint_hover(frame, rects, theme);
 
         if self.show_help {
             self.render_help_overlay(frame, area, theme);
         }
-
-        if self.branch_picker.is_active() {
-            self.branch_picker.render(frame, area, theme);
-        }
-
-        if self.projects_picker.is_active() {
-            self.projects_picker.render(frame, area, theme);
-        }
-
-        if self.dir_picker.is_active() {
-            self.dir_picker.render(frame, area, theme);
-        }
     }
 
-    fn render_env_field(&self, frame: &mut Frame, area: Rect, is_focused: bool, theme: &Theme) {
-        let label_style = if is_focused {
-            Style::default().fg(theme.accent).underlined()
-        } else {
-            Style::default().fg(theme.text)
-        };
-
-        if !self.env_list_expanded {
-            // Collapsed view
-            let count = self.extra_env.len();
-            let summary = if count == 0 {
-                "(empty - press Enter to add)".to_string()
-            } else {
-                format!("[{} items]", count)
-            };
-            let summary_style = if count > 0 {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let line = Line::from(vec![
-                Span::styled("Environment:", label_style),
-                Span::raw(" "),
-                Span::styled(summary, summary_style),
-            ]);
-            frame.render_widget(Paragraph::new(line), area);
-        } else {
-            // Expanded view with list
-            let mut lines: Vec<Line> = Vec::new();
-            let mut cursor_row: Option<(usize, &'static str, &Input)> = None;
-
-            // Header with controls hint
-            let header = Line::from(vec![
-                Span::styled("Environment:", label_style),
-                Span::styled(
-                    " (a)dd (d)el (Enter)edit (Esc)close",
-                    Style::default().fg(theme.dimmed),
-                ),
-            ]);
-            lines.push(header);
-
-            // Check if we're in editing/adding mode
-            if let Some(ref input) = self.env_editing_input {
-                if self.env_adding_new {
-                    // Show existing items
-                    for (i, entry) in self.extra_env.iter().enumerate() {
-                        let prefix = if i == self.env_selected_index {
-                            "  > "
-                        } else {
-                            "    "
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{}{}", prefix, entry),
-                            Style::default().fg(theme.text),
-                        )));
-                    }
-                    // Show input for new item
-                    let input_line = Line::from(vec![
-                        Span::styled("  + ", Style::default().fg(theme.accent)),
-                        Span::styled(input.value(), Style::default().fg(theme.accent).bold()),
-                        Span::styled("_", Style::default().fg(theme.accent)),
-                    ]);
-                    lines.push(input_line);
-                    cursor_row = Some((lines.len() - 1, "  + ", input));
-                } else {
-                    // Editing existing item
-                    for (i, entry) in self.extra_env.iter().enumerate() {
-                        if i == self.env_selected_index {
-                            // Show editable input
-                            let input_line = Line::from(vec![
-                                Span::styled("  > ", Style::default().fg(theme.accent)),
-                                Span::styled(
-                                    input.value(),
-                                    Style::default().fg(theme.accent).bold(),
-                                ),
-                                Span::styled("_", Style::default().fg(theme.accent)),
-                            ]);
-                            lines.push(input_line);
-                            cursor_row = Some((lines.len() - 1, "  > ", input));
-                        } else {
-                            let prefix = "    ";
-                            lines.push(Line::from(Span::styled(
-                                format!("{}{}", prefix, entry),
-                                Style::default().fg(theme.text),
-                            )));
-                        }
-                    }
-                }
-            } else {
-                // Normal list display
-                if self.extra_env.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "    (press 'a' to add KEY or KEY=VALUE)",
-                        Style::default().fg(theme.dimmed),
-                    )));
-                } else {
-                    for (i, entry) in self.extra_env.iter().enumerate() {
-                        let is_selected = i == self.env_selected_index;
-                        let prefix = if is_selected { "  > " } else { "    " };
-                        let style = if is_selected {
-                            Style::default().fg(theme.accent).bold()
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{}{}", prefix, entry),
-                            style,
-                        )));
-                    }
-                }
-            }
-
-            frame.render_widget(Paragraph::new(lines), area);
-            if let Some((row, prefix, input)) = cursor_row {
-                Self::set_input_cursor_on_row(frame, area, row, prefix, input);
-            }
-        }
-    }
-
-    fn render_extra_repos_field(
+    /// One editable list field: `Environment` and `Extra Repos` differ only in
+    /// their labels, their summary unit, and whether the add/edit input offers
+    /// a path ghost completion.
+    /// Returns the rect of each entry row while the list is expanded and no
+    /// entry is being typed, keyed by entry index.
+    fn render_list_field(
         &self,
         frame: &mut Frame,
         area: Rect,
-        is_focused: bool,
         theme: &Theme,
-    ) {
-        let label_style = if is_focused {
+        spec: ListField<'_>,
+    ) -> Vec<(usize, Rect)> {
+        let label_style = if spec.focused {
             Style::default().fg(theme.accent).underlined()
         } else {
             Style::default().fg(theme.text)
         };
+        let label = Span::styled(format!("{}:", spec.label), label_style);
 
-        if !self.workspace_repos_expanded {
-            // Collapsed view
-            let count = self.workspace_repos.len();
-            let summary = if count == 0 {
-                "(empty - press Enter to add)".to_string()
-            } else {
-                format!("[{} repos]", count)
-            };
-            let summary_style = if count > 0 {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let line = Line::from(vec![
-                Span::styled("Extra Repos:", label_style),
-                Span::raw(" "),
-                Span::styled(summary, summary_style),
-            ]);
-            frame.render_widget(Paragraph::new(line), area);
-        } else {
-            // Expanded view with list
-            let mut lines: Vec<Line> = Vec::new();
-            let mut cursor_row: Option<(usize, &'static str, &Input)> = None;
-
-            let header = Line::from(vec![
-                Span::styled("Extra Repos:", label_style),
-                Span::styled(
-                    " (a)dd (d)el (Enter)edit (Ctrl+P)browse (Esc)close",
+        if !spec.expanded {
+            let count = spec.entries.len();
+            let (summary, style) = if count == 0 {
+                (
+                    "(empty - press Enter to add)".to_string(),
                     Style::default().fg(theme.dimmed),
-                ),
-            ]);
-            lines.push(header);
-
-            if let Some(ref input) = self.workspace_repo_editing_input {
-                let ghost_text = self
-                    .workspace_repo_ghost
-                    .as_ref()
-                    .map(|g| g.ghost_text.clone());
-
-                let prefix_width = 4; // "  + " or "  > "
-                let available_width = area.width.saturating_sub(prefix_width as u16) as usize;
-
-                let make_input_line = |prefix: &'static str,
-                                       val: &str,
-                                       ghost: &Option<String>,
-                                       th: &Theme,
-                                       inp: &Input|
-                 -> Line<'static> {
-                    let scroll = input_scroll(inp, available_width);
-                    let (visible_value, end_visible) = visible_slice(val, scroll, available_width);
-
-                    let mut spans = vec![
-                        Span::styled(prefix, Style::default().fg(th.accent)),
-                        Span::styled(visible_value, Style::default().fg(th.accent).bold()),
-                    ];
-                    if end_visible {
-                        if let Some(ref g) = ghost {
-                            spans.push(Span::styled(g.clone(), Style::default().fg(th.dimmed)));
-                        }
-                    }
-                    spans.push(Span::styled("_", Style::default().fg(th.accent)));
-                    Line::from(spans)
-                };
-
-                if self.workspace_repo_adding_new {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
-                        let prefix = if i == self.workspace_repo_selected_index {
-                            "  > "
-                        } else {
-                            "    "
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{}{}", prefix, entry),
-                            Style::default().fg(theme.text),
-                        )));
-                    }
-                    lines.push(make_input_line(
-                        "  + ",
-                        input.value(),
-                        &ghost_text,
-                        theme,
-                        input,
-                    ));
-                    cursor_row = Some((lines.len() - 1, "  + ", input));
-                } else {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
-                        if i == self.workspace_repo_selected_index {
-                            lines.push(make_input_line(
-                                "  > ",
-                                input.value(),
-                                &ghost_text,
-                                theme,
-                                input,
-                            ));
-                            cursor_row = Some((lines.len() - 1, "  > ", input));
-                        } else {
-                            let prefix = "    ";
-                            lines.push(Line::from(Span::styled(
-                                format!("{}{}", prefix, entry),
-                                Style::default().fg(theme.text),
-                            )));
-                        }
-                    }
-                }
+                )
             } else {
-                // Normal list display
-                if self.workspace_repos.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "    (press 'a' to add repo path)",
+                (
+                    format!("[{count} {}]", spec.unit),
+                    Style::default().fg(theme.accent),
+                )
+            };
+            let line = Line::from(vec![label, Span::raw(" "), Span::styled(summary, style)]);
+            frame.render_widget(Paragraph::new(line), area);
+            return Vec::new();
+        }
+
+        let mut lines = vec![Line::from(vec![
+            label,
+            Span::styled(spec.hint, Style::default().fg(theme.dimmed)),
+        ])];
+        let mut cursor_row: Option<(usize, &'static str, &Input)> = None;
+
+        // The ghost, when offered, renders after the value only once the
+        // visible window reaches the end of the input.
+        let prefix_width = 4usize; // "  + " or "  > "
+        let available_width = area.width.saturating_sub(prefix_width as u16) as usize;
+        let input_line = |prefix: &'static str, input: &Input| -> Line<'static> {
+            let scroll = input_scroll(input, available_width);
+            let (visible_value, end_visible) =
+                visible_slice(input.value(), scroll, available_width);
+            let mut spans = vec![
+                Span::styled(prefix, Style::default().fg(theme.accent)),
+                Span::styled(visible_value, Style::default().fg(theme.accent).bold()),
+            ];
+            if end_visible {
+                if let Some(ghost) = &spec.ghost {
+                    spans.push(Span::styled(
+                        ghost.clone(),
                         Style::default().fg(theme.dimmed),
-                    )));
-                } else {
-                    for (i, entry) in self.workspace_repos.iter().enumerate() {
-                        let is_selected = i == self.workspace_repo_selected_index;
-                        let prefix = if is_selected { "  > " } else { "    " };
-                        let style = if is_selected {
-                            Style::default().fg(theme.accent).bold()
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{}{}", prefix, entry),
-                            style,
-                        )));
+                    ));
+                }
+            }
+            spans.push(Span::styled("_", Style::default().fg(theme.accent)));
+            Line::from(spans)
+        };
+        // A selected row keeps its marker while another item is being typed,
+        // but drops the accent so the prompt reads as the active one.
+        let entry_line = |index: usize, entry: &String, editing: bool| {
+            let selected = index == spec.selected;
+            let prefix = if selected { "  > " } else { "    " };
+            let style = if selected && !editing {
+                Style::default().fg(theme.accent).bold()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            Line::from(Span::styled(format!("{prefix}{entry}"), style))
+        };
+
+        match spec.editing {
+            Some(input) if spec.adding_new => {
+                for (i, entry) in spec.entries.iter().enumerate() {
+                    lines.push(entry_line(i, entry, true));
+                }
+                lines.push(input_line("  + ", input));
+                cursor_row = Some((lines.len() - 1, "  + ", input));
+            }
+            Some(input) => {
+                for (i, entry) in spec.entries.iter().enumerate() {
+                    if i == spec.selected {
+                        lines.push(input_line("  > ", input));
+                        cursor_row = Some((lines.len() - 1, "  > ", input));
+                    } else {
+                        lines.push(entry_line(i, entry, true));
                     }
                 }
             }
-
-            frame.render_widget(Paragraph::new(lines), area);
-            if let Some((row, prefix, input)) = cursor_row {
-                Self::set_input_cursor_on_row(frame, area, row, prefix, input);
+            None if spec.entries.is_empty() => lines.push(Line::from(Span::styled(
+                spec.empty_hint,
+                Style::default().fg(theme.dimmed),
+            ))),
+            None => {
+                for (i, entry) in spec.entries.iter().enumerate() {
+                    lines.push(entry_line(i, entry, false));
+                }
             }
+        }
+
+        frame.render_widget(Paragraph::new(lines), area);
+        if let Some((row, prefix, input)) = cursor_row {
+            Self::set_input_cursor_on_row(frame, area, row, prefix, input);
+            return Vec::new();
+        }
+        // Row 0 is the label; entries follow until the area clips them.
+        (0..spec.entries.len())
+            .map_while(|i| {
+                let y = area.y + 1 + i as u16;
+                (y < area.bottom()).then(|| (i, Rect::new(area.x, y, area.width, 1)))
+            })
+            .collect()
+    }
+
+    /// Record the panel's hoverable rows and tint the one under the pointer.
+    /// Nothing is hoverable under the help overlay.
+    fn paint_hover(&mut self, frame: &mut Frame, rects: Vec<Rect>, theme: &Theme) {
+        self.hover_rects = if self.show_help { Vec::new() } else { rects };
+        if let Some(rect) = self.hover.current_in(&self.hover_rects) {
+            crate::tui::components::hover::paint_hover_bg(frame, rect, theme.selection);
         }
     }
 
@@ -1222,27 +1523,29 @@ impl NewSessionDialog {
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
-        // Base fields: Scratch, Title, Path, YOLO, Worktree, Group + close hint
-        let base_height: u16 = 20;
+        // Base fields: Scratch, Path, Title, More options, YOLO, AoE tools, Worktree, Group + close hint
+        let base_height: u16 = 24;
         let dialog_height: u16 = base_height
+            + if self.has_prompt() { 3 } else { 0 }
             + if has_profile_selection { 3 } else { 0 }
             + if has_tool_selection { 3 } else { 0 }
             + if has_sandbox { 3 } else { 0 }
-            + if show_sandbox_options_help { 12 } else { 0 };
+            + if self.has_issue_text() { 3 } else { 0 }
+            + if show_sandbox_options_help { 12 } else { 0 }
+            + 3;
 
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border))
-            .title(" New Session Help ")
-            .title_style(Style::default().fg(theme.title).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let block = crate::tui::dialogs::toned_dialog_block(
+            " New Session Help ",
+            theme.border,
+            theme.title,
+        );
+        let (_, inner) = crate::tui::dialogs::render_dialog_frame(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            block,
+        );
 
         let mut lines: Vec<Line> = Vec::new();
 
@@ -1250,11 +1553,13 @@ impl NewSessionDialog {
         // not silently shift every condition by one.
         for help in FIELD_HELP {
             let show = match help.name {
+                "Prompt" => self.has_prompt(),
                 "Profile" => has_profile_selection,
-                "Tool" => has_tool_selection,
+                "Agent" => has_tool_selection,
                 "YOLO Mode" => !self.selected_tool_always_yolo(),
+                "Issue text" => self.has_issue_text(),
                 "Sandbox" => has_sandbox,
-                "Image" | "Environment" => show_sandbox_options_help,
+                "Image" | "Environment" | "Host hook env" => show_sandbox_options_help,
                 _ => true,
             };
             if !show {
@@ -1282,137 +1587,105 @@ impl NewSessionDialog {
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn render_loading(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let needs_extra_line = self.sandbox_enabled;
-        let show_hook_output = self.has_hooks;
-        let max_output_lines: usize = 6;
-
-        let dialog_width: u16 = if show_hook_output {
-            70
-        } else if needs_extra_line {
-            55
-        } else {
-            50
+    /// The Ctrl+O editor: the provider text behind a suggestion's prompt, when
+    /// there is one, above the editable prompt. Both are hard-wrapped by cell
+    /// width so the row count is exact; source rows past the area fold into a count.
+    fn render_prompt_editor(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let width = PROMPT_EDITOR_WIDTH.min(area.width);
+        let cols = usize::from(width.saturating_sub(2)).max(1);
+        let source: Vec<String> = match &self.prompt_origin {
+            Some(origin) => match origin.source_text.as_deref() {
+                Some(text) => text
+                    .lines()
+                    .flat_map(|line| wrap_cells(&prompt_display(line), cols))
+                    .collect(),
+                None => vec!["No source text.".to_string()],
+            },
+            None => Vec::new(),
         };
-        let dialog_height: u16 = if show_hook_output {
-            (6 + max_output_lines as u16).min(area.height)
-        } else if needs_extra_line {
-            9
+        // One cell short of the inner width, so the cursor past a full row stays on it.
+        let wrapped = wrap_prompt(self.prompt.value(), cols.saturating_sub(1));
+        let prompt_rows = wrapped.len().clamp(1, PROMPT_MAX_ROWS * 2);
+        // Prompt header and rows, the close hint, the two border rows, and for
+        // a source its header, rows and a blank line.
+        let fixed = 1 + prompt_rows + 1 + 2 + if source.is_empty() { 0 } else { 2 };
+        let max_source = usize::from(area.height)
+            .saturating_sub(fixed)
+            .min(source.len());
+        let source_rows = if source.len() > max_source {
+            max_source.saturating_sub(1)
         } else {
-            7
+            max_source
         };
-
-        let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let title = if show_hook_output {
-            " Running Hooks "
+        let hidden = source.len() - source_rows;
+        let source_height = if source.is_empty() {
+            0
         } else {
-            " Creating Session "
+            2 + source_rows + usize::from(hidden > 0)
         };
+        let height = (fixed - if source.is_empty() { 0 } else { 2 } + source_height) as u16;
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .title(title)
-            .title_style(Style::default().fg(theme.title).bold());
+        let block = crate::tui::dialogs::toned_dialog_block(" Prompt ", theme.border, theme.title);
+        let (_, inner) =
+            crate::tui::dialogs::render_dialog_frame(frame, area, width, height, block);
 
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
-
-        let spinner = spinners::orbit()
-            .set_interval(std::time::Duration::from_millis(400))
-            .current_frame();
-
-        if show_hook_output {
-            let mut lines = vec![];
-
-            let status_text = if let Some(ref cmd) = self.current_hook {
-                let max_cmd_len = (dialog_width as usize).saturating_sub(12);
-                if cmd.len() > max_cmd_len {
-                    let truncated: String =
-                        cmd.chars().take(max_cmd_len.saturating_sub(3)).collect();
-                    format!("{}...", truncated)
-                } else {
-                    cmd.clone()
-                }
-            } else {
-                "Preparing...".to_string()
-            };
-
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", spinner),
-                    Style::default().fg(theme.accent).bold(),
-                ),
-                Span::styled(status_text, Style::default().fg(theme.text)),
-            ]));
-
-            let output_start = self.hook_output.len().saturating_sub(max_output_lines);
-            let visible_lines = &self.hook_output[output_start..];
-            let inner_width = (dialog_width as usize).saturating_sub(6);
-
-            for line in visible_lines {
-                let truncated = if line.len() > inner_width {
-                    let t: String = line.chars().take(inner_width.saturating_sub(3)).collect();
-                    format!("{}...", t)
-                } else {
-                    line.clone()
-                };
-                lines.push(Line::from(Span::styled(
-                    format!("  {}", truncated),
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(origin) = &self.prompt_origin {
+            lines.push(Line::styled(
+                prompt_display(&format!("From {}, not checked by AoE", origin.provider)),
+                Style::default().fg(theme.dimmed),
+            ));
+            lines.extend(
+                source
+                    .iter()
+                    .take(source_rows)
+                    .map(|row| Line::styled(row.clone(), Style::default().fg(theme.text))),
+            );
+            if hidden > 0 {
+                lines.push(Line::styled(
+                    format!("\u{2026} {hidden} more lines"),
                     Style::default().fg(theme.dimmed),
-                )));
+                ));
             }
-
-            let used = 1 + visible_lines.len();
-            let available = dialog_height.saturating_sub(4) as usize;
-            for _ in used..available {
-                lines.push(Line::from(""));
-            }
-
-            lines.push(Line::from(vec![
-                Span::styled(" Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Esc", Style::default().fg(theme.hint)),
-                Span::styled(" to cancel", Style::default().fg(theme.dimmed)),
-            ]));
-
-            frame.render_widget(Paragraph::new(lines), inner);
-        } else {
-            let loading_text = if self.sandbox_enabled {
-                "Setting up sandbox..."
-            } else {
-                "Creating session..."
-            };
-
-            let mut lines = vec![
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        format!("  {} ", spinner),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                    Span::styled(loading_text, Style::default().fg(theme.text)),
-                ]),
-            ];
-
-            if needs_extra_line {
-                lines.push(Line::from(Span::styled(
-                    "    (first time may take a few minutes)",
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-
             lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled("  Press ", Style::default().fg(theme.dimmed)),
-                Span::styled("Esc", Style::default().fg(theme.hint)),
-                Span::styled(" to cancel", Style::default().fg(theme.dimmed)),
-            ]));
-
-            frame.render_widget(Paragraph::new(lines), inner);
         }
+        let prompt_top = lines.len() as u16 + 1;
+        lines.push(Line::styled(
+            "Prompt",
+            Style::default().fg(theme.accent).underlined(),
+        ));
+        let cursor = self.prompt.cursor();
+        let cursor_row = wrapped
+            .iter()
+            .rposition(|(first, _)| *first <= cursor)
+            .unwrap_or(0);
+        let start = (cursor_row + 1).saturating_sub(prompt_rows);
+        for row in start..start + prompt_rows {
+            let text = wrapped.get(row).map_or("", |(_, text)| text.as_str());
+            lines.push(Line::styled(
+                text.to_owned(),
+                Style::default().fg(theme.text),
+            ));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("Esc", Style::default().fg(theme.hint)),
+            Span::styled(" or ", Style::default().fg(theme.dimmed)),
+            Span::styled("Ctrl+O", Style::default().fg(theme.hint)),
+            Span::styled(" to close, ", Style::default().fg(theme.dimmed)),
+            Span::styled("Enter", Style::default().fg(theme.hint)),
+            Span::styled(" adds a line", Style::default().fg(theme.dimmed)),
+        ]));
+        frame.render_widget(Paragraph::new(lines), inner);
+
+        let (first, text) = &wrapped[cursor_row];
+        let col: usize = text
+            .chars()
+            .take(cursor - first)
+            .map(|c| c.width().unwrap_or(0))
+            .sum();
+        frame.set_cursor_position(Position::new(
+            inner.x + (col as u16).min(inner.width.saturating_sub(1)),
+            inner.y + prompt_top + (cursor_row - start) as u16,
+        ));
     }
 }

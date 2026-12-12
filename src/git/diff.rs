@@ -1,16 +1,13 @@
-//! Git diff computation module
-//!
-//! Provides functionality for computing diffs between branches/commits
-//! and the working directory.
+//! Diffs between a branch or commit and the working directory.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use similar::{ChangeTag, TextDiff};
 
 use super::error::{GitError, Result};
 
-/// Status of a file in the diff
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
     Added,
@@ -23,7 +20,6 @@ pub enum FileStatus {
 }
 
 impl FileStatus {
-    /// Returns a single character indicator for the status
     pub fn indicator(&self) -> char {
         match self {
             FileStatus::Added => 'A',
@@ -36,7 +32,6 @@ impl FileStatus {
         }
     }
 
-    /// Returns a human-readable label
     pub fn label(&self) -> &'static str {
         match self {
             FileStatus::Added => "added",
@@ -50,74 +45,104 @@ impl FileStatus {
     }
 }
 
-/// Represents a file that has changed
 #[derive(Debug, Clone)]
 pub struct DiffFile {
-    /// Path to the file (relative to repo root)
+    /// Relative to the repo root.
     pub path: PathBuf,
-    /// Previous path if renamed
     pub old_path: Option<PathBuf>,
-    /// Status of the change
     pub status: FileStatus,
-    /// Number of lines added
     pub additions: usize,
-    /// Number of lines deleted
     pub deletions: usize,
 }
 
-/// A single line in a diff with change information
 #[derive(Debug, Clone)]
 pub struct DiffLine {
-    /// The type of change
     pub tag: ChangeTag,
-    /// Line number in old file (None for insertions)
+    /// `None` for an insertion.
     pub old_line_num: Option<usize>,
-    /// Line number in new file (None for deletions)
+    /// `None` for a deletion.
     pub new_line_num: Option<usize>,
-    /// The actual content of the line
     pub content: String,
 }
 
-/// A hunk (group of changes) in a diff
+/// A group of changes in a diff.
 #[derive(Debug, Clone)]
 pub struct DiffHunk {
-    /// Starting line in old file
     pub old_start: usize,
-    /// Number of lines in old file
     pub old_lines: usize,
-    /// Starting line in new file
     pub new_start: usize,
-    /// Number of lines in new file
     pub new_lines: usize,
-    /// Lines in this hunk
     pub lines: Vec<DiffLine>,
 }
 
-/// Complete diff for a single file
 #[derive(Debug, Clone)]
 pub struct FileDiff {
-    /// The file being diffed
     pub file: DiffFile,
-    /// Hunks of changes
     pub hunks: Vec<DiffHunk>,
-    /// Whether this is a binary file
     pub is_binary: bool,
 }
 
-/// Compute the list of changed files between a base branch and the working directory.
-/// Uses the merge-base of HEAD and the base branch, so only changes introduced
-/// on the current branch are shown (matching GitHub PR diff behavior).
+/// What a diff compares the working tree against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffBase<'a> {
+    /// The merge-base of HEAD and this branch, so only the branch's changes show.
+    Branch(&'a str),
+    /// HEAD, so only uncommitted changes show.
+    Head,
+}
+
+fn base_tree<'r>(repo: &'r git2::Repository, base: DiffBase<'_>) -> Result<git2::Tree<'r>> {
+    match base {
+        DiffBase::Branch(branch) => get_merge_base_tree(repo, branch),
+        DiffBase::Head => match repo.head() {
+            Ok(head) => Ok(head.peel_to_tree()?),
+            // An unborn branch has nothing committed: everything is uncommitted.
+            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
+                Ok(repo.find_tree(repo.treebuilder(None)?.write()?)?)
+            }
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+/// Changed files between a base branch and the working directory, from the
+/// merge-base of HEAD and the base, so only this branch's changes show.
 pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<DiffFile>> {
+    compute_changed_files_against(repo_path, DiffBase::Branch(base_branch))
+}
+
+/// Changed files between `base` and the working directory.
+pub fn compute_changed_files_against(
+    repo_path: &Path,
+    base: DiffBase<'_>,
+) -> Result<Vec<DiffFile>> {
+    Ok(scan_changed_files(repo_path, base, false)?.0)
+}
+
+/// Like `compute_changed_files_against`, plus each file's base blob id (hex),
+/// read from the diff delta. Files with no base side (added, untracked) have none.
+pub fn compute_changed_files_with_base_ids(
+    repo_path: &Path,
+    base: DiffBase<'_>,
+) -> Result<(Vec<DiffFile>, HashMap<PathBuf, String>)> {
+    scan_changed_files(repo_path, base, true)
+}
+
+fn scan_changed_files(
+    repo_path: &Path,
+    base: DiffBase<'_>,
+    collect_base_ids: bool,
+) -> Result<(Vec<DiffFile>, HashMap<PathBuf, String>)> {
     let repo = super::open_repo_at(repo_path)?;
 
-    let base_tree = get_merge_base_tree(&repo, base_branch)?;
+    let base_tree = base_tree(&repo, base)?;
 
     // Create diff options
     let mut opts = git2::DiffOptions::new();
     opts.include_untracked(true);
     opts.recurse_untracked_dirs(true);
 
-    // Get diff from base tree to working directory (includes index)
+    // Base tree to working directory through the index, as `git diff <base>` does.
     let diff = repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))?;
 
     // Find renames/copies
@@ -128,6 +153,7 @@ pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<
     diff.find_similar(Some(&mut find_opts))?;
 
     let mut files = Vec::new();
+    let mut base_ids: HashMap<PathBuf, String> = HashMap::new();
     let mut stats_map: HashMap<PathBuf, (usize, usize)> = HashMap::new();
 
     // First pass: collect stats
@@ -170,6 +196,11 @@ pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<
 
         let (additions, deletions) = stats_map.get(&path).copied().unwrap_or((0, 0));
 
+        let old_id = delta.old_file().id();
+        if collect_base_ids && !old_id.is_zero() {
+            base_ids.insert(path.clone(), old_id.to_string());
+        }
+
         files.push(DiffFile {
             path,
             old_path,
@@ -209,21 +240,39 @@ pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<
     // Sort by path for consistent ordering
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    Ok(files)
+    Ok((files, base_ids))
 }
 
-/// Resolve a reference to a commit (branch name, tag, or commit hash)
+/// Resolve a branch name, tag, or commit hash to a commit.
 fn get_commit_from_ref<'a>(
     repo: &'a git2::Repository,
     reference: &str,
 ) -> Result<git2::Commit<'a>> {
+    let remote_ref = format!("origin/{}", reference);
+
     // Try as a local branch
     if let Ok(branch) = repo.find_branch(reference, git2::BranchType::Local) {
-        return Ok(branch.get().peel_to_commit()?);
+        let local_commit = branch.get().peel_to_commit()?;
+        // When the local branch is strictly behind its `origin/<ref>`
+        // tracking counterpart (local is a strict ancestor, no
+        // divergence), diff against the remote tip instead. This matches
+        // GitHub PR semantics and stops a stale local base from rendering
+        // upstream churn as session changes. See #1029, #1951, #2164.
+        if let Ok(remote) = repo.find_branch(&remote_ref, git2::BranchType::Remote) {
+            if let Ok(remote_commit) = remote.get().peel_to_commit() {
+                if local_commit.id() != remote_commit.id()
+                    && repo
+                        .graph_descendant_of(remote_commit.id(), local_commit.id())
+                        .unwrap_or(false)
+                {
+                    return Ok(remote_commit);
+                }
+            }
+        }
+        return Ok(local_commit);
     }
 
     // Try as a remote branch
-    let remote_ref = format!("origin/{}", reference);
     if let Ok(branch) = repo.find_branch(&remote_ref, git2::BranchType::Remote) {
         return Ok(branch.get().peel_to_commit()?);
     }
@@ -234,13 +283,10 @@ fn get_commit_from_ref<'a>(
         .map_err(|_| GitError::BranchNotFound(reference.to_string()))
 }
 
-/// Get the merge-base tree between HEAD and the given reference.
-/// This produces GitHub-style PR diffs: only changes introduced on the
-/// current branch are shown, excluding new commits on the base branch
-/// that haven't been merged in yet.
-///
-/// Falls back to the ref's tip tree if HEAD can't be resolved (e.g.
-/// on an unborn branch or when comparing against HEAD itself).
+/// The merge-base tree between HEAD and `reference`, so a diff excludes
+/// commits added to the base since the branch forked. Falls back to the
+/// ref's tip tree when HEAD does not resolve (unborn branch, or HEAD
+/// itself).
 fn get_merge_base_tree<'a>(repo: &'a git2::Repository, reference: &str) -> Result<git2::Tree<'a>> {
     let base_commit = get_commit_from_ref(repo, reference)?;
 
@@ -259,10 +305,8 @@ fn get_merge_base_tree<'a>(repo: &'a git2::Repository, reference: &str) -> Resul
     Ok(base_commit.tree()?)
 }
 
-/// Check whether the merge-base between HEAD and the given base branch can
-/// be computed. Returns `Some(warning)` if the diff will fall back to
-/// comparing against the branch tip directly (which includes unrelated
-/// changes from the base branch).
+/// `Some(warning)` when no merge-base can be computed, so the diff will
+/// compare against the branch tip and include unrelated base changes.
 pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<String> {
     let repo = match super::open_repo_at(repo_path) {
         Ok(r) => r,
@@ -315,9 +359,7 @@ pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<St
     }
 }
 
-/// Compute the full diff for a specific file.
-/// Uses the merge-base of HEAD and the base branch so only changes from
-/// the current branch are shown.
+/// Full diff for one file, against the merge-base of HEAD and the base.
 pub fn compute_file_diff(
     repo_path: &Path,
     file_path: &Path,
@@ -332,7 +374,7 @@ pub fn compute_file_diff(
         new_content,
         is_binary,
         status,
-    } = read_file_state(&repo, &workdir, file_path, base_branch)?;
+    } = read_file_state(&repo, &workdir, file_path, DiffBase::Branch(base_branch))?;
 
     if is_binary {
         return Ok(FileDiff {
@@ -423,13 +465,10 @@ pub fn compute_file_diff(
     })
 }
 
-/// Raw old/new contents of a single file plus its status.
-///
-/// Feeds the contents-based diff endpoint, which lets the web client parse
-/// and render diffs itself (via `@pierre/diffs`) instead of consuming
-/// server-computed hunks. Additions/deletions are intentionally absent: the
-/// renderer derives them, and the file-list endpoint already carries per-file
-/// counts for the sidebar.
+/// Raw old and new contents of one file plus its status, for the endpoint
+/// the web client renders itself via `@pierre/diffs`. No addition or
+/// deletion counts: the renderer derives them and the file list already
+/// carries them.
 #[derive(Debug, Clone)]
 pub struct FileContents {
     pub path: PathBuf,
@@ -437,27 +476,32 @@ pub struct FileContents {
     pub status: FileStatus,
     pub old_content: String,
     pub new_content: String,
-    /// Unified diff of old → new, computed server-side so the web client can
-    /// parse it as text instead of re-running a (slow, main-thread) diff
-    /// algorithm on the raw contents. Empty for binary files.
+    /// Unified diff of old against new, computed here so the client parses
+    /// text rather than re-running the diff on its main thread. Empty for a
+    /// binary file.
     pub patch: String,
     pub is_binary: bool,
 }
 
-/// Read the old (base-tree) and new (working-dir) contents of a single file
-/// plus a server-computed unified diff of the two.
-///
-/// The diff is computed here, natively, precisely so the web client never
-/// has to: `@pierre/diffs` parses the patch text and only offloads
-/// highlighting to its worker pool.
+/// Base-tree and working-dir contents of one file, plus a unified diff of
+/// the two computed here so the client only parses it.
 pub fn compute_file_contents(
     repo_path: &Path,
     file_path: &Path,
     base_branch: &str,
 ) -> Result<FileContents> {
+    compute_file_contents_against(repo_path, file_path, DiffBase::Branch(base_branch))
+}
+
+/// [`compute_file_contents`] against any [`DiffBase`].
+pub fn compute_file_contents_against(
+    repo_path: &Path,
+    file_path: &Path,
+    base: DiffBase<'_>,
+) -> Result<FileContents> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?.to_path_buf();
-    let state = read_file_state(&repo, &workdir, file_path, base_branch)?;
+    let state = read_file_state(&repo, &workdir, file_path, base)?;
     // libgit2's xdiff, not the `similar` crate: xdiff is C compiled optimized
     // regardless of cargo profile and carries git's pathological-input
     // heuristics. `similar`'s Myers took ~20s on a +10k/-13k lockfile churn
@@ -496,15 +540,14 @@ struct FileState {
     status: FileStatus,
 }
 
-/// Read a file's base-tree and working-dir contents, detect binary, and
-/// classify its status (added/deleted/modified/conflicted).
+/// Base-tree and working-dir contents, the binary flag, and the status.
 fn read_file_state(
     repo: &git2::Repository,
     workdir: &Path,
     file_path: &Path,
-    base_branch: &str,
+    base: DiffBase<'_>,
 ) -> Result<FileState> {
-    let base_tree = get_merge_base_tree(repo, base_branch)?;
+    let base_tree = base_tree(repo, base)?;
 
     // Get old content from base tree (as bytes first to check for binary)
     let old_bytes = get_blob_bytes(repo, &base_tree, file_path);
@@ -567,7 +610,7 @@ fn read_file_state(
     })
 }
 
-/// Get raw bytes of a blob from a tree by path
+/// Raw bytes of a blob in a tree.
 fn get_blob_bytes(repo: &git2::Repository, tree: &git2::Tree, path: &Path) -> Option<Vec<u8>> {
     let entry = tree.get_path(path).ok()?;
     let obj = entry.to_object(repo).ok()?;
@@ -575,12 +618,62 @@ fn get_blob_bytes(repo: &git2::Repository, tree: &git2::Tree, path: &Path) -> Op
     Some(blob.content().to_vec())
 }
 
-/// Check if raw bytes appear to be binary (null byte heuristic)
+/// Null-byte heuristic for binary content.
 fn is_binary_bytes(content: &[u8]) -> bool {
     content.iter().take(8000).any(|&b| b == 0)
 }
 
-/// Get the content of a file from the working directory
+/// Full working-directory contents of a tracked file that has no diff against
+/// the base branch (an agent-cited but unchanged file). See #1810.
+#[derive(Debug, Clone)]
+pub struct FullFileContents {
+    pub content: String,
+    pub is_binary: bool,
+}
+
+/// Full contents of an unchanged, agent-cited file, for the structured-view
+/// viewer's full-file fallback (#1810).
+///
+/// Membership is gated on the path being a tracked blob in `HEAD`, which
+/// excludes `.git/` internals, gitignored secrets, and submodule gitlinks.
+/// The contents come from the working directory via the caller's already
+/// containment-checked `canonical_path`, so what renders is what the agent
+/// saw. `Ok(None)` for anything else, so the caller answers `404` without
+/// disclosing whether an untracked file exists.
+pub fn compute_unchanged_file_contents(
+    repo_path: &Path,
+    file_path: &Path,
+    canonical_path: &Path,
+) -> Result<Option<FullFileContents>> {
+    let repo = super::open_repo_at(repo_path)?;
+    // Unborn HEAD (no commits yet) means nothing is tracked.
+    let head_tree = match repo.head().and_then(|h| h.peel_to_tree()) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    // Only serve tracked blobs. Directories (trees) and submodules (gitlink
+    // commits) are rejected, as are paths absent from HEAD (untracked/ignored).
+    match head_tree.get_path(file_path) {
+        Ok(entry) if entry.kind() == Some(git2::ObjectType::Blob) => {}
+        _ => return Ok(None),
+    }
+    // `canonical_path` is the already-resolved working-dir path; require a
+    // regular file so a cited directory or special file yields 404, not a read
+    // error.
+    if !canonical_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(canonical_path).map_err(GitError::IoError)?;
+    let is_binary = is_binary_bytes(&bytes);
+    let content = if is_binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok(Some(FullFileContents { content, is_binary }))
+}
+
+/// Working-directory contents of a file.
 pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<String> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
@@ -589,7 +682,7 @@ pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<St
     std::fs::read_to_string(&full_path).map_err(GitError::IoError)
 }
 
-/// Save content to a file in the working directory
+/// Write contents to a file in the working directory.
 pub fn save_working_file_content(repo_path: &Path, file_path: &Path, content: &str) -> Result<()> {
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
@@ -603,7 +696,7 @@ pub fn save_working_file_content(repo_path: &Path, file_path: &Path, content: &s
     std::fs::write(&full_path, content).map_err(GitError::IoError)
 }
 
-/// List available branches in the repository
+/// Local branch names.
 pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
     let repo = super::open_repo_at(repo_path)?;
     let mut branches = Vec::new();
@@ -633,19 +726,16 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
 /// One entry returned by [`list_branches_with_remotes`].
 #[derive(Debug, Clone)]
 pub struct BranchEntry {
-    /// Short branch name (e.g. `feature/x`). For remote-only branches
-    /// the remote prefix (`origin/`) is stripped; pass the short name
-    /// to `create_worktree` and it resolves the remote internally.
+    /// Short name, with any remote prefix stripped; `create_worktree`
+    /// resolves the remote itself.
     pub name: String,
-    /// True if the branch only exists on the remote (no matching local
-    /// branch). The UI surfaces this so the user knows the new
-    /// worktree will fetch + branch from the remote tip.
+    /// No matching local branch, so a new worktree fetches and branches
+    /// from the remote tip. Surfaced in the UI.
     pub remote_only: bool,
 }
 
-/// List local branches plus remote-only branches (stripped of their
-/// remote prefix). Used by the worktree base-branch picker so users
-/// can pick a teammate's branch they haven't fetched locally. See #948.
+/// Local branches plus remote-only ones, so the base-branch picker can
+/// offer a teammate's unfetched branch (#948).
 pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> {
     let repo = super::open_repo_at(repo_path)?;
     let mut locals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -695,35 +785,128 @@ pub fn list_branches_with_remotes(repo_path: &Path) -> Result<Vec<BranchEntry>> 
     Ok(entries)
 }
 
-/// Get the default branch name (main or master).
-/// Delegates to `GitWorktree::detect_default_branch` which also checks
-/// remote tracking refs as a fallback.
+/// The default branch name, via `GitWorktree::detect_default_branch`.
 pub fn get_default_branch(repo_path: &Path) -> Result<String> {
     let git_wt = super::GitWorktree::new(repo_path.to_path_buf())?;
     git_wt.detect_default_branch()
 }
 
-/// Get the default base ref for diffing as a remote-qualified ref name
-/// when the freshest copy lives on a non-default remote. Falls back to
-/// the short branch name when the picked candidate is local.
-///
-/// Use this (not `get_default_branch`) for diff base resolution, so
-/// fork + `upstream` layouts compare against `upstream/main` instead
-/// of a stale local `main`. See issue #1029.
+/// The default diff base, remote-qualified when the freshest copy lives on
+/// a non-default remote and short when the pick is local. Diff resolution
+/// uses this rather than `get_default_branch`, so a fork with an `upstream`
+/// compares against `upstream/main` instead of a stale local `main`
+/// (#1029).
 pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
     let git_wt = super::GitWorktree::new(repo_path.to_path_buf())?;
     Ok(git_wt.detect_default_branch_info()?.qualified_ref())
 }
 
-/// Returns `Ok(())` when `reference` resolves to a commit in the repo at
-/// `repo_path` using the same resolution chain (`local branch`,
-/// `origin/<ref>` tracking branch, `revparse_single`) that
-/// `compute_changed_files` consults. Used by the CLI to validate
-/// user-provided refs (e.g. `aoe session set-base`) before persisting
-/// a per-session diff base override. See #970.
-pub fn validate_ref(repo_path: &Path, reference: &str) -> Result<()> {
+type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
+
+pub(crate) struct CheckoutProof {
+    common_dir: (PathBuf, Option<CheckoutPathStamp>),
+    paths: [(PathBuf, Option<CheckoutPathStamp>); 6],
+}
+
+impl CheckoutProof {
+    pub(crate) fn common_dir(&self) -> &Path {
+        &self.common_dir.0
+    }
+
+    fn stamp(path: &Path) -> std::io::Result<Option<CheckoutPathStamp>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some((
+                crate::process::metadata_identity(&metadata),
+                if metadata.is_file() {
+                    Some(metadata.modified()?)
+                } else {
+                    None
+                },
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn observe(path: PathBuf) -> std::io::Result<(PathBuf, Option<CheckoutPathStamp>)> {
+        let stamp = Self::stamp(&path)?;
+        Ok((path, stamp))
+    }
+
+    fn still_current(&self) -> bool {
+        std::iter::once(&self.common_dir)
+            .chain(&self.paths)
+            .all(|(path, before)| Self::stamp(path).is_ok_and(|after| after == *before))
+    }
+
+    /// `None` means the checkout changed, rather than the ref going missing.
+    pub(crate) fn recheck_ref(&self, repo_path: &Path, reference: &str) -> Option<bool> {
+        if !self.still_current() {
+            return None;
+        }
+        let repo = git2::Repository::open(repo_path).ok()?;
+        if repo.commondir() != self.common_dir.0 {
+            return None;
+        }
+        let resolves = get_commit_from_ref(&repo, reference).is_ok();
+        self.still_current().then_some(resolves)
+    }
+}
+
+/// Validate a ref in the recorded checkout. AoE-owned checkouts must be linked worktrees.
+pub(crate) fn validate_ref(
+    repo_path: &Path,
+    reference: &str,
+    main_repo_path: Option<&Path>,
+    managed: bool,
+) -> anyhow::Result<CheckoutProof> {
+    let checkout = CheckoutProof::observe(repo_path.to_owned())?;
+    anyhow::ensure!(checkout.1.is_some(), "Checkout path is missing");
+    let gitfile = CheckoutProof::observe(repo_path.join(".git"))?;
     let repo = git2::Repository::open(repo_path)?;
-    get_commit_from_ref(&repo, reference).map(|_| ())
+    let proof = CheckoutProof {
+        common_dir: CheckoutProof::observe(repo.commondir().to_owned())?,
+        paths: [
+            checkout,
+            gitfile,
+            CheckoutProof::observe(repo.path().to_owned())?,
+            CheckoutProof::observe(repo.path().join("commondir"))?,
+            CheckoutProof::observe(repo.path().join("HEAD"))?,
+            CheckoutProof::observe(repo.path().join("gitdir"))?,
+        ],
+    };
+    if managed || repo.is_worktree() {
+        let admin = repo.path().canonicalize()?;
+        let common_dir = repo.commondir().canonicalize()?;
+        anyhow::ensure!(
+            repo.is_worktree()
+                && (!managed || repo_path.symlink_metadata()?.is_dir())
+                && repo_path.join(".git").symlink_metadata()?.is_file()
+                && admin.parent() == Some(common_dir.join("worktrees").as_path())
+                && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
+            "Checkout is no longer a worktree of its repository"
+        );
+    }
+    if let Some(main_repo_path) = main_repo_path {
+        let main = git2::Repository::open(main_repo_path)?;
+        anyhow::ensure!(
+            repo.commondir().canonicalize()? == main.commondir().canonicalize()?,
+            "Checkout does not belong to its recorded repository"
+        );
+        if !repo.is_worktree() {
+            let recorded = main
+                .workdir()
+                .context("Recorded repository has no checkout")?;
+            let opened = repo.workdir().context("Repository has no checkout")?;
+            let checkout = repo_path.canonicalize()?;
+            anyhow::ensure!(
+                checkout == recorded.canonicalize()? && checkout == opened.canonicalize()?,
+                "Checkout is not the recorded main worktree"
+            );
+        }
+    }
+    get_commit_from_ref(&repo, reference)?;
+    Ok(proof)
 }
 
 #[cfg(test)]
@@ -757,7 +940,7 @@ mod tests {
         (dir, repo)
     }
 
-    /// Helper to create a commit on the current branch
+    /// Commit on the current branch.
     fn commit_file(repo: &git2::Repository, path: &str, content: &str, message: &str) {
         let dir = repo.workdir().unwrap();
         let file_path = dir.join(path);
@@ -779,16 +962,118 @@ mod tests {
             .unwrap();
     }
 
-    /// Ensure a local branch exists at the given commit.
-    /// This keeps tests stable when git init defaults to `main` vs `master`.
+    #[test]
+    fn each_diff_base_compares_the_working_tree_against_its_own_tree() {
+        let (dir, repo) = setup_test_repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("base", &head, false).unwrap();
+        commit_file(&repo, "committed.txt", "on the branch\n", "branch work");
+        fs::write(dir.path().join("test.txt"), "line 1\nchanged\nline 3\n").unwrap();
+        fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.path().join("ignored.txt"), "never\n").unwrap();
+
+        fs::write(dir.path().join("turn.txt"), "made this turn\n").unwrap();
+        fs::remove_file(dir.path().join("test.txt")).unwrap();
+
+        let paths = |base| {
+            compute_changed_files_against(dir.path(), base)
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.path.to_string_lossy().into_owned(), f.status))
+                .collect::<Vec<_>>()
+        };
+        use FileStatus::*;
+        assert_eq!(
+            paths(DiffBase::Branch("base")),
+            [
+                (".gitignore".into(), Untracked),
+                ("committed.txt".into(), Added),
+                ("test.txt".into(), Deleted),
+                ("turn.txt".into(), Untracked),
+                ("untracked.txt".into(), Untracked),
+            ]
+        );
+        assert_eq!(
+            paths(DiffBase::Head),
+            [
+                (".gitignore".into(), Untracked),
+                ("test.txt".into(), Deleted),
+                ("turn.txt".into(), Untracked),
+                ("untracked.txt".into(), Untracked),
+            ]
+        );
+    }
+
+    #[test]
+    fn base_id_changes_when_only_the_base_blob_changes() {
+        let (dir, repo) = setup_test_repo();
+        commit_file(&repo, "a.txt", "one\n", "add a");
+        fs::write(dir.path().join("a.txt"), "worktree\n").unwrap();
+        let id = |p: &str| {
+            compute_changed_files_with_base_ids(dir.path(), DiffBase::Head)
+                .unwrap()
+                .1
+                .remove(Path::new(p))
+        };
+        let before = id("a.txt").expect("a tracked file has a base blob");
+
+        // Move the base: commit a different blob, then restore the same worktree content.
+        commit_file(&repo, "a.txt", "two\n", "change a");
+        fs::write(dir.path().join("a.txt"), "worktree\n").unwrap();
+        let after = id("a.txt").unwrap();
+        assert_ne!(before, after);
+
+        fs::write(dir.path().join("new.txt"), "x\n").unwrap();
+        assert_eq!(id("new.txt"), None, "an untracked file has no base side");
+    }
+
+    #[test]
+    fn uncommitted_changes_on_an_unborn_branch_are_the_whole_tree() {
+        let dir = TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        fs::write(dir.path().join("first.txt"), "hello\n").unwrap();
+        let files = compute_changed_files_against(dir.path(), DiffBase::Head).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, Path::new("first.txt"));
+
+        // A HEAD that names a commit the store lacks is an error, not an empty repository.
+        let (dir, _repo) = setup_test_repo();
+        fs::write(
+            dir.path().join(".git/HEAD"),
+            format!("{}\n", "1".repeat(40)),
+        )
+        .unwrap();
+        assert!(compute_changed_files_against(dir.path(), DiffBase::Head).is_err());
+    }
+
+    /// Only tracked blobs are served: an untracked secret (#1810) and `.git`
+    /// internals both exist on disk but must 404.
+    #[test]
+    fn unchanged_file_contents_serves_only_tracked_blobs() {
+        let (dir, _repo) = setup_test_repo();
+        fs::write(dir.path().join(".env"), "API_KEY=supersecret\n").unwrap();
+        for (path, expected) in [
+            ("test.txt", Some("line 1\nline 2\nline 3\n")),
+            (".env", None),
+            (".git/config", None),
+        ] {
+            let canonical = dir.path().join(path).canonicalize().unwrap();
+            let out =
+                compute_unchanged_file_contents(dir.path(), Path::new(path), &canonical).unwrap();
+            assert_eq!(out.as_ref().map(|c| c.content.as_str()), expected, "{path}");
+            assert!(out.is_none_or(|c| !c.is_binary));
+        }
+    }
+
+    /// Pin a branch name, so `git init`'s default does not decide the test.
     fn ensure_local_branch(repo: &git2::Repository, name: &str, commit: &git2::Commit<'_>) {
         if repo.find_branch(name, git2::BranchType::Local).is_err() {
             repo.branch(name, commit, false).unwrap();
         }
     }
 
-    /// Set up a repo with a main branch and a feature branch that diverged.
-    /// main has extra commits that the feature branch doesn't have.
+    /// A repo whose main branch has commits the feature branch forked before.
     fn setup_branching_repo() -> (TempDir, git2::Repository) {
         let dir = TempDir::new().unwrap();
         let repo = git2::Repository::init(dir.path()).unwrap();
@@ -838,36 +1123,12 @@ mod tests {
     fn test_merge_base_excludes_main_only_changes() {
         let (dir, _repo) = setup_branching_repo();
 
-        // We're on the feature branch, comparing against main.
-        // Only feature_only.txt should show up -- NOT main_only.txt
-        // and NOT the main-side modification to shared.txt.
+        // Only feature_only.txt differs from the merge base; main-only additions
+        // and the main-side edit to shared.txt must not show up.
         let files = compute_changed_files(dir.path(), "main").unwrap();
-
         let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-        assert!(
-            paths.contains(&Path::new("feature_only.txt")),
-            "feature_only.txt should appear in diff, got: {:?}",
-            paths
-        );
-        assert!(
-            !paths.contains(&Path::new("main_only.txt")),
-            "main_only.txt should NOT appear (it's a main-only change), got: {:?}",
-            paths
-        );
-        // shared.txt was only modified on main, not on the feature branch,
-        // so it should not appear in the merge-base diff
-        assert!(
-            !paths.contains(&Path::new("shared.txt")),
-            "shared.txt should NOT appear (only changed on main), got: {:?}",
-            paths
-        );
-    }
+        assert_eq!(paths, [Path::new("feature_only.txt")]);
 
-    #[test]
-    fn test_merge_base_file_diff_uses_correct_base() {
-        let (dir, _repo) = setup_branching_repo();
-
-        // The file diff for feature_only.txt should show it as entirely new
         let diff = compute_file_diff(dir.path(), Path::new("feature_only.txt"), "main", 3).unwrap();
         assert_eq!(diff.file.status, FileStatus::Added);
         assert!(diff.file.additions > 0);
@@ -944,84 +1205,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_merge_base_status_ok_when_common_ancestor_exists() {
-        let (dir, _repo) = setup_branching_repo();
-        // Feature branch and main share a common ancestor, so no warning
-        let status = check_merge_base_status(dir.path(), "main");
-        assert!(
-            status.is_none(),
-            "Expected no warning when merge-base exists, got: {:?}",
-            status
-        );
-    }
-
-    #[test]
-    fn test_check_merge_base_status_warns_on_missing_branch() {
-        let (dir, _repo) = setup_test_repo();
-        let status = check_merge_base_status(dir.path(), "nonexistent-branch");
-        assert!(status.is_some(), "Expected warning for missing branch");
-        assert!(
-            status.unwrap().contains("not found"),
-            "Warning should mention branch not found"
-        );
-    }
-
-    #[test]
-    fn test_check_merge_base_status_warns_on_unrelated_histories() {
-        let dir = TempDir::new().unwrap();
-        let repo = git2::Repository::init(dir.path()).unwrap();
-
-        // Create first commit on default branch
-        commit_file(&repo, "file_a.txt", "a\n", "First commit");
-
-        // Create an orphan branch with no shared history
-        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        {
-            fs::write(dir.path().join("file_b.txt"), "b\n").unwrap();
-            let mut index = repo.index().unwrap();
-            index.clear().unwrap();
-            index.add_path(Path::new("file_b.txt")).unwrap();
-            index.write().unwrap();
-            let tree_id = index.write_tree().unwrap();
-            let tree = repo.find_tree(tree_id).unwrap();
-            // Commit with no parents (orphan)
-            let oid = repo
-                .commit(None, &sig, &sig, "Orphan commit", &tree, &[])
-                .unwrap();
-            let commit = repo.find_commit(oid).unwrap();
-            repo.branch("orphan", &commit, false).unwrap();
-        }
-
-        // HEAD is on master/default branch, compare against orphan
-        let status = check_merge_base_status(dir.path(), "orphan");
-        assert!(status.is_some(), "Expected warning for unrelated histories");
-        assert!(
-            status.unwrap().contains("No common ancestor"),
-            "Warning should mention no common ancestor"
-        );
-    }
-
-    #[test]
-    fn test_check_merge_base_status_ok_same_commit() {
-        let (dir, _repo) = setup_test_repo();
-        // Comparing HEAD against HEAD -- same commit, no warning
-        let status = check_merge_base_status(dir.path(), "HEAD");
-        assert!(
-            status.is_none(),
-            "Expected no warning when comparing same commit, got: {:?}",
-            status
-        );
-    }
-
-    #[test]
-    fn test_file_status_indicator() {
-        assert_eq!(FileStatus::Added.indicator(), 'A');
-        assert_eq!(FileStatus::Modified.indicator(), 'M');
-        assert_eq!(FileStatus::Deleted.indicator(), 'D');
-        assert_eq!(FileStatus::Renamed.indicator(), 'R');
-    }
-
-    #[test]
     fn test_compute_changed_files_no_changes() {
         let (dir, _repo) = setup_test_repo();
         let files = compute_changed_files(dir.path(), "HEAD").unwrap();
@@ -1052,21 +1235,6 @@ mod tests {
 
         let files = compute_changed_files(dir.path(), "HEAD").unwrap();
         assert!(files.iter().any(|f| f.status == FileStatus::Untracked));
-    }
-
-    #[test]
-    fn test_compute_file_diff() {
-        let (dir, _repo) = setup_test_repo();
-
-        // Modify the file
-        let file_path = dir.path().join("test.txt");
-        fs::write(&file_path, "line 1 modified\nline 2\nline 3\nnew line 4\n").unwrap();
-
-        let diff = compute_file_diff(dir.path(), Path::new("test.txt"), "HEAD", 3).unwrap();
-
-        assert!(!diff.is_binary);
-        assert!(!diff.hunks.is_empty());
-        assert!(diff.file.additions > 0);
     }
 
     #[test]
@@ -1120,6 +1288,63 @@ mod tests {
     }
 
     #[test]
+    fn check_merge_base_status_warns_only_where_no_base_exists() {
+        let (branching, _repo) = setup_branching_repo();
+        let (plain, _repo) = setup_test_repo();
+        let cases = [
+            // A shared ancestor, and HEAD against itself, both diff cleanly.
+            (branching.path(), "main", None),
+            (plain.path(), "HEAD", None),
+            (plain.path(), "nonexistent-branch", Some("not found")),
+        ];
+        for (repo, base, expected) in cases {
+            let status = check_merge_base_status(repo, base);
+            match expected {
+                None => assert!(status.is_none(), "{base}: {status:?}"),
+                Some(text) => assert!(
+                    status.as_deref().is_some_and(|s| s.contains(text)),
+                    "{base}: {status:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn test_check_merge_base_status_warns_on_unrelated_histories() {
+        let dir = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+
+        // Create first commit on default branch
+        commit_file(&repo, "file_a.txt", "a\n", "First commit");
+
+        // Create an orphan branch with no shared history
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        {
+            fs::write(dir.path().join("file_b.txt"), "b\n").unwrap();
+            let mut index = repo.index().unwrap();
+            index.clear().unwrap();
+            index.add_path(Path::new("file_b.txt")).unwrap();
+            index.write().unwrap();
+            let tree_id = index.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            // Commit with no parents (orphan)
+            let oid = repo
+                .commit(None, &sig, &sig, "Orphan commit", &tree, &[])
+                .unwrap();
+            let commit = repo.find_commit(oid).unwrap();
+            repo.branch("orphan", &commit, false).unwrap();
+        }
+
+        // HEAD is on master/default branch, compare against orphan
+        let status = check_merge_base_status(dir.path(), "orphan");
+        assert!(status.is_some(), "Expected warning for unrelated histories");
+        assert!(
+            status.unwrap().contains("No common ancestor"),
+            "Warning should mention no common ancestor"
+        );
+    }
+
+    #[test]
     fn test_compute_file_contents_matches_diff_inputs() {
         // The contents path must hand back exactly the old/new text the legacy
         // hunk path diffs, so the client-side parse reproduces the same diff.
@@ -1147,51 +1372,59 @@ mod tests {
         }
         assert_eq!(c.old_content, old_from_hunks);
         assert_eq!(c.new_content, new_from_hunks);
+        assert!(!d.is_binary);
+        assert!(d.file.additions > 0);
     }
 
     #[test]
-    fn test_list_branches() {
+    fn branch_listing_sees_local_branches_and_the_default() {
         let (dir, repo) = setup_test_repo();
-
-        // Create another branch
-        let head = repo.head().unwrap();
-        let commit = head.peel_to_commit().unwrap();
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
         repo.branch("feature", &commit, false).unwrap();
 
         let branches = list_branches(dir.path()).unwrap();
-        assert!(!branches.is_empty());
+        assert!(branches.iter().any(|b| b == "feature"), "{branches:?}");
+        assert!(branches.contains(&get_default_branch(dir.path()).unwrap()));
     }
 
     #[test]
-    fn test_get_default_branch() {
-        let (dir, _repo) = setup_test_repo();
-        // Should return the current branch (usually "master" for git init)
-        let branch = get_default_branch(dir.path());
-        assert!(branch.is_ok());
-    }
-
-    #[test]
-    fn test_validate_ref_accepts_existing_branch() {
+    fn validate_ref_accepts_only_a_resolvable_ref() {
         let (dir, repo) = setup_test_repo();
-        let head_name = repo.head().unwrap().shorthand().unwrap().to_string();
-        validate_ref(dir.path(), &head_name).expect("HEAD branch should resolve");
-    }
+        let head = repo.head().unwrap().shorthand().unwrap().to_string();
+        validate_ref(dir.path(), &head, None, false).expect("the HEAD branch resolves");
+        assert!(validate_ref(dir.path(), "definitely-does-not-exist", None, false).is_err());
 
-    #[test]
-    fn test_validate_ref_rejects_missing_branch() {
-        let (dir, _repo) = setup_test_repo();
-        let err = validate_ref(dir.path(), "definitely-does-not-exist");
-        assert!(err.is_err(), "missing ref should not resolve");
-    }
-
-    #[test]
-    fn test_validate_ref_rejects_non_repo() {
-        let dir = TempDir::new().unwrap();
-        let err = validate_ref(dir.path(), "main");
+        let bare = TempDir::new().unwrap();
         assert!(
-            err.is_err(),
-            "validate_ref against non-repo path should error"
+            validate_ref(bare.path(), "main", None, false).is_err(),
+            "a path that is not a repo resolves nothing"
         );
+    }
+
+    #[test]
+    fn validate_ref_accepts_recorded_borrowed_main_and_linked_checkouts() -> anyhow::Result<()> {
+        let (dir, repo) = setup_test_repo();
+        let worktrees = TempDir::new()?;
+        let linked = worktrees.path().join("borrowed");
+        repo.worktree("borrowed", &linked, None)?;
+        validate_ref(dir.path(), "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", None, false)?;
+        let misplaced = worktrees.path().join("misplaced");
+        fs::create_dir(&misplaced)?;
+        fs::copy(linked.join(".git"), misplaced.join(".git"))?;
+        assert!(validate_ref(&misplaced, "HEAD", None, false).is_err());
+        assert!(validate_ref(dir.path(), "HEAD", Some(dir.path()), true).is_err());
+
+        let proof = validate_ref(&linked, "HEAD", None, false)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), Some(true));
+        let linked_repo = git2::Repository::open(&linked)?;
+        let pointer = linked_repo.path().join("commondir");
+        let replacement = linked_repo.path().join("commondir.new");
+        fs::copy(&pointer, &replacement)?;
+        fs::rename(replacement, pointer)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), None);
+        Ok(())
     }
 
     #[test]
@@ -1201,8 +1434,7 @@ mod tests {
         assert!(is_binary_bytes(b"hello\0world"));
     }
 
-    /// Set up a repo in a mid-merge state with a conflict on `conflicted.txt`.
-    /// Returns the temp dir; HEAD is on `feature` branch.
+    /// A repo mid-merge with a conflict on `conflicted.txt`, HEAD on `feature`.
     fn setup_conflict_repo() -> (TempDir, git2::Repository) {
         let dir = TempDir::new().unwrap();
         let repo = git2::Repository::init(dir.path()).unwrap();
@@ -1271,65 +1503,25 @@ mod tests {
     }
 
     #[test]
-    fn test_conflicted_file_appears_in_changed_files() {
+    fn test_conflicted_file_is_listed_once_and_diffs_with_markers() {
         let (dir, _repo) = setup_conflict_repo();
         let files = compute_changed_files(dir.path(), "main").unwrap();
-        let conflicted: Vec<_> = files
-            .iter()
-            .filter(|f| f.status == FileStatus::Conflicted)
-            .collect();
-        assert!(
-            !conflicted.is_empty(),
-            "Expected at least one Conflicted file, got: {:?}",
-            files
-                .iter()
-                .map(|f| (&f.path, f.status))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            conflicted
-                .iter()
-                .any(|f| f.path == Path::new("conflicted.txt")),
-            "conflicted.txt should be Conflicted"
-        );
-    }
-
-    #[test]
-    fn test_conflicted_file_no_duplicate_in_changed_files() {
-        let (dir, _repo) = setup_conflict_repo();
-        let files = compute_changed_files(dir.path(), "main").unwrap();
-        let count = files
+        let entries: Vec<_> = files
             .iter()
             .filter(|f| f.path == Path::new("conflicted.txt"))
-            .count();
-        assert_eq!(count, 1, "conflicted.txt should appear exactly once");
-    }
+            .map(|f| f.status)
+            .collect();
+        assert_eq!(entries, [FileStatus::Conflicted]);
 
-    #[test]
-    fn test_conflicted_file_diff_shows_markers() {
-        let (dir, _repo) = setup_conflict_repo();
         let diff = compute_file_diff(dir.path(), Path::new("conflicted.txt"), "main", 3).unwrap();
-
         assert_eq!(diff.file.status, FileStatus::Conflicted);
-        assert!(
-            !diff.hunks.is_empty(),
-            "Should produce hunks for conflicted file"
-        );
-
         let all_content: String = diff
             .hunks
             .iter()
             .flat_map(|h| &h.lines)
             .map(|l| l.content.as_str())
             .collect();
-        assert!(
-            all_content.contains("<<<<<<<"),
-            "Diff should contain conflict markers"
-        );
-        assert!(
-            all_content.contains(">>>>>>>"),
-            "Diff should contain conflict markers"
-        );
+        assert!(all_content.contains("<<<<<<<") && all_content.contains(">>>>>>>"));
     }
 
     #[test]
@@ -1341,5 +1533,119 @@ mod tests {
 
         let loaded = get_working_file_content(dir.path(), Path::new("test.txt")).unwrap();
         assert_eq!(loaded, content);
+    }
+
+    /// Build a repo where `origin/main` is ahead of a stale local `main`,
+    /// with HEAD detached at the `origin/main` tip and a clean working tree.
+    /// Mirrors the #2164 scenario: a worktree cut from `origin/main` whose
+    /// local `main` ref drifted behind. Returns (dir, repo, origin_tip).
+    fn setup_stale_local_main() -> (TempDir, git2::Repository, git2::Oid) {
+        let dir = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+
+        // Base commit, then a local `main` pinned to it.
+        commit_file(&repo, "shared.txt", "base\n", "Initial commit");
+        let base = repo.head().unwrap().peel_to_commit().unwrap().id();
+        ensure_local_branch(&repo, "main", &repo.find_commit(base).unwrap());
+
+        // Advance `main` with two upstream commits (the dependabot-style churn).
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        commit_file(&repo, "upstream_a.txt", "a\n", "Upstream commit A");
+        commit_file(&repo, "upstream_b.txt", "b\n", "Upstream commit B");
+        let origin_tip = repo.head().unwrap().peel_to_commit().unwrap().id();
+
+        // Record that tip as origin/main, then rewind local `main` to base so
+        // it is strictly behind origin/main.
+        repo.reference(
+            "refs/remotes/origin/main",
+            origin_tip,
+            true,
+            "set origin/main",
+        )
+        .unwrap();
+        repo.reference("refs/heads/main", base, true, "rewind local main")
+            .unwrap();
+
+        // Detach HEAD at the origin tip with a matching (clean) working tree.
+        repo.set_head_detached(origin_tip).unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+
+        (dir, repo, origin_tip)
+    }
+
+    #[test]
+    fn test_stale_local_main_resolves_to_remote() {
+        // Story: worktree HEAD == origin/main, local `main` strictly behind.
+        // The diff must show zero changed files, not the upstream commits.
+        let (dir, _repo, _tip) = setup_stale_local_main();
+        let files = compute_changed_files(dir.path(), "main").unwrap();
+        assert!(
+            files.is_empty(),
+            "stale local main behind origin/main should yield no phantom changes, got: {:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_diverged_local_main_stays_local() {
+        // Story: local base branch genuinely diverged from its remote (not a
+        // strict ancestor), so the diff still resolves against the local branch.
+        let dir = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+
+        commit_file(&repo, "shared.txt", "base\n", "Initial commit");
+        let base = repo.head().unwrap().peel_to_commit().unwrap().id();
+        ensure_local_branch(&repo, "main", &repo.find_commit(base).unwrap());
+
+        // Local `main`: base -> local_main.txt.
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        commit_file(&repo, "local_main.txt", "local\n", "Local main commit");
+
+        // origin/main diverges off the same base via a throwaway branch.
+        ensure_local_branch(&repo, "origintmp", &repo.find_commit(base).unwrap());
+        repo.set_head("refs/heads/origintmp").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        commit_file(&repo, "origin_main.txt", "origin\n", "Origin main commit");
+        let origin_tip = repo.head().unwrap().peel_to_commit().unwrap().id();
+        repo.reference(
+            "refs/remotes/origin/main",
+            origin_tip,
+            true,
+            "diverged origin/main",
+        )
+        .unwrap();
+
+        // Feature branch off local `main`, then a feature change.
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        let local_main_tip = repo.head().unwrap().peel_to_commit().unwrap();
+        ensure_local_branch(&repo, "feature", &local_main_tip);
+        repo.set_head("refs/heads/feature").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        commit_file(&repo, "feature.txt", "feature\n", "Feature commit");
+
+        let files = compute_changed_files(dir.path(), "main").unwrap();
+        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        assert!(
+            paths.contains(&Path::new("feature.txt")),
+            "feature.txt should appear, got: {:?}",
+            paths
+        );
+        // Resolving against the diverged origin tip would drop the merge-base
+        // back to the common ancestor and surface local_main.txt. Its absence
+        // proves the local branch was used.
+        assert!(
+            !paths.contains(&Path::new("local_main.txt")),
+            "local_main.txt should NOT appear (diverged local must not switch to origin), got: {:?}",
+            paths
+        );
     }
 }

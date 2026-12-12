@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 
 import { fetchTelemetryStatus, setTelemetryConsent, type TelemetryStatus } from "../../lib/api";
+import { CARD } from "../../lib/surfaces";
+import { onTelemetryConsent } from "../../lib/telemetryConsentEvents";
+import { PanelMessage } from "../panelParts";
 import { ToggleField } from "./FormFields";
 
-/// Telemetry opt-in toggle. Unlike the other settings panels this does not go
-/// through the generic settings PATCH: the daemon owns the anonymous install
-/// id (the browser never posts to the telemetry backend), so the toggle calls
-/// the dedicated consent endpoint, which also generates / deletes the id.
+/// Uses the dedicated consent endpoint, which also creates or deletes the install id.
 export function TelemetrySettings() {
   const [status, setStatus] = useState<TelemetryStatus | null>(null);
   const [saving, setSaving] = useState(false);
@@ -18,22 +18,26 @@ export function TelemetrySettings() {
         const s = await fetchTelemetryStatus();
         if (active) setStatus(s);
       } catch {
-        // fetchTelemetryStatus already swallows network errors and returns
-        // null, but guard here too so a throw can never leave the panel blank.
+        // Keep the panel rendered even if the fetch throws.
       }
     })();
+    // The usage-counts banner can answer while this panel is open.
+    const unsubscribe = onTelemetryConsent((s) => {
+      active = false;
+      setStatus(s);
+    });
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
   const onToggle = async (enabled: boolean) => {
     setSaving(true);
     try {
-      const next = await setTelemetryConsent(enabled);
-      if (next) setStatus(next);
+      // The saved status arrives through `onTelemetryConsent`.
+      await setTelemetryConsent(enabled);
     } finally {
-      // Always clear the saving flag so the toggle can't get stuck disabled.
       setSaving(false);
     }
   };
@@ -42,7 +46,7 @@ export function TelemetrySettings() {
   const enabled = status?.enabled ?? false;
 
   return (
-    <div className="space-y-4">
+    <div className={`${CARD} py-4 space-y-3`}>
       <ToggleField
         label="Enable usage telemetry"
         description="Anonymous, opt-in usage telemetry: counts of sessions, agents/models, your aoe version, and OS. Off by default. Never sends prompts, paths, names, branches, or commands. Honors DO_NOT_TRACK."
@@ -52,10 +56,10 @@ export function TelemetrySettings() {
         }}
       />
       {dnt && (
-        <p className="text-xs text-text-dim">
+        <PanelMessage>
           DO_NOT_TRACK is set in the server environment, so telemetry stays off and no install id is generated
           regardless of this toggle.
-        </p>
+        </PanelMessage>
       )}
     </div>
   );

@@ -43,10 +43,8 @@ export function TokenEntryPage({ onSuccess }: Props) {
     saveToken(token);
     resetTokenExpired();
 
-    // /api/login/status is exempt from the passphrase session check, so a
-    // token-good-but-passphrase-missing paste verifies as success here and
-    // App.tsx routes to LoginPage. A session-gated endpoint would 401 and
-    // look like a token rejection.
+    // /api/login/status is exempt from the passphrase session check, so a token-good-but-passphrase-missing paste
+    // verifies as success here and App.tsx routes to LoginPage.
     const verified = await verifyToken();
 
     if (verified) {
@@ -62,7 +60,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
   };
 
   return (
-    <div className="h-dvh flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
+    <div className="h-(--app-height) flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
       <div className="w-full max-w-sm animate-slide-up">
         <form onSubmit={handleSubmit} className="bg-surface-800 border border-surface-700/40 rounded-xl p-8">
           {/* Logo */}
@@ -72,14 +70,14 @@ export function TokenEntryPage({ onSuccess }: Props) {
           </div>
 
           {/* Explanation */}
-          <p className="text-xs text-text-muted mb-6 text-center leading-relaxed">
+          <p className="text-meta text-text-secondary mb-6 text-center leading-relaxed">
             Your session token has expired or is missing. Paste the dashboard URL or token from{" "}
             <code className="text-brand-500 font-mono">aoe serve</code> to reconnect.
           </p>
 
           {/* Token input */}
           <div className="mb-4">
-            <label htmlFor="token" className="block text-xs text-text-muted mb-2 font-medium">
+            <label htmlFor="token" className="block text-xs md:text-meta text-text-muted mb-2 font-medium">
               Token or URL
             </label>
             <input
@@ -97,7 +95,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
           </div>
 
           {/* Error message */}
-          {error && <p className="text-status-error text-xs mb-4">{error}</p>}
+          {error && <p className="text-status-error text-xs md:text-meta mb-4">{error}</p>}
 
           {/* Submit button */}
           <button

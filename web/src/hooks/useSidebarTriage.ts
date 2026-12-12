@@ -1,30 +1,36 @@
 import { useCallback, useState } from "react";
 
-import { setSessionArchive, setSessionPin, setSessionSnooze } from "../lib/api";
+import {
+  reclaimSessionOwnership,
+  setSessionArchive,
+  setSessionIgnored,
+  setSessionPin,
+  setSessionSnooze,
+  setSessionUnread,
+} from "../lib/api";
+import { reportFeatureUse, type FeatureUse } from "../lib/featureUse";
 import { reportError } from "../lib/toastBus";
 import {
-  EMPTY_OPTIMISTIC,
   makeOptimisticSnoozedUntil,
+  optimisticForRow,
+  optimisticKey,
   reconcileOptimistic,
   withOverride,
   type OptimisticTriage,
+  type RowOptimistic,
 } from "../lib/sidebarOptimistic";
 import type { Workspace } from "../lib/types";
 
-/** Outcome of one triage mutation, used to build the bulk summary toast. */
 export interface TriageResult {
   workspaceId: string;
   ok: boolean;
-  /** Set when the workspace had no session to act on. */
   skipped?: boolean;
 }
 
-/** Sidebar triage controller: owns the optimistic overlay (keyed by workspace
- *  id) and the single-id PATCH calls for pin / archive / snooze, for both
- *  single-row and bulk actions. Lifted out of `SessionRow` so a bulk action
- *  can drive many rows from one place rather than reaching into N independent
- *  row components. Triage always targets the workspace's primary session
- *  (`sessions[0]`), matching the prior row-level behavior. See #1724. */
+function reportFailure(result: TriageResult, message: string): void {
+  if (!result.ok && !result.skipped) reportError(message);
+}
+
 export function useSidebarTriage(workspaces: readonly Workspace[]) {
   const [overlay, setOverlay] = useState<Map<string, OptimisticTriage>>(() => new Map());
   const [trackedWorkspaces, setTrackedWorkspaces] = useState(workspaces);
@@ -33,121 +39,122 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     setOverlay((prev) => reconcileOptimistic(prev, workspaces));
   }
 
-  const setOverride = useCallback((workspaceId: string, patch: Partial<OptimisticTriage>) => {
+  // One entry per target session: two rows of one workspace can have actions pending at once.
+  const setOverride = useCallback((workspaceId: string, sessionId: string, patch: Partial<OptimisticTriage>) => {
     setOverlay((prev) => {
+      const key = optimisticKey(workspaceId, sessionId);
       const next = new Map(prev);
-      next.set(workspaceId, withOverride(prev.get(workspaceId), patch));
+      next.set(key, withOverride(prev.get(key), { ...patch, sessionId }));
       return next;
     });
   }, []);
 
   const optimisticFor = useCallback(
-    (workspaceId: string): OptimisticTriage => overlay.get(workspaceId) ?? EMPTY_OPTIMISTIC,
+    (workspace: Workspace): RowOptimistic => optimisticForRow(overlay, workspace),
     [overlay],
   );
 
-  const pin = useCallback(
-    async (ws: Workspace, pinned: boolean): Promise<TriageResult> => {
+  const triage = useCallback(
+    async (
+      feature: FeatureUse,
+      ws: Workspace,
+      optimistic: Partial<OptimisticTriage>,
+      revert: Partial<OptimisticTriage>,
+      call: (sessionId: string) => Promise<unknown>,
+    ): Promise<TriageResult> => {
       const sessionId = ws.sessions[0]?.id;
       if (!sessionId) return { workspaceId: ws.id, ok: false, skipped: true };
-      setOverride(ws.id, { pinned });
-      const result = await setSessionPin(sessionId, pinned);
-      if (!result) {
-        setOverride(ws.id, { pinned: null });
-        return { workspaceId: ws.id, ok: false };
-      }
-      return { workspaceId: ws.id, ok: true };
+      reportFeatureUse(feature);
+      setOverride(ws.id, sessionId, optimistic);
+      if (await call(sessionId)) return { workspaceId: ws.id, ok: true };
+      setOverride(ws.id, sessionId, revert);
+      return { workspaceId: ws.id, ok: false };
     },
     [setOverride],
+  );
+
+  const pin = useCallback(
+    (ws: Workspace, pinned: boolean) =>
+      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => setSessionPin(id, pinned)),
+    [triage],
   );
 
   const archive = useCallback(
-    async (ws: Workspace, archived: boolean): Promise<TriageResult> => {
-      const sessionId = ws.sessions[0]?.id;
-      if (!sessionId) return { workspaceId: ws.id, ok: false, skipped: true };
-      setOverride(ws.id, { archived });
-      const result = await setSessionArchive(sessionId, archived);
-      if (!result) {
-        setOverride(ws.id, { archived: null });
-        return { workspaceId: ws.id, ok: false };
-      }
-      return { workspaceId: ws.id, ok: true };
-    },
-    [setOverride],
+    (ws: Workspace, archived: boolean) =>
+      triage("archive_toggle", ws, { archived }, { archived: null }, (id) => setSessionArchive(id, archived)),
+    [triage],
   );
 
   const snooze = useCallback(
-    async (ws: Workspace, minutes: number | null): Promise<TriageResult> => {
-      const sessionId = ws.sessions[0]?.id;
-      if (!sessionId) return { workspaceId: ws.id, ok: false, skipped: true };
-      const optimisticUntil = minutes == null ? null : makeOptimisticSnoozedUntil(minutes);
-      setOverride(ws.id, { snoozedUntil: optimisticUntil });
-      const result = await setSessionSnooze(sessionId, minutes);
-      if (!result) {
-        setOverride(ws.id, { snoozedUntil: undefined });
-        return { workspaceId: ws.id, ok: false };
-      }
-      return { workspaceId: ws.id, ok: true };
-    },
-    [setOverride],
+    (ws: Workspace, minutes: number | null) =>
+      triage(
+        "snooze_toggle",
+        ws,
+        { snoozedUntil: minutes == null ? null : makeOptimisticSnoozedUntil(minutes) },
+        { snoozedUntil: undefined },
+        (id) => setSessionSnooze(id, minutes),
+      ),
+    [triage],
   );
 
-  // Single-row handlers surface a toast on failure (the bulk path reports a
-  // single summary toast instead, so these don't).
+  const unread = useCallback(
+    (ws: Workspace, markUnread: boolean) =>
+      triage("unread_toggle", ws, { unread: markUnread }, { unread: null }, (id) => setSessionUnread(id, markUnread)),
+    [triage],
+  );
+
+  const ignoreToggle = useCallback((sessionId: string, ignored: boolean) => {
+    void setSessionIgnored(sessionId, ignored).then((row) => {
+      if (row == null) reportError(ignored ? "Failed to ignore session" : "Failed to unignore session");
+    });
+  }, []);
+
+  const reclaimOwnership = useCallback((sessionId: string) => {
+    void reclaimSessionOwnership(sessionId).then((row) => {
+      if (row == null) reportError("Failed to take ownership");
+    });
+  }, []);
+
   const pinToggle = useCallback(
     (ws: Workspace, pinned: boolean) => {
-      void pin(ws, pinned).then((r) => {
-        if (!r.ok && !r.skipped) {
-          reportError(pinned ? "Failed to pin session" : "Failed to unpin session");
-        }
-      });
+      void pin(ws, pinned).then((r) => reportFailure(r, pinned ? "Failed to pin session" : "Failed to unpin session"));
     },
     [pin],
   );
 
   const archiveToggle = useCallback(
     (ws: Workspace, archived: boolean) => {
-      void archive(ws, archived).then((r) => {
-        if (!r.ok && !r.skipped) {
-          reportError(archived ? "Failed to archive session" : "Failed to unarchive session");
-        }
-      });
+      void archive(ws, archived).then((r) =>
+        reportFailure(r, archived ? "Failed to archive session" : "Failed to unarchive session"),
+      );
     },
     [archive],
   );
 
   const snoozeOne = useCallback(
     (ws: Workspace, minutes: number | null) => {
-      void snooze(ws, minutes).then((r) => {
-        if (!r.ok && !r.skipped) {
-          reportError(minutes == null ? "Failed to unsnooze session" : "Failed to snooze session");
-        }
-      });
+      void snooze(ws, minutes).then((r) =>
+        reportFailure(r, minutes == null ? "Failed to unsnooze session" : "Failed to snooze session"),
+      );
     },
     [snooze],
   );
 
-  // Bulk fan-out. Serial on purpose: each single-id PATCH re-persists the
-  // whole profile's session list, so firing them concurrently could race on
-  // that write. For the handful of rows a user bulk-triages against a local
-  // server this is sub-second, and it keeps the per-session semantics
-  // (lock, persist-first, archive side effects) exactly as the single path.
-  // Best-effort, not atomic: a failure rolls back only its own row. See
-  // #1724. Swapping this loop for a real bulk endpoint later is a localized
-  // change.
-  const runBulk = useCallback(
-    async (
-      workspaces: readonly Workspace[],
-      action: (ws: Workspace) => Promise<TriageResult>,
-    ): Promise<TriageResult[]> => {
-      const results: TriageResult[] = [];
-      for (const ws of workspaces) {
-        results.push(await action(ws));
-      }
-      return results;
+  const unreadToggle = useCallback(
+    (ws: Workspace, markUnread: boolean) => {
+      void unread(ws, markUnread).then((r) =>
+        reportFailure(r, markUnread ? "Failed to mark unread" : "Failed to mark read"),
+      );
     },
-    [],
+    [unread],
   );
+
+  // Serial: each PATCH rewrites the profile's session list, so concurrent calls would race.
+  const runBulk = useCallback(async (wss: readonly Workspace[], action: (ws: Workspace) => Promise<TriageResult>) => {
+    const results: TriageResult[] = [];
+    for (const ws of wss) results.push(await action(ws));
+    return results;
+  }, []);
 
   const bulkPin = useCallback(
     (wss: readonly Workspace[], pinned: boolean) => runBulk(wss, (ws) => pin(ws, pinned)),
@@ -167,6 +174,9 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     pinToggle,
     archiveToggle,
     snooze: snoozeOne,
+    unreadToggle,
+    ignoreToggle,
+    reclaimOwnership,
     bulkPin,
     bulkArchive,
     bulkSnooze,

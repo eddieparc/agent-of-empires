@@ -1,26 +1,14 @@
-// Single source of truth for the dashboard's keyboard shortcuts.
-//
-// Three consumers read from SHORTCUTS so they cannot drift apart:
-//   - useKeyboardShortcuts (the keydown handler, via matchShortcut)
-//   - HelpOverlay (the `?` overlay list and footer)
-//   - tourSteps / TourRunner (the first-run tutorial hints, by id)
-//
-// Each entry separates two concerns that are deliberately unrelated:
-//   - `chord`: how the shortcut is *displayed* (e.g. "⌘⌥B"), driven by the
-//     mod/alt/shift booleans plus a base label.
-//   - `trigger`: how the keydown is *matched* (e.g. `e.code === "KeyB"`),
-//     which often differs from the display because of layout quirks (Option+B
-//     on Mac yields "∫", backtick can live behind a modifier).
-//
-// The drift guard in shortcuts.test.ts locks the binding behavior, the exact
-// rendered label strings, and the tour's id references.
+// Single source of truth for keyboard shortcuts (keydown handler, help overlay). `chord` is display; `trigger` is matching, which differs for layout quirks.
 
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 
 export interface ShortcutActions {
   onNew: () => void;
-  /** Fast-path: opens the wizard pre-configured for a scratch session
-   *  and jumped to the Review step so Cmd+Enter immediately creates it. */
+  /** Focus the active session row in the sidebar. */
+  onFocusSidebar: () => void;
+  /** Select the next session that needs attention, in sidebar order. */
+  onJumpToAttention: () => void;
+  /** Opens the wizard on the Review step for a scratch session. */
   onNewScratch: () => void;
   onDiff: () => void;
   onEscape: () => void;
@@ -30,23 +18,27 @@ export interface ShortcutActions {
   onToggleSidebar: () => void;
   onToggleRightPanel: () => void;
   onToggleTerminalFocus: () => void;
+  onSwitchTerminal: () => void;
 }
 
 export type ShortcutId =
   | "palette"
   | "sidebar"
+  | "sidebarFocus"
   | "rightPanel"
   | "terminalFocus"
+  | "terminalSwitcher"
   | "new"
   | "newScratch"
+  | "jumpAttention"
   | "diff"
   | "settings"
   | "escape"
   | "help";
 
-/** The display model: which modifier glyphs to show, plus the base label. */
 export interface ShortcutChord {
   mod?: boolean;
+  ctrl?: boolean;
   alt?: boolean;
   shift?: boolean;
   base: string;
@@ -54,18 +46,19 @@ export interface ShortcutChord {
 
 interface ShortcutTrigger {
   /**
-   * `global` shortcuts fire even when an input/textarea/terminal is focused.
-   * `textless` shortcuts fire only when no input is focused and no
+   * "global" shortcuts fire even when an input/textarea/terminal is focused.
+   * "sessionInput" shortcuts fire while an embedded terminal or structured composer owns focus.
+   * "textless" shortcuts fire only when no input is focused and no
    * meta/ctrl/alt is held (shift is allowed, e.g. Shift+/ to type "?").
    */
-  scope: "global" | "textless";
-  /** Logical mod: metaKey on Mac, metaKey OR ctrlKey elsewhere. */
+  scope: "global" | "sessionInput" | "textless";
+  /** metaKey on Mac, metaKey or ctrlKey elsewhere. */
   mod?: boolean;
+  ctrl?: boolean;
+  meta?: boolean;
   shift?: boolean;
   alt?: boolean;
-  /** Layout-stable physical key. Preferred for letter combos. */
   code?: string;
-  /** Logical key. Used when `code` is not appropriate (Escape, "?"). */
   key?: string;
   keyCaseInsensitive?: boolean;
   preventDefault: boolean;
@@ -80,17 +73,13 @@ export interface ShortcutDef {
   trigger: ShortcutTrigger;
 }
 
-// Ordered to match the help overlay's display order. Match predicates are
-// mutually exclusive (see the exclusivity guard in shortcuts.test.ts), so this
-// order does not affect which shortcut a keydown resolves to; it is purely the
-// rendered order of the overlay.
+// Overlay display order; matches are mutually exclusive, so order never decides a keydown.
 export const SHORTCUTS: readonly ShortcutDef[] = [
   {
     id: "palette",
     action: "onPalette",
     description: "Open command palette",
     chord: { mod: true, base: "K" },
-    // Works everywhere. Uses e.key (case-insensitive) since "k" is layout-stable.
     trigger: {
       scope: "global",
       mod: true,
@@ -107,13 +96,29 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     action: "onToggleSidebar",
     description: "Toggle left sidebar",
     chord: { mod: true, base: "B" },
-    // e.code because Option+B on Mac produces "∫" instead of "b".
+    // e.code because Option+B on Mac produces "∫".
     trigger: {
       scope: "global",
       mod: true,
       shift: false,
       alt: false,
       code: "KeyB",
+      preventDefault: true,
+      stopPropagation: true,
+    },
+  },
+  {
+    id: "sidebarFocus",
+    action: "onFocusSidebar",
+    description: "Focus session list from session input",
+    chord: { ctrl: true, base: "Q" },
+    trigger: {
+      scope: "sessionInput",
+      ctrl: true,
+      meta: false,
+      shift: false,
+      alt: false,
+      code: "KeyQ",
       preventDefault: true,
       stopPropagation: true,
     },
@@ -140,7 +145,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     chord: { mod: true, base: "`" },
     // No stopPropagation: preventDefault alone suppresses the browser's own
     // Cmd+` window cycling, and we don't want to shadow other doc-level
-    // listeners. e.code so layouts with backtick behind a modifier still match.
+    // e.code so layouts with backtick behind a modifier still match.
     trigger: {
       scope: "global",
       mod: true,
@@ -149,6 +154,21 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
       code: "Backquote",
       preventDefault: true,
       stopPropagation: false,
+    },
+  },
+  {
+    id: "terminalSwitcher",
+    action: "onSwitchTerminal",
+    description: "Switch paired terminal",
+    chord: { mod: true, shift: true, base: "`" },
+    trigger: {
+      scope: "global",
+      mod: true,
+      shift: true,
+      alt: false,
+      code: "Backquote",
+      preventDefault: true,
+      stopPropagation: true,
     },
   },
   {
@@ -168,7 +188,6 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     action: "onNewScratch",
     description: "New scratch session",
     chord: { mod: true, shift: true, base: "N" },
-    // Works regardless of focus so it fires from the terminal pane too.
     trigger: {
       scope: "global",
       mod: true,
@@ -180,9 +199,21 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     },
   },
   {
+    id: "jumpAttention",
+    action: "onJumpToAttention",
+    description: "Jump to next session needing attention",
+    chord: { base: "a" },
+    trigger: {
+      scope: "textless",
+      key: "a",
+      preventDefault: true,
+      stopPropagation: false,
+    },
+  },
+  {
     id: "diff",
     action: "onDiff",
-    description: "Toggle diff panel",
+    description: "Toggle diff pane",
     chord: { base: "D" },
     trigger: {
       scope: "textless",
@@ -208,7 +239,6 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     action: "onEscape",
     description: "Close dialog",
     chord: { base: "Esc" },
-    // Fires regardless of focus and regardless of modifiers.
     trigger: {
       scope: "global",
       key: "Escape",
@@ -237,16 +267,13 @@ export const SHORTCUTS_BY_ID: Record<ShortcutId, ShortcutDef> = Object.fromEntri
 function modifierGlyphs(chord: ShortcutChord, mac: boolean): string[] {
   const parts: string[] = [];
   if (chord.mod) parts.push(mac ? "⌘" : "Ctrl");
+  if (chord.ctrl) parts.push(mac ? "⌃" : "Ctrl");
   if (chord.alt) parts.push(mac ? "⌥" : "Alt");
   if (chord.shift) parts.push(mac ? "⇧" : "Shift");
   return parts;
 }
 
-/**
- * Render a chord for one platform. Mac always concatenates glyphs with no
- * separator (e.g. "⌘⌥B"); other platforms join with `separator` (the help
- * overlay passes "" for "CtrlAltB", the tour passes "+" for "Ctrl+Alt+B").
- */
+/** Mac concatenates glyphs; other platforms join with `separator`. */
 export function formatShortcut(
   chord: ShortcutChord,
   { mac, separator = "" }: { mac: boolean; separator?: string },
@@ -256,22 +283,10 @@ export function formatShortcut(
   return mac ? parts.join("") : parts.join(separator);
 }
 
-/** The help overlay form: current platform only, no separator. */
 export function formatHelpShortcut(chord: ShortcutChord, mac: boolean): string {
   return formatShortcut(chord, { mac, separator: "" });
 }
 
-/**
- * The tour form: both platforms, joined with " / " (e.g. "⌘K / Ctrl+K").
- * Modifier-less chords are identical across platforms, so they render once.
- */
-export function formatTourShortcut(chord: ShortcutChord): string {
-  const macForm = formatShortcut(chord, { mac: true });
-  const otherForm = formatShortcut(chord, { mac: false, separator: "+" });
-  return macForm === otherForm ? macForm : `${macForm} / ${otherForm}`;
-}
-
-/** The subset of a KeyboardEvent the matcher reads; lets tests pass plain objects. */
 export type ShortcutKeyEvent = Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
 
 export interface MatchedShortcut {
@@ -282,6 +297,8 @@ export interface MatchedShortcut {
 
 function globalMatches(e: ShortcutKeyEvent, t: ShortcutTrigger, mod: boolean): boolean {
   if (t.mod !== undefined && t.mod !== mod) return false;
+  if (t.ctrl !== undefined && t.ctrl !== e.ctrlKey) return false;
+  if (t.meta !== undefined && t.meta !== e.metaKey) return false;
   if (t.shift !== undefined && t.shift !== e.shiftKey) return false;
   if (t.alt !== undefined && t.alt !== e.altKey) return false;
   if (t.code !== undefined) return e.code === t.code;
@@ -299,20 +316,22 @@ function toMatched(shortcut: ShortcutDef): MatchedShortcut {
   };
 }
 
-/**
- * Resolve a keydown to a shortcut. Global shortcuts are evaluated first and
- * fire regardless of focus; single-key shortcuts fire only when not typing and
- * no meta/ctrl/alt is held. Pure (no DOM access) so it is unit-testable.
- */
+/** Global shortcuts first; single-key ones only when not typing. */
 export function matchShortcut(
   e: ShortcutKeyEvent,
-  { mac, isInput }: { mac: boolean; isInput: boolean },
+  { mac, isInput, isSessionInput = false }: { mac: boolean; isInput: boolean; isSessionInput?: boolean },
 ): MatchedShortcut | null {
   const mod = mac ? e.metaKey : e.metaKey || e.ctrlKey;
 
   for (const s of SHORTCUTS) {
     if (s.trigger.scope !== "global") continue;
     if (globalMatches(e, s.trigger, mod)) return toMatched(s);
+  }
+
+  if (isSessionInput) {
+    for (const s of SHORTCUTS) {
+      if (s.trigger.scope === "sessionInput" && globalMatches(e, s.trigger, mod)) return toMatched(s);
+    }
   }
 
   if (isInput) return null;

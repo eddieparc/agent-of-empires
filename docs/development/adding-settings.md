@@ -1,47 +1,25 @@
 # Adding a Setting
 
-Settings in AoE are single-source (#1692): a field is declared once on its
-`Config` sub-struct, and every surface (TUI, web dashboard, server validation,
-profile/repo overrides, `config.toml`) derives from that one declaration. In
-the common case, adding a setting is a single edit.
+Settings are single-source: a field is declared once on its `Config` sub-struct, and the TUI, web dashboard, server validation, profile and repo overrides, and `config.toml` all derive from that declaration. In the common case, adding one is a single edit.
 
 ## The one-edit case
 
-Add the field to the relevant `#[derive(SettingsSection)]` struct (in
-`src/session/config.rs`, `src/sound/config.rs`, or `src/status_hooks.rs`) with a
-doc comment and a `#[setting(...)]` annotation:
+Add the field to the relevant `#[derive(SettingsSection)]` struct (in `src/session/config/mod.rs`, `src/sound/config.rs`, or `src/status_hooks.rs`) with a doc comment and a `#[setting(...)]` annotation:
 
 ```rust
 /// Doc comment becomes the field's description on every surface.
 #[serde(default)]
-#[setting(label = "My Setting", widget = "toggle")]
+#[setting(label = "My setting", widget = "toggle", summary = "One line for users on what it does.")]
 pub my_setting: bool,
 ```
 
-That is the whole change. The `SettingsSection` derive (the `aoe-settings-derive`
-crate) turns the annotated field into a `FieldDescriptor` in
-`settings_schema::schema()`, and from there:
+The `SettingsSection` derive turns it into a `FieldDescriptor` in `settings_schema::schema()` (its `default` comes from the section's `Default` impl), and from there the TUI builds its row (`src/tui/settings/fields.rs`), the web renders the matching control from `GET /api/settings/schema`, the server validates PATCH leaves against the field's `web_write` policy and `validation` rule, profile and repo overrides merge generically, and `config.toml` round-trips through serde. Run `cargo xtask gen-settings-keys` to refresh `web/src/lib/generated/settingsKeys.ts` (CI fails if it is stale; a renamed field then fails `tsc` wherever the dashboard still reads the old name), then `cargo test` and `cargo build --features web`; the field is live everywhere.
 
-- **TUI** builds its row from the schema (`src/tui/settings/fields.rs`). No
-  `FieldKey` or `build_*` to touch.
-- **Web** fetches `GET /api/settings/schema` and renders the matching control
-  (`web/src/components/settings/SchemaSection.tsx`). The field appears on its
-  tab automatically.
-- **Server** validates the PATCH leaf against the field's `web_write` policy and
-  `validation` rule (`settings_schema::validate_patch`).
-- **Profile / repo overrides** are sparse JSON merged generically; nothing to
-  extend.
-- **`config.toml`** round-trips via `serde`.
+## Section and widget
 
-Run `cargo test` and `cargo build --features serve`; the field is live on all
-surfaces.
+The section comes from the struct's `#[setting_section(name = "...", category = "...")]`: `name` is the `[section]` table in `config.toml`, `category` the TUI tab, and an optional `repo_default = "allow" | "deny"` sets the repo-config policy its fields inherit.
 
-## Choosing the section and widget
-
-The section is the struct's `#[setting_section(name = "...", category = "...")]`.
-`name` is the `[section]` table in `config.toml`; `category` is the TUI tab.
-
-Pick a `widget` for the field's type:
+A new section struct is not the one-edit case: add it to `build_schema` in `settings_schema/registry.rs`, which every surface and the PATCH policy read, give a new `category` a `SettingsCategory` tab in `src/tui/settings/`, and give the section a web tab in `SettingsView.tsx` plus its `SECTION_TO_TAB` entry.
 
 | Widget | Backing type | Control |
 |--------|--------------|---------|
@@ -54,81 +32,41 @@ Pick a `widget` for the field's type:
 | `list` | `Vec<String>` | add/remove list |
 | `custom:<id>` | anything | a bespoke control, see below |
 
-## Attribute reference
+## Attributes
 
-`label`, `desc` (defaults to the doc comment), `widget`, `options` (for
-`select`), `min` / `max` / `step`, `multiline` / `mono`, plus:
+Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min` / `max` / `step`, and `multiline` / `mono`:
 
-- `validate`: server-authoritative value check (`range:MIN[:MAX]`, `nonempty`,
-  `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`). Add a new
-  `ValidationKind` variant (`src/session/settings_schema/`) and a `validate=`
-  keyword (`aoe-settings-derive`) if none fits; that is what drives both the
-  client UX validator and the server gate from one rule.
-- `web`: `elevation:<reason>` (passphrase step-up required to save from the
-  web) or `local_only:<reason>` (host-execution surface the server rejects and
-  the dashboard never renders, e.g. a binary path or command argv). Omit for a
-  plain allow.
-- `category`: override the section's default TUI tab.
-- `advanced`: group the field under an "Advanced" fold on both surfaces.
-- `global_only`: shown but not profile-overridable (the dashboard adds an
-  "applies to all profiles" hint).
-- `skip`: exclude the field from the schema entirely (rare; see below).
+- `summary`: one short line for users, served as `summary` from `GET /api/settings/schema` (omitted when unset). The web dashboard shows it under the label as the row's plain line, and a row without one shows only its label and key. The terminal app still shows the `description`. The doc comment stays the `description`, written for developers and the docs site. Write the label in sentence case with glossary terms ("Agent", "Session", "Structured view"), and the summary as what the setting does for the user, not how it is implemented.
+
+- `web_tab`: a web dashboard tab id that overrides the section's tab for settings search and the command palette (for example `web_tab = "panels"`). The settings view relocates a field's control only for `web` fields targeting `panels` or `terminal`; any other tab still renders its fixed sections. An unknown id falls back to the section's tab.
+
+- `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`). If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
+- `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.
+- `repo`: `allow` or `deny`, defaulting to the section's `repo_default`. Global-only fields are never repo-settable.
+- `category` overrides the section's TUI tab, `advanced` groups the field under an Advanced fold, `tui_only` marks a field only the TUI reads so the web folds it under "Terminal UI" and tags it "Terminal app only", `web_only` marks a field only the web dashboard reads (both surfaces tag it "Web dashboard only"; it cannot be combined with `tui_only`), `restart` marks a field read once when an AoE process starts (the Daemon, the terminal app, or both), so a change applies after AoE restarts (both surfaces show a "Needs restart" tag; don't repeat it in the label, summary or doc comment), `global_only` shows it but makes it non-overridable per profile, and `skip` excludes it from the schema entirely.
 
 ## Custom widgets
 
-When a field has no flat representation (a tagged enum, a float, a nested map),
-use `widget = "custom:<id>"` and register the id on **both** surfaces:
+For a field with no flat representation (a tagged enum, a float, a nested map), use `widget = "custom:<id>"` and register the id on **both** surfaces: `custom_value_from_json` / `custom_value_to_json` (plus the `validate()` and edit paths if needed) in `src/tui/settings/fields.rs`, and a component in `web/src/components/settings/customWidgets.tsx` wired into `customWidgetRegistry.ts`. An unregistered web id renders a visible "no control" placeholder rather than dropping the field silently.
 
-- **TUI**: `custom_value_from_json` / `custom_value_to_json` (and, if it needs
-  validation or a multiline editor, the `validate()` and edit paths) in
-  `src/tui/settings/fields.rs`.
-- **Web**: a component in `web/src/components/settings/customWidgets.tsx`, wired
-  into `web/src/components/settings/customWidgetRegistry.ts`.
+Existing examples: `theme-name` (dynamic select plus repaint), `sound-volume` (a float slider), `logging-targets` (a per-target matrix), and `acp-defaults` (a validated JSON-object editor). For a cross-surface side effect after a save, pass `onAfterSave` to the web `SchemaSection`.
 
-An unregistered web id renders a visible "no control" placeholder rather than
-silently dropping the field, so a half-done custom widget is obvious.
+## What stays out of the schema
 
-Existing examples: `theme-name` (dynamic select + repaint), `sound-mode` (a
-`random` / `{specific}` enum), `sound-volume` (a float slider), `logging-targets`
-(a per-target matrix), and `acp-defaults` (a JSON-object editor, validated so a
-malformed edit is rejected rather than wiping the map).
+`#[setting(skip)]` is for fields that are not user-facing settings. Some things are deliberately unschematized:
 
-For a cross-surface side-effect after a save (not part of the value itself),
-pass `onAfterSave` to the web `SchemaSection`; the acp section uses it to refresh
-the `serverAbout` snapshot that tool cards read live.
+- **`hooks`** has no `SettingsSection` at all. Hooks are arbitrary commands, so the hard exclusion is defense in depth against a future policy change making them web-writable.
+- **`Config.environment`** is a root-level `Vec<String>` with no section, so it is TUI and `config.toml` only. Surfacing it would need a config-layout migration.
+- **`keybinds`** is a root-level action-to-keys map, read by the TUI only and shown on a read-only Keybinds page built from `src/tui/home/keybinds.rs`, so it is `config.toml` only.
+- **`mcp.toggles`** is a server-key-to-bool map with its own per-layer surfaces (global, Profile, Project, Session), so it has no `SettingsSection`. A profile's `[mcp.toggles]` merges per key over the global table.
+- **`diff`** is schema-backed for the TUI, but the web Diff tab is intentionally client-local.
+- **`telemetry`** is in the schema, but the web toggle uses a dedicated consent endpoint that records "has responded" and honors `DO_NOT_TRACK`.
+- **`app_state`** is global-only runtime bookkeeping persisted to `state.toml` (see the [configuration reference](../guides/configuration.md#file-locations)). Read and write it through `update_app_state` / `AppStateConfig::load`, never `update_config`, which writes `config.toml` and strips `app_state` on save. Before adding a field shaped like this, reconsider whether it is a setting at all.
 
-## When to use `skip`, and what stays out of the schema
+A plugin declares its own settings in its `aoe-plugin.toml` instead, and the host turns each into a virtual `plugin:<id>` schema section that renders and validates through the same path.
 
-`#[setting(skip)]` keeps a field off every surface. Use it only for fields that
-are not user-facing settings. A few things are deliberately not schematized:
-
-- **`hooks`** (`HooksConfig`) has no `SettingsSection` at all. Hooks are
-  arbitrary commands (an RCE surface); the hard exclusion is defense-in-depth so
-  a future policy change cannot make them web-writable by accident. Leave it
-  out.
-- **`Config.environment`** (the host environment list) is a root-level
-  `Vec<String>` with no section, so it is TUI / `config.toml` only. Surfacing it
-  would need a breaking config-layout migration (move it under a section).
-- **`diff`** is schema-backed for the TUI, but the web Diff tab is intentionally
-  client-local (`localStorage`), so it does not round-trip through the schema.
-- **`telemetry`** is in the schema, but the web toggle uses a dedicated consent
-  endpoint (it records "has responded" and honors `DO_NOT_TRACK`), not the
-  generic PATCH.
-
-## Breaking changes
-
-Renaming or relocating a stored field is a breaking change to `config.toml`;
-route it through a migration in `src/migrations/` (see
-[the migrations section in AGENTS.md](../../AGENTS.md)), not an inline
-fallback.
+Renaming or relocating a stored field is a breaking change to `config.toml`, so route it through a migration in `src/migrations/` rather than an inline fallback.
 
 ## Tests
 
-- The schema, server policy, and validators have unit tests under
-  `src/session/settings_schema/`.
-- A custom widget should have a TUI round-trip test
-  (`src/tui/settings/fields.rs`) and a web contract test
-  (`web/src/components/settings/__tests__/customWidgets.test.tsx`).
-- A user-facing dashboard settings flow must update
-  `web/tests/coverage-matrix.json` and add or extend the appropriate Vitest /
-  Playwright test (see [Playwright + Vitest testing](playwright.md)).
+The schema, server policy, and validators have unit tests under `src/session/config/settings_schema/`. A custom widget needs a TUI round-trip test and a web contract test (`web/src/components/settings/__tests__/customWidgets.test.tsx`). A user-facing dashboard settings flow must also update `web/tests/coverage-matrix.json` and add or extend the matching test; see `web/AGENTS.md`.

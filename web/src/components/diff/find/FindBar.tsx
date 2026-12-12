@@ -1,20 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { findMatches, type FindMatch, type SearchableLine } from "./findMatches";
+import { isImeComposing } from "../../../lib/ime";
+import { INPUT } from "../../../lib/surfaces";
+import { ACTIVE, IDLE, SEGMENT } from "../viewerChrome";
 
 interface Props {
-  /** Lines that find may match against: the diff's changed lines. */
   lines: SearchableLine[];
-  /** Called with the active match (or null when none) so the host can
-   *  scroll/select it in the virtualized renderer. */
+  /** Receives the active match, or null, so the host can scroll to it. */
   onJump: (match: FindMatch | null) => void;
   onClose: () => void;
 }
 
-/**
- * In-diff find bar. Searches the diff *model* via {@link findMatches} (not the
- * DOM), so it reaches lines the virtualized renderer hasn't mounted. Enter /
- * Shift+Enter step through matches; Esc closes.
- */
+/** Find over the diff model; Enter and Shift+Enter step, Esc closes. */
 export function FindBar({ lines, onJump, onClose }: Props) {
   const [query, setQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -45,11 +42,8 @@ export function FindBar({ lines, onJump, onClose }: Props) {
     [safeFind, query, caseSensitive, regex],
   );
 
-  // Displayed index is derived at render; jumps fire from the event handlers
-  // below (not an effect), per the no-set-state-in-effect lint posture.
   const activeIdx = matches.length === 0 ? 0 : Math.min(active, matches.length - 1);
 
-  /** Re-run the search with new inputs and jump to its first match. */
   const retarget = (q: string, cs: boolean, rx: boolean) => {
     setActive(0);
     onJump(safeFind(q, cs, rx).matches[0] ?? null);
@@ -63,7 +57,7 @@ export function FindBar({ lines, onJump, onClose }: Props) {
   };
 
   return (
-    <div className="flex items-center gap-1 px-3 py-1.5 border-b border-surface-700/20 bg-surface-850 shrink-0">
+    <div className="flex items-center gap-1 px-3 py-1.5 border-b border-surface-700/50 bg-surface-850 shrink-0">
       <input
         ref={inputRef}
         type="text"
@@ -73,7 +67,7 @@ export function FindBar({ lines, onJump, onClose }: Props) {
           retarget(e.target.value, caseSensitive, regex);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") {
+          if (e.key === "Enter" && !isImeComposing(e)) {
             e.preventDefault();
             step(e.shiftKey ? -1 : 1);
           } else if (e.key === "Escape") {
@@ -83,9 +77,11 @@ export function FindBar({ lines, onJump, onClose }: Props) {
         }}
         placeholder="Find in diff"
         aria-label="Find in diff"
-        className="flex-1 min-w-0 bg-surface-900 border border-surface-700/40 rounded px-2 py-0.5 text-[12px] font-mono text-text-primary outline-none focus:border-brand-600"
+        className={`${INPUT} !w-auto flex-1 min-w-0 !py-1 font-mono`}
       />
-      <span className={`font-mono text-[11px] tabular-nums ${error ? "text-status-error" : "text-text-dim"}`}>
+      <span
+        className={`font-mono text-[11px] md:text-meta tabular-nums ${error ? "text-status-error" : "text-text-dim"}`}
+      >
         {error ? error : matches.length === 0 ? (query ? "0/0" : "") : `${activeIdx + 1}/${matches.length}`}
       </span>
       <ToggleButton
@@ -136,9 +132,7 @@ function ToggleButton({
       aria-pressed={active}
       aria-label={title}
       title={title}
-      className={`px-1.5 py-0.5 rounded text-[11px] font-mono cursor-pointer transition-colors ${
-        active ? "bg-brand-600 text-white" : "text-text-dim hover:text-text-secondary"
-      }`}
+      className={`${SEGMENT} rounded-md ${active ? ACTIVE : IDLE}`}
     >
       {label}
     </button>
@@ -163,7 +157,7 @@ function IconButton({
       title={title}
       disabled={disabled}
       aria-label={title}
-      className="px-1.5 py-0.5 rounded text-[11px] font-mono text-text-dim hover:text-text-secondary cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-default"
+      className={`${SEGMENT} rounded-md ${IDLE} disabled:opacity-40 disabled:cursor-default`}
     >
       {label}
     </button>

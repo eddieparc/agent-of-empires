@@ -1,21 +1,45 @@
-// Tools known to have a published ACP server. Anything not in this
-// set falls back to tmux automatically; when the structured view master
-// switch is on, the wizard creates structured view sessions only for tools
-// listed here.
-//
-// SOURCE OF TRUTH: src/acp/agent_registry.rs. If you add a new
-// ACP adapter to that registry, also add it here; otherwise the web
-// wizard will silently fall back to tmux for it. (Long-term we should
-// expose this list via /api/about and drop the JS-side copy.)
-export const ACP_CAPABLE_TOOLS: ReadonlySet<string> = new Set(["claude", "opencode", "gemini", "codex", "vibe", "pi"]);
+/** The server's `acp_capable` flag; false until agents load. */
+export function isAcpCapable(flag: boolean | undefined): boolean {
+  return flag === true;
+}
 
-/** Authoritative acp-capability check. The server now reports
- *  `acp_capable` per agent (built-ins and custom agents with an
- *  `agent_acp_cmd`), so prefer that. The hardcoded set above is only
- *  a fallback for the brief window before the agent/session list loads,
- *  or older servers that don't yet send the field; it never reflects
- *  custom agents. */
-export function isAcpCapable(tool: string, flag: boolean | undefined): boolean {
-  if (typeof flag === "boolean") return flag;
-  return ACP_CAPABLE_TOOLS.has(tool);
+/** Capable and allowed by `[acp] allowed_agents`. Only an explicit `false` denies, so older servers stay usable.
+ *  `acp_create_ready: true` counts as capable, since a repository alias can make an agent ACP-capable. */
+export function isAcpEligible(
+  agent: { acp_capable?: boolean; acp_allowed?: boolean; acp_create_ready?: boolean } | undefined,
+): boolean {
+  if (agent?.acp_allowed === false) return false;
+  if (agent?.acp_create_ready === true) return true;
+  return isAcpCapable(agent?.acp_capable);
+}
+
+/** The Daemon would refuse a structured create for a missing adapter. Only an explicit
+ *  `acp_create_ready: false` counts, so older servers stay usable. A Container bundles the
+ *  adapter and a command override is checked at create, so neither is gated here. */
+export function acpAdapterMissing(
+  agent: { acp_create_ready?: boolean } | undefined,
+  launch: { sandboxEnabled: boolean; commandOverride: string },
+): boolean {
+  return agent?.acp_create_ready === false && !launch.sandboxEnabled && !launch.commandOverride.trim();
+}
+
+/** Structured view can be chosen: eligible, and its adapter is not known to be missing. */
+export function structuredAvailable(
+  agent: { acp_capable?: boolean; acp_allowed?: boolean; acp_create_ready?: boolean } | undefined,
+  launch: { sandboxEnabled: boolean; commandOverride: string },
+): boolean {
+  return isAcpEligible(agent) && !acpAdapterMissing(agent, launch);
+}
+
+export type StructuredBlock = "not_allowed" | "no_command" | "no_adapter" | "adapter_missing";
+
+/** Why Structured view can't be chosen, or null when it can. `eligible` and `adapterMissing` are the wizard's own tests. */
+export function structuredBlock(
+  agent: { kind?: string; acp_allowed?: boolean } | undefined,
+  eligible: boolean,
+  adapterMissing: boolean,
+): StructuredBlock | null {
+  if (!eligible)
+    return agent?.acp_allowed === false ? "not_allowed" : agent?.kind === "custom" ? "no_command" : "no_adapter";
+  return adapterMissing ? "adapter_missing" : null;
 }

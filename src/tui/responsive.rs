@@ -1,36 +1,28 @@
 //! Viewport breakpoints and layout helpers for narrow terminals.
 //!
-//! aoe runs over Mosh on phones and tablets where the viewport can be
-//! anywhere from ~26 cols (iPhone-portrait Mosh, soft keyboard up) to
-//! ~250 cols (full-screen desktop). All width/height-driven layout
-//! decisions live here so the device-class assumptions are visible in
-//! one file rather than scattered as magic numbers across render code.
-//!
-//! Why named constants and not raw ratios?
-//! - ratatui's `Constraint::Length` is the right tool for fixed-cost
-//!   chrome (borders, footers, status bar). A "70% border" is nonsense.
-//! - Ratios are right for content panes but only above a usability
-//!   floor: 33% of 30 cols is 10 cols, which can't render a tmux
-//!   capture. Each constant below has a "below this it stops working"
-//!   reason in its doc comment.
-//! - The bug pattern these replace was *unnamed* hard numbers in render
-//!   code, not the use of fixed sizes per se.
+//! aoe runs over Mosh on phones where the viewport can be ~26 cols, and on
+//! full-screen desktops at ~250. Every width/height-driven decision lives here
+//! so the device-class assumptions are visible in one file rather than as magic
+//! numbers across render code. Fixed sizes suit chrome (borders, footers) and
+//! ratios suit content panes, but only above a usability floor: each constant
+//! documents the width below which it stops working.
 
-/// Below this width, the home view switches from side-by-side
-/// (list | preview) to stacked (list above preview), and the preview
-/// pane drops its info header in favor of just the session title +
-/// status icon in the outer block title.
-///
-/// 80 is the conventional "narrow terminal" boundary: at default
-/// list_width (35), side-by-side preview at viewport 80 is 45 cols,
-/// barely usable; below that the floor binds and both panes lose. A
-/// full-width stacked preview reads better than a 45-col side-by-side
-/// one, and phone widths (Mosh landscape, Termius) live in this range.
-pub const STACKED_BREAKPOINT: u16 = 80;
+use crate::session::config::NarrowLayout;
 
 /// Minimum width the preview pane needs to render a tmux capture
 /// without hash-soup wrapping. Used as the side-by-side preview floor.
 pub const PREVIEW_MIN_WIDTH: u16 = 40;
+
+/// Narrowest breakpoint with a usable side-by-side layout: a 10-column list
+/// beside the [`PREVIEW_MIN_WIDTH`] preview floor. Configured breakpoints below
+/// it are raised to it, so a tiny or zero setting cannot put side-by-side into
+/// a width its preview cannot render in.
+pub const MIN_STACKED_BREAKPOINT: u16 = PREVIEW_MIN_WIDTH + 10;
+
+/// Width of the collapsed-sidebar strip: a bordered column wide enough
+/// for the `»` expand glyph plus its two border columns. Everything else
+/// goes to the preview, so the strip is intentionally minimal.
+pub const COLLAPSED_STRIP_WIDTH: u16 = 3;
 
 /// In stacked mode the list takes 1/N of vertical space.
 pub const STACKED_LIST_HEIGHT_FRACTION: u16 = 3;
@@ -39,8 +31,7 @@ pub const STACKED_LIST_HEIGHT_FRACTION: u16 = 3;
 /// show selection + 1 neighbor + spinner row.
 pub const STACKED_LIST_HEIGHT_MIN: u16 = 5;
 
-/// Upper bound on stacked-mode list height; keeps the preview from
-/// being squeezed on tall viewports.
+/// Upper bound on automatic stacked-mode list height.
 pub const STACKED_LIST_HEIGHT_MAX: u16 = 12;
 
 /// Lower bound on stacked-mode preview height. Below this the
@@ -50,20 +41,29 @@ pub const STACKED_PREVIEW_MIN: u16 = 8;
 /// Send-message dialog targets this percentage of viewport width.
 pub const DIALOG_TARGET_PCT: u16 = 80;
 
-/// Below this width, the dialog takes the full viewport (truncates but
-/// stays visible). The 26-col floor is the width of the title hints
-/// (" Enter send Esc cancel " plus rounded borders); below that the
-/// hints disappear regardless of clamp choice, so taking the full
-/// viewport at least preserves the message area.
+/// Below this width the dialog takes the full viewport. The 26-col floor is the
+/// width of the title hints; below that they disappear whatever the clamp, so
+/// taking the full viewport at least preserves the message area.
 pub const DIALOG_MIN_WIDTH: u16 = 26;
 
 /// Cap on dialog width so it doesn't sprawl across wide desktops.
 pub const DIALOG_MAX_WIDTH: u16 = 80;
 
-/// Compute send-message dialog width for a given viewport width.
-///
-/// Below [`DIALOG_MIN_WIDTH`], take the full viewport.
-/// Otherwise target [`DIALOG_TARGET_PCT`] of viewport, clamped to
+/// The breakpoint a configured `SessionConfig::narrow_breakpoint` actually
+/// applies, clamped up to [`MIN_STACKED_BREAKPOINT`].
+pub fn effective_stacked_breakpoint(configured: u16) -> u16 {
+    configured.max(MIN_STACKED_BREAKPOINT)
+}
+
+/// Whether `viewport_width` takes the narrow layout for a configured
+/// `SessionConfig::narrow_breakpoint`. The comparison is strict, so a viewport
+/// exactly at the breakpoint stays side by side.
+pub fn is_narrow(viewport_width: u16, configured_breakpoint: u16) -> bool {
+    viewport_width < effective_stacked_breakpoint(configured_breakpoint)
+}
+
+/// Compute send-message dialog width: the full viewport below
+/// [`DIALOG_MIN_WIDTH`], otherwise [`DIALOG_TARGET_PCT`] of it clamped to
 /// `[DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH]`.
 pub fn dialog_width(viewport_width: u16) -> u16 {
     if viewport_width <= DIALOG_MIN_WIDTH {
@@ -75,49 +75,128 @@ pub fn dialog_width(viewport_width: u16) -> u16 {
     }
 }
 
-/// Compute stacked-mode list pane height for a given main-region height.
-pub fn stacked_list_height(main_height: u16) -> u16 {
-    (main_height / STACKED_LIST_HEIGHT_FRACTION)
-        .clamp(STACKED_LIST_HEIGHT_MIN, STACKED_LIST_HEIGHT_MAX)
+/// Which panes a narrow home view draws, and at what list height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowArrangement {
+    /// Only the list, full width and height.
+    ListOnly,
+    /// Only the preview, full width and height.
+    PreviewOnly,
+    /// The list above the preview at this height.
+    Split(u16),
+}
+
+/// Arrange a narrow (see [`is_narrow`]) home view for `layout`.
+/// `preview_active` says the preview is the pane being worked in: live-send is
+/// relaying keys, a transcript is being read, or a System Health takeover is
+/// showing.
+pub fn narrow_arrangement(
+    layout: NarrowLayout,
+    main_height: u16,
+    requested_list_height: Option<u16>,
+    preview_active: bool,
+) -> NarrowArrangement {
+    match (layout, preview_active) {
+        (NarrowLayout::OnePane, true) => NarrowArrangement::PreviewOnly,
+        (NarrowLayout::OnePane, false) => NarrowArrangement::ListOnly,
+        (NarrowLayout::BigPreview, true) => {
+            NarrowArrangement::Split(stacked_list_height(main_height, Some(0)))
+        }
+        (NarrowLayout::BigPreview | NarrowLayout::Stacked, _) => {
+            NarrowArrangement::Split(stacked_list_height(main_height, requested_list_height))
+        }
+    }
+}
+
+pub fn stacked_list_height(main_height: u16, requested: Option<u16>) -> u16 {
+    let automatic = (main_height / STACKED_LIST_HEIGHT_FRACTION)
+        .clamp(STACKED_LIST_HEIGHT_MIN, STACKED_LIST_HEIGHT_MAX);
+    let maximum = main_height.saturating_sub(STACKED_PREVIEW_MIN);
+    requested
+        .unwrap_or(automatic)
+        .clamp(STACKED_LIST_HEIGHT_MIN.min(maximum), maximum)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::config::SessionConfig;
 
     #[test]
-    fn dialog_width_iphone_portrait() {
-        // ~50 cols (iPhone-portrait Mosh zoomed out): 80% of 50 = 40,
-        // above MIN_WIDTH 26 so the clamp is a no-op.
-        assert_eq!(dialog_width(50), 40);
-    }
-
-    #[test]
-    fn dialog_width_under_min_takes_full_viewport() {
-        // soft keyboard up on iPhone: 22 cols → 22 (truncate but visible).
-        assert_eq!(dialog_width(22), 22);
-        assert_eq!(dialog_width(DIALOG_MIN_WIDTH), DIALOG_MIN_WIDTH);
-    }
-
-    #[test]
-    fn dialog_width_caps_at_max() {
-        // Wide desktop: 80% of 200 = 160, capped to MAX_WIDTH 80.
-        assert_eq!(dialog_width(200), DIALOG_MAX_WIDTH);
-    }
-
-    #[test]
-    fn dialog_width_does_not_exceed_viewport() {
-        // Any viewport ≥ MIN; width never exceeds viewport.
+    fn dialog_width_and_stacked_height_clamp() {
+        // 80% of the viewport, capped at MAX; under MIN (soft keyboard up on
+        // an iPhone) it takes the whole viewport.
+        for (viewport, want) in [
+            (50, 40),
+            (22, 22),
+            (DIALOG_MIN_WIDTH, DIALOG_MIN_WIDTH),
+            (200, DIALOG_MAX_WIDTH),
+        ] {
+            assert_eq!(dialog_width(viewport), want, "{viewport}");
+        }
         for w in DIALOG_MIN_WIDTH..=DIALOG_MAX_WIDTH * 2 {
             assert!(dialog_width(w) <= w, "dialog_width({w}) > {w}");
+        }
+        for (height, want) in [(10, 2), (15, 5), (30, 10), (60, STACKED_LIST_HEIGHT_MAX)] {
+            assert_eq!(stacked_list_height(height, None), want, "{height}");
         }
     }
 
     #[test]
-    fn stacked_list_height_clamped() {
-        assert_eq!(stacked_list_height(10), STACKED_LIST_HEIGHT_MIN);
-        assert_eq!(stacked_list_height(15), 5);
-        assert_eq!(stacked_list_height(30), 10);
-        assert_eq!(stacked_list_height(60), STACKED_LIST_HEIGHT_MAX);
+    fn configured_breakpoint_moves_the_narrow_boundary() {
+        let default_breakpoint = SessionConfig::default().narrow_breakpoint;
+        assert!(is_narrow(79, default_breakpoint));
+        assert!(!is_narrow(80, default_breakpoint));
+        // A configured 100 moves it: 99 is narrow, 100 is side by side.
+        assert!(is_narrow(99, 100));
+        assert!(!is_narrow(100, 100));
+        // Tiny and zero settings clamp to the usable floor.
+        for configured in [0, 1, MIN_STACKED_BREAKPOINT - 1] {
+            assert_eq!(
+                effective_stacked_breakpoint(configured),
+                MIN_STACKED_BREAKPOINT,
+                "{configured}"
+            );
+        }
+        assert!(is_narrow(MIN_STACKED_BREAKPOINT - 1, 0));
+        assert!(!is_narrow(MIN_STACKED_BREAKPOINT, 0));
+    }
+
+    #[test]
+    fn narrow_arrangement_follows_the_layout() {
+        let cases = [
+            (NarrowLayout::Stacked, false, NarrowArrangement::Split(10)),
+            (NarrowLayout::Stacked, true, NarrowArrangement::Split(10)),
+            (NarrowLayout::OnePane, false, NarrowArrangement::ListOnly),
+            (NarrowLayout::OnePane, true, NarrowArrangement::PreviewOnly),
+            (
+                NarrowLayout::BigPreview,
+                false,
+                NarrowArrangement::Split(10),
+            ),
+            (NarrowLayout::BigPreview, true, NarrowArrangement::Split(5)),
+        ];
+        for (layout, preview_active, want) in cases {
+            assert_eq!(
+                narrow_arrangement(layout, 30, None, preview_active),
+                want,
+                "{layout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_stacked_height_reserves_preview_space() {
+        for (available, requested, expected) in [
+            (45, 20, 20),
+            (45, 0, 5),
+            (45, u16::MAX, 37),
+            (15, 20, 7),
+            (10, 20, 2),
+            (8, 20, 0),
+            (0, 20, 0),
+        ] {
+            assert_eq!(stacked_list_height(available, Some(requested)), expected);
+        }
     }
 }

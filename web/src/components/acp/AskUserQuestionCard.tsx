@@ -1,37 +1,38 @@
-// AskUserQuestion / elicitation card. Renders a pending ACP form
-// elicitation inline in the conversation, matching ApprovalCard's visual
-// language so it reads as part of the same flow.
-//
-// AskUserQuestion is the common producer (single/multi-select questions
-// plus an "Other" free-text box), but the same form path also carries
-// arbitrary MCP-server elicitations, so the card renders the full ACP
-// form-schema surface: single-select -> radios, multi-select -> checkboxes,
-// string -> a text input (typed by `format`), number/integer -> a numeric
-// input, boolean -> a checkbox. Submit sends the answers (ACP `accept`);
-// Skip sends `decline` (the agent continues with no answer); Cancel sends
-// `cancel` (aborts the tool call). Client-side validation mirrors the
-// server's (required / length / range / pattern / item bounds), but the
-// server re-validates so the browser is never the only gate.
+// Inline card for a pending ACP form elicitation (AskUserQuestion and MCP
+// elicitations). Submit accepts, Skip declines, Cancel aborts the tool call.
+// Validation mirrors the server's, which re-validates anyway.
 
 import { useCallback, useMemo, useState } from "react";
 import { HelpCircle } from "lucide-react";
 import type {
   AnswerValue,
-  Elicitation,
+  FormElicitation,
   ElicitationOption,
   ElicitationQuestion,
   ElicitationResolution,
 } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
+import { isImeComposing } from "../../lib/ime";
+import { INPUT } from "../../lib/surfaces";
+import {
+  PROMPT_CARD,
+  PROMPT_CARD_HEADER,
+  PROMPT_CHOICE,
+  PROMPT_CHOICE_OFF,
+  PROMPT_CHOICE_ON,
+  PROMPT_ERROR,
+  PROMPT_KIND,
+  PROMPT_PRIMARY,
+  PROMPT_REFUSE,
+  PROMPT_SECONDARY,
+} from "./promptCard";
 
 interface Props {
-  elicitation: Elicitation;
+  elicitation: FormElicitation;
   onResolve: (resolution: ElicitationResolution) => Promise<void>;
 }
 
-/** Per-question answer state: a single scalar (string for free-text /
- *  single-select, the numeric input's raw text for number / integer,
- *  "true" / "false" for boolean) plus a set of values for multi-select. */
+/** `single` holds free text, the selected value, raw numeric text, or "true"/"false"; `multi` holds multi-select values. */
 interface AnswerEntry {
   single: string;
   multi: Set<string>;
@@ -40,16 +41,12 @@ type AnswerMap = Record<string, AnswerEntry>;
 
 const EMPTY_ENTRY: AnswerEntry = { single: "", multi: new Set<string>() };
 
-/** Definite lookup: every question seeds an entry in `initialAnswers`,
- *  but indexed access is `T | undefined` under noUncheckedIndexedAccess,
- *  so fall back to an empty entry rather than spreading guards. */
 function entryFor(answers: AnswerMap, key: string): AnswerEntry {
   return answers[key] ?? EMPTY_ENTRY;
 }
 
 const isNumeric = (kind: ElicitationQuestion["kind"]) => kind === "number" || kind === "integer";
 
-/** Seed answer state from each field's `default`, shaped to its kind. */
 function initialAnswers(questions: ElicitationQuestion[]): AnswerMap {
   const out: AnswerMap = {};
   for (const q of questions) {
@@ -69,44 +66,24 @@ function initialAnswers(questions: ElicitationQuestion[]): AnswerMap {
   return out;
 }
 
-/** Map a string `format` annotation to a native input type; unknown
- *  formats fall back to plain text. */
-function inputTypeFor(format: string | null | undefined): string {
-  switch (format) {
-    case "email":
-      return "email";
-    case "uri":
-      return "url";
-    case "date":
-      return "date";
-    case "date-time":
-      return "datetime-local";
-    default:
-      return "text";
-  }
-}
+const INPUT_TYPES: Record<string, string> = { email: "email", uri: "url", date: "date", "date-time": "datetime-local" };
+const inputTypeFor = (format: string | null | undefined) =>
+  format && Object.hasOwn(INPUT_TYPES, format) ? INPUT_TYPES[format]! : "text";
 
-/** The adapter flattens an AskUserQuestion option's `description` into the
- *  enum title as `"<label> — <description>"` (the structured option is
- *  lost on the wire). The bare label survives as the option `value`, so when
- *  the human label is exactly `value` + that separator we can recover the
- *  two-tier label/description; otherwise the title is shown verbatim (a
- *  generic MCP enum where `value` is a code and `label` is the display text). */
+/** Older adapters flattened options to `"<value> — <description>"`; recover the two
+ *  tiers from that, but a structured `description` (even empty) wins. */
 const OPTION_DESC_SEP = " — ";
 function optionParts(opt: ElicitationOption): { label: string; description?: string } {
   const prefix = `${opt.value}${OPTION_DESC_SEP}`;
   if (opt.label.startsWith(prefix) && opt.label.length > prefix.length) {
-    return { label: opt.value, description: opt.label.slice(prefix.length) };
+    return { label: opt.value, description: opt.description ?? opt.label.slice(prefix.length) };
   }
-  return { label: opt.label };
+  return { label: opt.label, description: opt.description ?? undefined };
 }
 
 const labelOf = (q: ElicitationQuestion) => q.title || q.field_key;
 
-/** Pre-submit check for a string `format` annotation. The server treats
- *  format as advisory (the ACP spec says unknown formats are annotations,
- *  not gates), so this only catches obviously malformed email / uri / date
- *  values before a round-trip; it never blocks an unknown format. */
+/** Catches obviously malformed known formats; unknown formats are advisory and never block. */
 function isValidByFormat(format: string | null | undefined, value: string): boolean {
   switch (format) {
     case "email":
@@ -148,10 +125,8 @@ function validate(questions: ElicitationQuestion[], answers: AnswerMap): string 
       if (q.minimum != null && num < q.minimum) return `${name} must be at least ${q.minimum}`;
       if (q.maximum != null && num > q.maximum) return `${name} must be at most ${q.maximum}`;
     } else if (q.kind === "boolean") {
-      // A checkbox always carries a definite value; nothing to validate.
       continue;
     } else {
-      // free_text / single_select
       const v = a.single;
       if (q.required && v.trim() === "") return `Please answer: ${name}`;
       if (q.kind === "free_text" && v !== "") {
@@ -163,8 +138,7 @@ function validate(questions: ElicitationQuestion[], answers: AnswerMap): string 
           try {
             if (!new RegExp(q.pattern).test(v)) return `${name} does not match the required format`;
           } catch {
-            // An unparseable pattern is treated as no constraint, matching
-            // the server, which skips invalid regexes.
+            // Like the server, an invalid regex is no constraint.
           }
         }
       }
@@ -236,25 +210,30 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
   const disabled = offline || phase === "submitting";
 
   return (
-    <div
-      className="my-2 overflow-hidden rounded-md border border-surface-800/60 bg-surface-800/50 text-sm"
+    <form
+      className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
       role="alertdialog"
       aria-label="Question from the agent"
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
     >
-      <div className="flex w-full items-center gap-2 border-b border-surface-800/60 px-3 py-2">
+      <div className={PROMPT_CARD_HEADER}>
         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-brand-500" />
-        <span className="shrink-0 text-[11px] uppercase tracking-wider text-brand-500">Question</span>
+        <span className={PROMPT_KIND}>Question</span>
         {elicitation.title && (
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{elicitation.title}</span>
+          <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{elicitation.title}</span>
         )}
       </div>
 
       <div className="flex flex-col gap-4 px-3 py-3">
-        {/* The full prompt wraps here rather than being truncated, so a long
-            question is never cut off. */}
-        <p className="whitespace-pre-wrap break-words text-xs text-text-secondary">{elicitation.message}</p>
+        <p className="whitespace-pre-wrap break-words text-[13px] md:text-body text-text-primary">
+          {elicitation.message}
+        </p>
         {elicitation.description && (
-          <p className="whitespace-pre-wrap break-words text-[11px] text-text-dim">{elicitation.description}</p>
+          <p className="whitespace-pre-wrap break-words text-meta text-text-secondary">{elicitation.description}</p>
         )}
         {elicitation.questions.map((q) => (
           <QuestionField
@@ -269,27 +248,21 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         ))}
       </div>
 
-      {error && <p className="px-3 pb-1 text-xs text-rose-400">{error}</p>}
-      {phase === "rolled-back" && (
-        <p className="px-3 pb-1 text-xs text-rose-400">Could not reach the server. Try again.</p>
-      )}
-      {offline && <p className="px-3 pb-1 text-xs text-status-error">{OFFLINE_TITLE}</p>}
+      {error && <p className={`${PROMPT_ERROR} pb-1`}>{error}</p>}
+      {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
+      {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
 
-      <div className="flex items-stretch gap-1.5 border-t border-surface-800/60 p-2">
+      <div className="flex items-stretch gap-1.5 border-t border-surface-700/40 p-2">
         <button
-          type="button"
-          className={[
-            "flex flex-1 items-center justify-center gap-1.5 rounded-md py-2 px-3 text-xs font-medium text-white",
-            phase === "submitting" ? "bg-brand-700 opacity-70 cursor-wait" : "bg-brand-600 hover:bg-brand-500",
-          ].join(" ")}
+          type="submit"
+          className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled ? "opacity-60" : ""}`}
           disabled={disabled}
-          onClick={submit}
         >
           {phase === "submitting" ? "Submitting…" : "Submit"}
         </button>
         <button
           type="button"
-          className="flex items-center justify-center rounded-md border border-surface-700 bg-surface-800 py-2 px-3 text-xs font-medium text-text-secondary hover:bg-surface-700 disabled:opacity-60"
+          className={`${PROMPT_SECONDARY} disabled:opacity-60`}
           disabled={disabled}
           onClick={() => void run({ action: "decline" })}
           title="Skip this question; the agent continues without an answer"
@@ -298,7 +271,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         </button>
         <button
           type="button"
-          className="flex items-center justify-center rounded-md border border-surface-700 bg-surface-800 py-2 px-3 text-xs font-medium text-text-secondary hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 disabled:opacity-60"
+          className={`${PROMPT_REFUSE} disabled:opacity-60`}
           disabled={disabled}
           onClick={() => void run({ action: "cancel" })}
           title="Cancel the agent's tool call"
@@ -306,7 +279,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
           Cancel
         </button>
       </div>
-    </div>
+    </form>
   );
 }
 
@@ -325,31 +298,26 @@ function QuestionField({
   onSetSingle: (value: string) => void;
   onToggleMulti: (value: string) => void;
 }) {
-  // A radio group needs a stable per-question name so selections don't
-  // bleed across questions in a multi-question form.
   const groupName = useMemo(() => `elicit-${question.field_key}`, [question.field_key]);
-  const inputClass =
-    "w-full rounded-md border border-surface-700 bg-surface-900 px-2 py-1.5 text-xs text-text-primary outline-none focus:border-brand-600 disabled:opacity-60";
+  const inputClass = INPUT;
 
   return (
     <fieldset className="min-w-0 border-0 p-0">
       {question.kind !== "boolean" && question.title && (
-        <legend className="mb-1 text-xs font-medium text-text-secondary">
+        <legend className="mb-1 text-[13px] md:text-body font-medium text-text-primary">
           {question.title}
-          {question.required && <span className="ml-1 text-rose-400">*</span>}
+          {question.required && <span className="ml-1 text-status-error-text">*</span>}
         </legend>
       )}
       {question.kind !== "boolean" && question.description && (
-        <p className="mb-1.5 text-[11px] text-text-dim">{question.description}</p>
+        <p className="mb-1.5 text-meta text-text-secondary">{question.description}</p>
       )}
 
       {question.kind === "boolean" ? (
         <label
           className={[
-            "flex cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-xs",
-            single === "true"
-              ? "border-brand-600 bg-brand-700/15 text-text-primary"
-              : "border-surface-700 bg-surface-900 text-text-secondary hover:bg-surface-800",
+            `flex items-center gap-2 px-2.5 py-1.5 text-[13px] md:text-body ${PROMPT_CHOICE}`,
+            single === "true" ? PROMPT_CHOICE_ON : PROMPT_CHOICE_OFF,
             disabled ? "cursor-not-allowed opacity-60" : "",
           ].join(" ")}
         >
@@ -362,7 +330,7 @@ function QuestionField({
           />
           <span className="min-w-0 break-words">
             {question.title || "Yes"}
-            {question.required && <span className="ml-1 text-rose-400">*</span>}
+            {question.required && <span className="ml-1 text-status-error-text">*</span>}
           </span>
         </label>
       ) : isNumeric(question.kind) ? (
@@ -376,6 +344,21 @@ function QuestionField({
           max={question.maximum ?? undefined}
           disabled={disabled}
           onChange={(e) => onSetSingle(e.target.value)}
+        />
+      ) : question.kind === "free_text" && !question.format ? (
+        <textarea
+          className={`${inputClass} resize-y`}
+          rows={3}
+          placeholder="Type your answer"
+          value={single}
+          maxLength={question.max_length ?? undefined}
+          disabled={disabled}
+          onChange={(e) => onSetSingle(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || isImeComposing(e)) return;
+            e.preventDefault();
+            e.currentTarget.form?.requestSubmit();
+          }}
         />
       ) : question.kind === "free_text" ? (
         <input
@@ -394,29 +377,36 @@ function QuestionField({
             const checked = isMulti ? multi.has(opt.value) : single === opt.value;
             const { label, description } = optionParts(opt);
             return (
-              <label
-                key={opt.value}
-                className={[
-                  "flex cursor-pointer items-start gap-2 rounded-md border px-2 py-1.5 text-xs",
-                  checked
-                    ? "border-brand-600 bg-brand-700/15 text-text-primary"
-                    : "border-surface-700 bg-surface-900 text-text-secondary hover:bg-surface-800",
-                  disabled ? "cursor-not-allowed opacity-60" : "",
-                ].join(" ")}
-              >
-                <input
-                  type={isMulti ? "checkbox" : "radio"}
-                  name={isMulti ? undefined : groupName}
-                  className="mt-0.5 accent-brand-600"
-                  checked={checked}
-                  disabled={disabled}
-                  onChange={() => (isMulti ? onToggleMulti(opt.value) : onSetSingle(opt.value))}
-                />
-                <span className="min-w-0 break-words">
-                  <span className={description ? "font-medium" : undefined}>{label}</span>
-                  {description && <span className="block text-[11px] text-text-dim">{description}</span>}
-                </span>
-              </label>
+              <div key={opt.value}>
+                <label
+                  className={[
+                    `flex items-start gap-2 px-2.5 py-1.5 text-[13px] md:text-body ${PROMPT_CHOICE}`,
+                    checked ? PROMPT_CHOICE_ON : PROMPT_CHOICE_OFF,
+                    disabled ? "cursor-not-allowed opacity-60" : "",
+                  ].join(" ")}
+                >
+                  <input
+                    type={isMulti ? "checkbox" : "radio"}
+                    name={isMulti ? undefined : groupName}
+                    className="mt-0.5 accent-brand-600"
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => (isMulti ? onToggleMulti(opt.value) : onSetSingle(opt.value))}
+                  />
+                  <span className="min-w-0 break-words">
+                    <span className={description ? "font-medium" : undefined}>{label}</span>
+                    {description && <span className="block text-meta text-text-secondary">{description}</span>}
+                  </span>
+                </label>
+                {opt.preview && (
+                  <details className="mt-1 ml-6 text-meta text-text-secondary">
+                    <summary className="cursor-pointer">Preview</summary>
+                    <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/50 bg-surface-950 p-2 font-mono">
+                      {opt.preview}
+                    </pre>
+                  </details>
+                )}
+              </div>
             );
           })}
         </div>

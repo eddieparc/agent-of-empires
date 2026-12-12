@@ -1,77 +1,63 @@
-//! Sound effects for agent state transitions
-//!
-//! Plays AoE II-style sounds when agent sessions change state.
-//! Users place .wav/.ogg files in the sounds directory:
-//!   - Linux: ~/.config/agent-of-empires/sounds/
-//!   - macOS: ~/.agent-of-empires/sounds/
-//!
-//! Expected filenames (any .wav/.ogg file works):
-//!   wololo.wav, rogan.wav, allhail.wav, monk.wav,
-//!   alarm.wav, start.wav
-//!
-//! Layout:
-//!   - `config`    — `SoundConfig`, `SoundMode`, volume helpers
-//!   - `discovery` — sounds directory + available-files probing
-//!   - `bundled`   — GitHub-hosted default sound pack installer
-//!   - `playback`  — afplay / paplay / aplay dispatch
-//!   - this file   — transition-to-sound glue
+//! Built-in sound effects for Session status changes and approvals.
 
-mod bundled;
 mod config;
-mod discovery;
 mod playback;
 
-pub use bundled::install_bundled_sounds;
-pub use config::{volume_from_option, volume_options, volume_to_index, SoundConfig, SoundMode};
-pub use discovery::{get_sounds_dir, list_available_sounds, validate_sound_exists};
-pub use playback::{play_sound, play_sound_blocking};
-
-use rand::seq::IndexedRandom;
+pub use config::{volume_from_option, volume_options, volume_to_index, SoundConfig};
+pub use playback::{play, play_blocking};
 
 use crate::session::Status;
 
-/// Resolve which sound name to play for the given config
-fn resolve_sound_name(override_name: Option<&str>, config: &SoundConfig) -> Option<String> {
-    // Per-transition override takes priority
-    if let Some(name) = override_name {
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-
-    match &config.mode {
-        SoundMode::Specific(name) => Some(name.clone()),
-        SoundMode::Random => {
-            let sounds = list_available_sounds();
-            if sounds.is_empty() {
-                return None;
-            }
-            let mut rng = rand::rng();
-            sounds.choose(&mut rng).cloned()
-        }
-    }
+/// One built-in sound. The Daemon plays the status ones on its host and serves
+/// every one to the Web dashboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub enum SoundEvent {
+    Start,
+    Running,
+    Waiting,
+    Idle,
+    Error,
+    /// A Structured view Session asks for permission or a question; browser only.
+    Approval,
 }
 
-/// Play a sound for a state transition (if enabled and sounds are available)
-pub fn play_for_transition(old: Status, new: Status, config: &SoundConfig) {
-    if !config.enabled || old == new {
-        return;
+impl SoundEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Idle => "idle",
+            Self::Error => "error",
+            Self::Approval => "approval",
+        }
     }
 
-    let override_name = match new {
-        Status::Starting => config.on_start.as_deref(),
-        Status::Running => config.on_running.as_deref(),
-        Status::Waiting => config.on_waiting.as_deref(),
-        Status::Idle => config.on_idle.as_deref(),
-        Status::Error => config.on_error.as_deref(),
-        Status::Unknown => return,
-        Status::Stopped => return,
-        Status::Deleting => return,
-        Status::Creating => return,
-    };
+    pub fn parse(name: &str) -> Option<Self> {
+        <Self as clap::ValueEnum>::from_str(name, false).ok()
+    }
 
-    if let Some(name) = resolve_sound_name(override_name, config) {
-        play_sound(&name, config.volume);
+    pub fn for_status(status: Status) -> Option<Self> {
+        match status {
+            Status::Starting => Some(Self::Start),
+            Status::Running => Some(Self::Running),
+            Status::Waiting => Some(Self::Waiting),
+            Status::Idle => Some(Self::Idle),
+            Status::Error => Some(Self::Error),
+            Status::Unknown | Status::Stopped | Status::Deleting | Status::Creating => None,
+        }
+    }
+
+    /// The WAV bytes, from the CC0 pack in `bundled_sounds/`.
+    pub fn wav(self) -> &'static [u8] {
+        match self {
+            Self::Start => include_bytes!("../../bundled_sounds/start.wav"),
+            Self::Running => include_bytes!("../../bundled_sounds/running.wav"),
+            Self::Waiting => include_bytes!("../../bundled_sounds/waiting.wav"),
+            Self::Idle => include_bytes!("../../bundled_sounds/idle.wav"),
+            Self::Error => include_bytes!("../../bundled_sounds/error.wav"),
+            Self::Approval => include_bytes!("../../bundled_sounds/gem.wav"),
+        }
     }
 }
 
@@ -80,61 +66,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_resolve_sound_name_override() {
-        let config = SoundConfig {
-            mode: SoundMode::Specific("default_sound".to_string()),
-            ..Default::default()
-        };
-        let result = resolve_sound_name(Some("alarm"), &config);
-        assert_eq!(result, Some("alarm".to_string()));
-    }
-
-    #[test]
-    fn test_resolve_sound_name_specific_mode() {
-        let config = SoundConfig {
-            mode: SoundMode::Specific("wololo".to_string()),
-            ..Default::default()
-        };
-        let result = resolve_sound_name(None, &config);
-        assert_eq!(result, Some("wololo".to_string()));
-    }
-
-    #[test]
-    fn test_resolve_sound_name_empty_override_uses_mode() {
-        let config = SoundConfig {
-            mode: SoundMode::Specific("wololo".to_string()),
-            ..Default::default()
-        };
-        let result = resolve_sound_name(Some(""), &config);
-        assert_eq!(result, Some("wololo".to_string()));
-    }
-
-    #[test]
-    fn test_play_for_transition_disabled() {
-        let config = SoundConfig::default();
-        // Should not panic even when disabled
-        play_for_transition(Status::Idle, Status::Running, &config);
-    }
-
-    #[test]
-    fn test_play_for_transition_same_status() {
-        let config = SoundConfig {
-            enabled: true,
-            mode: SoundMode::Specific("wololo".to_string()),
-            ..Default::default()
-        };
-        // Same status - should be a no-op
-        play_for_transition(Status::Running, Status::Running, &config);
-    }
-
-    #[test]
-    fn test_play_for_transition_deleting_skipped() {
-        let config = SoundConfig {
-            enabled: true,
-            mode: SoundMode::Specific("wololo".to_string()),
-            ..Default::default()
-        };
-        // Deleting transitions should be skipped
-        play_for_transition(Status::Running, Status::Deleting, &config);
+    fn every_event_round_trips_its_name_and_embeds_a_wav() {
+        use clap::ValueEnum;
+        for event in SoundEvent::value_variants() {
+            assert_eq!(SoundEvent::parse(event.as_str()), Some(*event));
+            assert_eq!(&event.wav()[..4], b"RIFF", "{event:?}");
+        }
+        assert_eq!(SoundEvent::parse("idle.wav"), None);
     }
 }

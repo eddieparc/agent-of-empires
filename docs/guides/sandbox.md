@@ -1,267 +1,328 @@
-# Docker Sandbox: Quick Reference
+# Container Sandbox
 
-## Overview
+A sandboxed session runs its agent in a private container with the project mounted at `/workspace`. Agent credentials are seeded into a private per-session store; containers do not share writable agent history. Claude Code shares only its credential file; see [Shared credentials](#shared-credentials).
 
-Docker sandboxing runs your AI coding agents (Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Antigravity CLI, Cursor CLI, Copilot CLI, Pi, Kiro CLI, Qwen Code) inside isolated Docker containers while maintaining access to your project files and credentials.
+Docker is the default. Podman and Apple Container are alternatives.
 
-> **Linux users:** AoE also supports [Podman](podman.md) as a daemonless, rootless-friendly alternative to Docker.
->
-> **macOS users:** AoE also supports [Apple Containers](apple-containers.md) as a native alternative to Docker Desktop.
-
-**Key Features:**
-- One container per session
-- Shared authentication across containers (no re-auth needed)
-- Automatic container lifecycle management
-- Full project access via volume mounts
-
-Agent credentials are shared into containers automatically, so agents authenticate without re-login. For how this works, see [Sandbox internals](../development/internals/sandbox.md).
-
-## CLI vs TUI Behavior
-
-| Feature | CLI | TUI |
-|---------|-----|-----|
-| Enable sandbox | `--sandbox` flag | Checkbox toggle |
-| Custom image | `--sandbox-image <image>` | Not supported |
-| Container cleanup | Automatic on remove | Automatic on remove |
-| Keep container | `--keep-container` flag | Not supported |
-
-## One-Liner Commands
+## Creating one
 
 ```bash
-# Create sandboxed session
 aoe add --sandbox .
-
-# Create sandboxed session with custom image
 aoe add --sandbox-image myregistry/custom:v1 .
-
-# Create and launch sandboxed session
 aoe add --sandbox -l .
-
-# Remove session (auto-cleans container)
 aoe remove <session>
-
-# Remove session but keep container
 aoe remove <session> --keep-container
 ```
 
+In the TUI, or the web wizard under **More options**, enable the sandbox toggle when creating a session. The TUI shows it when a container runtime is available; `Ctrl+P` on it sets a per-session image.
 
-**Note:** In the TUI, the sandbox checkbox only appears when Docker is available on your system.
+## Deleting a stopped sandbox
 
-## Default Configuration
+AoE does not start a stopped managed container to remove its worktree. A
+host-writable worktree can be removed without starting the container. If
+root-owned files block removal, purge reports the container and worktree path
+and retains both for retry.
+
+Verify that exact worktree and repair the blocking ownership or permissions
+with elevated host permissions, then retry the same purge. Do not start the
+managed entrypoint merely to clean up files. Do not remove ownership journals
+or unrelated agent stores to bypass the refusal.
+
+## Configuration
 
 ```toml
 [sandbox]
 enabled_by_default = false
-default_image = "ghcr.io/agent-of-empires/aoe-sandbox:latest"
+# default_image unset: the aoe-sandbox image tagged with your AoE version
 auto_cleanup = true
 cpu_limit = "4"
 memory_limit = "8g"
 environment = ["ANTHROPIC_API_KEY"]
 ```
 
-> **Note:** YOLO mode (skip permission prompts) is now configured under `[session]` instead of `[sandbox]`, since it works with or without Docker sandboxing. See `[session] yolo_mode_default` in the [configuration guide](configuration.md).
-
-## Configuration Options
-
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable sandbox for new sessions |
-| `default_image` | `ghcr.io/agent-of-empires/aoe-sandbox:latest` | Docker image to use |
-| `auto_cleanup` | `true` | Remove containers when sessions are deleted |
-| `cpu_limit` | (none) | CPU limit (e.g., "4") |
-| `memory_limit` | (none) | Memory limit (e.g., "8g") |
-| `environment` | `[]` | Env vars for containers (bare KEY or KEY=VALUE, see below) |
-| `volume_ignores` | `[]` | Directory paths to exclude from the project mount via anonymous volumes. Literal paths or glob patterns expanded at create time (see below) |
-| `volume_ignores_strategy` | `"anonymous"` | How `volume_ignores` are mounted: `"anonymous"` (default) or `"named"` (required on macOS/VirtioFS, see below) |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. |
+| `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
+| `allow_image_pull` | `true` | Let the web dashboard pull a newer sandbox image on the host, as the daemon user. Off, the dashboard shows the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
+| `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
+| `auto_cleanup` | `true` | Remove the container when the session is deleted |
+| `cpu_limit` / `memory_limit` | (none) | Per-container limits, e.g. `"4"` and `"8g"` |
+| `environment` | `[]` | Env vars for the container (`KEY` or `KEY=VALUE`, see below) |
+| `volume_ignores` | `[]` | Paths excluded from the project mount (see [Volume ignores](#volume-ignores)) |
+| `volume_ignores_strategy` | `"anonymous"` | `"anonymous"` or `"named"` (see [Volume ignores](#volume-ignores)) |
 | `extra_volumes` | `[]` | Additional volume mounts |
-| `mount_ssh` | `false` | Mount `~/.ssh/` read-only into containers |
-| `default_terminal_mode` | `"host"` | Paired terminal location: `"host"` (on host machine) or `"container"` (inside Docker) |
+| `port_mappings` | `[]` | Published ports, e.g. `"3000:3000"` |
+| `mount_ssh` | `false` | Mount `~/.ssh/` read-only |
+| `selinux_relabel` | `false` | Append `:z` to every bind mount (Docker and Podman only) |
+| `default_terminal_mode` | `"host"` | Where the paired terminal runs: `"host"` or `"container"` |
+| `privileged` | `false` | Run privileged (`--privileged`) |
+| `cap_add` / `cap_drop` | `[]` | Capabilities added or dropped |
+| `security_opt` | `[]` | Security options, e.g. `seccomp=unconfined` |
+| `extra_run_args` | `[]` | Extra arguments passed to container run, before the image |
+| `shared_credential` | `"host_seed"` | `"host_seed"` or `"separate_login"`: where the credential an agent shares across its sandboxes comes from (see [Shared credentials](#shared-credentials)); applies to every agent with a sandbox login, today Claude. `"separate_login"` is not supported with Apple Container. Global only |
 
-## Volume Mounts
+Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
 
-### Volume Ignores: Literal Paths and Glob Patterns
+## Volume mounts
 
-`volume_ignores` entries can be literal directory paths or glob patterns:
+### Automatic mounts
 
-- A **literal path** (e.g. `node_modules`, `target`, `src/MyApp/bin`) is resolved relative to each mounted workspace root and mounted unconditionally. It need not exist yet; the anonymous volume shadows it once the directory is created.
-- A **glob pattern** (containing `*`, `?`, `[`, or `]`, e.g. `**/bin`, `**/obj`) is expanded against the workspace filesystem when the session is created, and one ignore mount is created per matching directory.
+| Host path | Container path | Mode |
+|-----------|----------------|------|
+| Project directory | `/workspace` | RW |
+| `<repo>/.git/config`, `config.worktree`, `hooks` (bare repo: the same names in the bare dir); for a linked worktree also its `.git` file and the admin dir's `commondir`, `gitdir` and `config.worktree` | the same path under the repo's mount | RO (none on Apple Container) |
+| `~/.gitconfig` | `/root/.gitconfig` | RO |
+| `~/.ssh/` (with `mount_ssh`) | `/root/.ssh/` | RO |
+| The session's artifact dir | `/aoe/artifacts` | RW |
+| `<agent config>/sandbox-v2/<instance-id>/` | the agent's config path, e.g. `/root/.claude/` | RW |
+| `~/.claude/sandbox-v2/.credentials.json` | `/root/.claude/.credentials.json` | RW |
+
+### Git config and hooks
+
+Git runs a repo's hooks and config-defined commands (`core.sshCommand`, `credential.helper`, `core.fsmonitor`) on whichever machine invokes it. AoE and your own terminal run git on the host against the same repo the sandbox mounts, so a writable `.git/config` or `.git/hooks` would let code in the container execute on the host. AoE therefore mounts both read-only, over the writable repo mount, for the session's repo, including the main repo of a worktree. Apple Container cannot mount read-only, so it gets no overlays: the repo's `.git` stays writable from the container, and AoE never runs repo hooks on the host on any runtime, `git worktree add` included. Your own terminal still runs hooks the sandbox wrote, so on Apple Container treat the repo's `.git` as untrusted after a session.
+
+Inside the container, commands that write `.git/config` fail, for example `git remote add`, `git push -u` (the push succeeds, recording the upstream fails) and `git branch --set-upstream-to`, `git sparse-checkout` and `git worktree repair`. Run them on the host. Each overlay is a single-file bind mount and git writes files by rename, so after such a host-side change the container can keep showing the old config until the session restarts. Commits and refs are unaffected, and so are checkouts of existing local branches. Creating a branch with upstream tracking, for example `git checkout -b feature origin/main` or `git switch -c feature origin/feature`, can fail because git records the tracking setup in `.git/config`. Installing hooks from inside the container is not possible; install them on the host. Protection covers the session's repository, a worktree's main repo and each workspace repo. A repository nested inside the project directory (a submodule, a vendored clone, or one the sandbox creates) is not protected: running git inside it on the host can execute what the sandbox wrote. Hooks in a writable checkout path (`core.hooksPath=.githooks`) are not protected, so do not point `core.hooksPath` into the checkout of a sandboxed repo.
+
+Containers created by an older AoE keep a writable `.git` until you recreate the session. AoE's own host git calls also ignore repo-local `core.fsmonitor`, `core.sshCommand`, `credential.helper`, the `ext::` transport and, except for `git worktree add`, hooks. Set `core.sshCommand` and `credential.helper` in your global git config; repo-local values are not used by AoE.
+
+### Volume ignores
+
+`volume_ignores` accepts literal paths relative to each workspace root, or glob patterns (`*`, `?`, `[` or `]`) expanded when the session is created. Literal mounts shadow paths even if they do not exist yet.
 
 ```toml
 [sandbox]
 volume_ignores = ["node_modules", "target", "**/bin", "**/obj"]
 ```
 
-> **Glob expansion is a point-in-time snapshot.** Docker needs concrete mount paths when the container starts, so a glob is expanded only against the directories that exist at create time. A `bin/` that a build creates *later*, inside the container, is **not** shadowed. Re-create the session to pick up new matches, or list the path literally if you know it ahead of time. The native TUI and the web dashboard show a one-time confirmation explaining this before creating a sandbox session whose config has a glob entry.
+A glob is a point-in-time snapshot: directories created later inside the container are not shadowed. List known paths literally or recreate the session for new matches. The TUI and web dashboard confirm this once before sandbox creation.
 
-### Volume Ignores Strategy (macOS/VirtioFS)
+### Volume ignores strategy
 
-By default, `volume_ignores` paths are mounted as **anonymous volumes** (`volume_ignores_strategy = "anonymous"`). This works on Linux, but on macOS with Docker Desktop's VirtioFS, anonymous volumes may not reliably shadow bind-mount subdirectories, causing host-side directories like `.venv` or `node_modules` to remain visible inside the container.
+The default `"anonymous"` strategy can expose ignored host directories under
+macOS Docker Desktop's VirtioFS. Use `volume_ignores_strategy = "named"` for
+deterministic Docker/Podman volumes stored inside the VM. Apple Container falls
+back to anonymous volumes with a warning.
 
-To fix this on macOS, set `volume_ignores_strategy = "named"`. This mounts each `volume_ignores` path as a **deterministic named Docker/Podman volume** stored entirely inside the Docker VM, bypassing VirtioFS. Named volumes are explicitly removed when the session is deleted.
+Named volumes follow their mount paths. Moving a worktree starts fresh caches;
+the next session start removes the volumes left at its old paths. Other
+orphaned volumes remain untouched. Inspect `docker volume ls -q --filter name=aoe-vi-`
+for Docker or `podman volume ls -q --filter name=aoe-vi-` for Podman.
+Remove only volumes you recognize.
 
-```toml
-[sandbox]
-volume_ignores = ["node_modules", ".venv", "target"]
-volume_ignores_strategy = "named"
-```
-
-> Named volumes are not supported on Apple Container. Setting `"named"` on Apple Container falls back to anonymous volume behavior with a warning.
-
-### Automatic Mounts
-
-| Host Path | Container Path | Mode | Purpose |
-|-----------|----------------|------|---------|
-| Project directory | `/workspace` | RW | Your code |
-| `~/.gitconfig` | `/root/.gitconfig` | RO | Git config |
-| `~/.ssh/` | `/root/.ssh/` | RO | SSH keys |
-| `~/.config/opencode/` | `/root/.config/opencode/` | RO | OpenCode config |
+Session deletion reclaims named volumes only after their container is removed
+or confirmed absent. A failed container removal retains them for retry.
 
 ## Environment Variables
 
-Pass variables through containers by adding them to the `environment` list. Each entry can be:
-
-- **`KEY`** (bare name) passes the host env var value into the container
-- **`KEY=VALUE`** sets an explicit value
+Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline.
 
 ```toml
 [sandbox]
 environment = [
-    "ANTHROPIC_API_KEY",                # pass through from host
-    "OPENAI_API_KEY",                   # pass through from host
-    "GH_TOKEN=$AOE_GH_TOKEN",          # read AOE_GH_TOKEN from host, inject as GH_TOKEN
-    "CUSTOM_API_KEY=sk-sandbox-key",    # literal value
+    "ANTHROPIC_API_KEY",              # pass through from the host
+    "GH_TOKEN=$AOE_GH_TOKEN",         # read AOE_GH_TOKEN, inject as GH_TOKEN
+    "CUSTOM_API_KEY=sk-sandbox-key",  # literal value
 ]
 ```
 
-For `KEY=VALUE` entries, values starting with `$` read from a host env var. This lets you store secrets in your shell profile rather than in the AOE config file:
+To mint a short-lived value on the host at launch instead, use [`host_hooks.before_start`](configuration.md#host-hooks). Host (non-sandboxed) sessions read the top-level [`environment`](configuration.md#host-environment) list instead; the two are disjoint.
 
-```bash
-# In your .bashrc / .zshrc
-export AOE_GH_TOKEN="ghp_sandbox_scoped_token"
-```
+## Folder trust
 
-If the referenced host env var is not set, the entry is silently skipped.
+Claude Code, Codex and Gemini need a trusted directory before launch. AoE pre-trusts the staged container config for Claude Code in every sandbox, and for Codex and Gemini only in YOLO mode.
 
-To use a literal value starting with `$`, double it: `$$LITERAL` is injected as `$LITERAL`.
+Trust activates the repo's `.claude/settings.json`, including hooks and permission rules; `.mcp.json` still asks per server. For host sessions, see `session.pre_trust_agent_folders` in [Configuration](configuration.md#session).
 
-## Available Images
+Custom wrappers must keep the managed container config path and AoE's config-dir variables. `session.agent_config_dir` names the host root; each sandbox gets a private child. Do not shadow its managed mount with `sandbox.extra_volumes`; AoE warns about overlapping source paths during preparation. Host-only account selection stays outside the sandbox.
 
-AOE provides two official sandbox images:
+## Available images
 
-| Image | Description |
-|-------|-------------|
-| `ghcr.io/agent-of-empires/aoe-sandbox:latest` | Base image with Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Cursor CLI, Copilot CLI, Pi, Kiro CLI, Qwen Code, git, ripgrep, fzf |
-| `ghcr.io/agent-of-empires/aoe-dev-sandbox:latest` | Extended image with additional dev tools |
+Two official images are available:
 
-### Dev Sandbox Tools
+| Image | Contents |
+|---|---|
+| `ghcr.io/agent-of-empires/aoe-sandbox` | Supported agent CLIs, git, ripgrep and fzf |
+| `ghcr.io/agent-of-empires/aoe-dev-sandbox` | Base image plus Rust, uv, Node.js LTS and GitHub CLI |
 
-The dev sandbox (`aoe-dev-sandbox`) includes everything in the base image plus:
+Each release publishes both as `:<version>` (e.g. `:1.19.0`), `:<major>.<minor>` and `:latest`. With `default_image` unset, AoE runs `aoe-sandbox:<version>` for the version you are running (`aoe --version`), so upgrading AoE also moves new sandboxes to the matching image. AoE pulls an image only when it is missing locally, so a pinned `:latest` keeps whatever copy was pulled first. Upgrading unpins a stored `default_image` that is exactly the old `ghcr.io/agent-of-empires/aoe-sandbox:latest` default; a profile keeps it as `""`, which also means automatic. Existing sessions keep the image they were created with.
 
-- **Rust** (rustup, cargo, rustc)
-- **uv** (fast Python package manager)
-- **Node.js LTS** (via nvm, with npm and npx)
-- **GitHub CLI** (gh)
+A profile inherits the global `default_image`. To use the automatic image in a profile while the global one is custom, set `default_image = ""` under `[sandbox]` in that profile's `config.toml`; clearing the field in the TUI's profile scope removes the override and inherits instead.
 
-To use the dev sandbox:
+If the matching tag cannot be pulled (right after a release, before the image is published, or offline), AoE uses the `:<major>.<minor>` tag instead, local or pulled. The session keeps that image, and AoE never pulls it again, so it does not pick up later updates to that tag. This also applies to a session created with `--sandbox-image` or the API's `sandbox_image` naming the exact tag of your version while no `default_image` is set. A nightly build uses `aoe-sandbox:nightly` and has no fallback. A pull that times out counts as failed, so the worst case waits for two pulls. If neither tag is available, session start fails naming both: retry later, or set `default_image` to an image you have locally.
 
-```bash
-# Per-session
-aoe add --sandbox-image ghcr.io/agent-of-empires/aoe-dev-sandbox:latest .
+Use the dev image per session with `aoe add --sandbox-image ghcr.io/agent-of-empires/aoe-dev-sandbox:latest .`, or set `[sandbox] default_image`.
 
-# Or set as default in ~/.agent-of-empires/config.toml
-[sandbox]
-default_image = "ghcr.io/agent-of-empires/aoe-dev-sandbox:latest"
-```
+When a newer version of the image a Sandbox uses is published, the web dashboard shows a **Sandbox image update available** banner at the top (while update checks are on, `[updates] update_check_mode`). **Update now** pulls it on the host with your `container_runtime`, as the daemon user. While it downloads, the banner shows its progress as layers done of layers known, and **Cancel** stops the pull; if the Daemon refuses the Cancel or can't be reached, the banner says it couldn't cancel, with the reason under **Details**. Hiding the banner with × leaves an **Image** chip in the top bar that shows the progress and brings the banner back. The chip also shows the progress while a more urgent banner covers this one. When the pull ends, the banner returns with its outcome: the image updated (new Sessions use it), the update cancelled (Sessions keep the current image, with **Update now** to start again), or the pull failed, with its output under **Details**. When the dashboard can't pull (`allow_image_pull = false`, read-only or CityHall mode), the banner shows the pull command to run instead. The check is cached, so the banner can take up to an hour to appear after a release.
+
+A create can also pull the latest image first, under the same rules: the New Session dialog offers **Pull latest image first** for a Structured view Sandbox with an update available, and the API takes `pull_latest_image` (see [POST /api/sessions](../api.md#post-apisessions)). While the image is already downloading, the dialog offers **Wait for the update** (the Session starts on the new image when the download finishes) or **Start now on the current image** instead.
+
+A session keeps the container it was created with, so pulling a newer image only affects new sessions. To move an existing sandboxed session onto the current local image, open its context menu in the web dashboard and choose **More > Recreate container**, or use **Recreate container** on the structured view's [adapter error screen](../structured-view/troubleshooting.md#an-adapter-is-missing-or-too-old). The container is removed and the session restarts on a new one: anything outside the working directory and the mounted folders is lost, including tools installed inside the container, and a running turn stops. Recreate container is also the recovery when a structured-view launch is refused because the project directory is no longer the one the container was created against (it was replaced, or its device number changed); a workspace identity mismatch itself leaves the container intact. If `extra_volumes` overrides the workspace mount, the launch fails naming the override: correct it first, since recreating with the same configuration fails the same way.
+
+Restarting a sandboxed session stops the old Agent in the container and every process its launch started there, backgrounded ones (dev servers, watchers) included, before the new Agent starts. A process that clears its environment (`env -i`, some daemonizers) isn't found and keeps running, as does anything an earlier launch left behind. If the stop fails, the restart goes ahead and the daemon log names the container; stop what is left with `<runtime> stop <container>`.
 
 ## Custom Docker Images
 
-The default sandbox image includes all supported agents, git, and basic development tools. For projects requiring additional dependencies beyond what the dev sandbox provides, you can extend either base image.
-
-### Step 1: Create a Dockerfile
-
-Create a `Dockerfile` in your project (or a shared location):
+Extend either image for project dependencies:
 
 ```dockerfile
-FROM ghcr.io/agent-of-empires/aoe-sandbox:latest
-
-# Example: Add Python for a data science project
-RUN apt-get update && apt-get install -y \
-    python3 \
-    python3-pip \
-    python3-venv \
+FROM ghcr.io/agent-of-empires/aoe-sandbox:<version>
+RUN apt-get update && apt-get install -y python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
-
-# Install Python packages
-RUN pip3 install --break-system-packages \
-    pandas \
-    numpy \
-    requests
 ```
 
-### Step 2: Build Your Image
+Build and select it:
 
 ```bash
-# Build locally
 docker build -t my-sandbox:latest .
-
-# Or build and push to a registry
-docker build -t ghcr.io/yourusername/my-sandbox:latest .
-docker push ghcr.io/yourusername/my-sandbox:latest
-```
-
-### Step 3: Configure AOE to Use Your Image
-
-**Option A: Set as default for all sessions**
-
-Add to `~/.agent-of-empires/config.toml`:
-
-```toml
-[sandbox]
-default_image = "my-sandbox:latest"
-# Or with registry:
-# default_image = "ghcr.io/yourusername/my-sandbox:latest"
-```
-
-**Option B: Use per-session via CLI**
-
-```bash
 aoe add --sandbox-image my-sandbox:latest .
 ```
 
-> Building a custom image and using structured view? Install the ACP adapters too, or the handshake fails. See [Sandbox internals](../development/internals/sandbox.md).
+Alternatively set `[sandbox] default_image = "my-sandbox:latest"`; push it to a registry if another host needs it. A custom image used with structured view must include the agent's ACP adapter or the handshake fails.
 
-## Worktrees and Sandboxing
+For a custom agent whose wrapper points the CLI at another directory, name that host root in `session.agent_config_dir` and declare its native CLI with `session.agent_execution_as`; `agent_detect_as` selects status and ACP adapter behavior, not native-store ownership. A foreign declared root without a provable native identity is opaque during sandbox seeding. See [Custom agents](configuration.md#custom-agents). AoE stages a per-session child of that root and mounts it at the agent's canonical container path. Do not add an `extra_volumes` entry for that path, which would shadow the managed mount (AoE warns when one does), and leave the config-dir variables AoE sets in place inside the container.
 
-Git worktrees need the bare repo pattern so the container can reach the repo's git directory. See the [Workflow Guide](workflow.md).
+## Per-session agent stores
+
+Each sandboxed session gets its own agent store on the host, under
+`sandbox-v2/<instance-id>` inside the agent's config directory (for example
+`~/.claude/sandbox-v2/<id>`). AoE builds that store from the configuration it
+declares for the agent: its config files, credentials and authored resources.
+The host's native history is never imported, so a session's transcripts,
+caches and logs start empty and belong to it alone. A host file AoE does not
+declare for that agent, such as one you wrote yourself, stays on the host
+instead of being copied. Claude's plugin `.in_use` markers, which only track
+host processes, are skipped too. The container mounts the
+store at the agent's usual config path, so credentials, hooks and conversation
+history belong to one session and `aoe` can resume the right conversation.
+Publication is certified only after that declared projection has been staged,
+synced and atomically installed. The resulting physical-root certificate binds
+the store to its instance; an unproven store is never treated as disposable.
+
+A session keeps the store it was given for as long as AoE can still prove it
+wrote that store. When it cannot, each of its content roots is moved intact
+under `.aoe-sandbox-recovery/<transaction>/<index>/original` beside the agent's
+config directory and a fresh store is seeded in its place, with the session's
+original left alone. AoE carries Claude `projects/`, Codex `sessions/` and
+`archived_sessions/`, and OpenCode `opencode.db` with its WAL and SHM
+from a retired store. It also carries only a uniquely attributable Gemini
+`tmp/<project>/chats` session file, Kimi session directory plus its live
+index entry, or Prime session file with a matching root header in the managed
+`sessions/` directory. Carried conversations keep their native IDs. Claude,
+Codex and OpenCode can also continue a structured session backed by that store;
+Gemini, Kimi and Prime start a fresh ACP session because carrying the native
+conversation does not prove that `session/load` can recover the ACP ID. Missing,
+deleted or ambiguous matches remain in recovery and have their IDs reset. Pi,
+OMP, Hermes and other unverified conversation histories remain in recovery
+instead of being copied.
+Host native history is never imported. The next start names retained originals;
+isolated history is not replayed automatically.
+
+Sessions created under the older shared-store layout move to a private store the next time they start. Once every session that used the shared store has moved, AoE preserves that store intact under `.aoe-sandbox-recovery/v027-<transaction>/original` instead of deleting it. A session that already had a private store receives only the shared store's top-level configuration and credentials, not its directories of caches, logs, plugins, or unrelated conversation history. If a live sandbox can see the recovery directory, preservation is deferred until that mount is gone.
+
+The first start can therefore be slower. The Daemon prepares the store within
+the existing ensure, start or restart operation; the TUI displays its progress
+and attaches only after the canonical result. An unavailable Daemon never
+triggers a local copy or launch. Cancelling an attachment does not roll back a
+copy already in flight, and reconnecting does not repeat the operation.
+Other sessions remain controllable while preparation runs.
+`aoe migrate` moves every eligible session at once. Trashed and archived
+sessions keep the shared store until they are started again.
+
+A sandbox still running during an upgrade remains pending: transcript capture
+pauses until it is stopped, isolated and launched again. If native configuration
+changes throughout isolation, that session remains pending; `aoe migrate`
+continues with other sessions and retries later. A running sandbox whose mounts
+AoE cannot prove clear of `.aoe-sandbox-recovery` holds back moving any original
+there, and `aoe migrate` names it; launches that retire no original proceed.
+In the Daemon's environment, `AOE_DEFER_SANDBOX_MIGRATION=1` skips the move for
+that launch. A running sandbox carries on on the shared store; a stopped one
+cannot start until its store has moved. Relaunch the Daemon without this variable,
+or stop it and run `aoe migrate` before launching the session.
+
+### Shared credentials
+
+Claude Code rotates refresh tokens and invalidates the old token, so per-session credential copies would log each other out. All Claude sandboxes mount `sandbox-v2/.credentials.json`; login or refresh in one reaches all. Conversation stores remain private.
+
+When the shared file holds no credential, the next start or refresh seeds it from the freshest macOS Keychain entry, host `.credentials.json`, or earlier session-store copy (in `host_seed` mode). Once populated, the host never replaces it automatically; the sandboxes have their own refresh chain. Fresher sandbox credentials from an earlier layout are folded in at that session's next start.
+
+Claude Code empties both tokens after failed authentication, making the shared file eligible for seeding again (in `host_seed` mode). Simultaneous refreshes can still conflict: the losing container may empty the shared file and lose the winner's new token.
+
+To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
+
+
+#### Separate sandbox login
+
+By default the shared file starts from the host's own token, so the first side to refresh logs the other out once. With `shared_credential = "separate_login"` under `[sandbox]` the sandboxes hold a login of their own. A host refresh or logout never touches it, and a sandbox refresh or logout never touches the host. AoE never reads the host file or the Keychain for it, and only creates the shared file empty when it is absent. The setting applies to every agent that declares a sandbox login; today that is Claude.
+
+Log in once with [`aoe sandbox login`](../cli/reference.md#aoe-sandbox-login), by pressing Log in on the dashboard (Settings, Sandbox, or the banner of a session that waits for it), or by running "Log the sandboxes in" from the TUI command palette (Ctrl+K). It prints a sign-in link and reads the code shown after you sign in. The login lands in the shared file every sandbox of that agent mounts.
+
+- The file belongs to a profile and tool. A session of profile `work` running tool `T` waits for `aoe sandbox login -p work --tool T`; a session with its own command for the tool waits for `aoe sandbox login --tool T --command <command>`. The "sandbox login required" message prints the exact command.
+- Without `--tool`, the login is for the profile's default tool when it has a sandbox login, else the only agent that has one. `--check` reports whether a login is needed, and `--force` logs in again.
+- A launch that needs the login stops with "sandbox login required". A Structured view session then starts by itself after the login, and prompts and messages sent to it meanwhile are kept. A terminal session does not: nothing is queued, so start it again or resend the message after the login.
+- A launch that does not use the shared credential is not held: an API key in the sandbox environment or in the request that spawns the session, a Bedrock or Vertex provider, or a key a `host_hooks.before_start` hook produces. Such a hook runs only when the launch would otherwise be refused, is cut off after 120 seconds, and must not call back into the daemon about its own session (the call would wait for the hook it came from). If it fails, the launch reports that error instead.
+- A credential that fails to authenticate is emptied for all sandboxes and is not seeded again; log in again. `/logout` in a sandbox ends the sandbox login for all of them.
+- The shared file is writable from every sandbox of that agent, so any sandbox can replace the login for all of them. Share one file only between sandboxes that trust each other.
+- Apple Container cannot run the login helper, so `separate_login` is refused there at once, and `aoe sandbox login` says so.
+
+AoE leaves an existing file as it is, so an install that was seeded from the host keeps the host's token after the switch. To switch, stop the sandboxes, delete `sandbox-v2/.credentials.json`, set the option and run `aoe sandbox login`. The option is global only: a profile cannot override it, because every profile that uses the same agent config directory shares the one file. Profiles with their own directory via `session.agent_config_dir` have separate shared files, but still follow the one global value.
+
+MCP servers hold credentials of their own. A plugin can rewrite what a sandboxed session receives with the [`mcp.rewrite` hook](../plugin-api.md#hooks). AoE does not copy host MCP definitions into a Claude sandbox's agent store (`.mcp.json` files inside the copied Claude `plugins/` directory are copied as they are), but other agents' MCP-bearing config files are still copied verbatim, so for those agents the hook alone does not keep host MCP secrets out of the sandbox.
+
+### Reclaiming stores
+
+Permanently deleting a sandboxed session removes its store along with its
+container only after AoE can prove it owns the native content. An unproven
+original is preserved rather than deleted, so a failed delete cannot destroy
+content nothing could restore. Reclaim identifies orphan stores by checking live
+sessions and retained purge owners across every profile and existing app
+namespace; stores stranded before certification, by a delete that kept its
+container, or by a delete that failed part-way are found by their instance id
+resolving in no profile:
+
+```bash
+aoe sandbox reclaim            # report what would go, and how much it frees
+aoe sandbox reclaim --delete   # remove it
+```
+
+The report is the default because a store holds a copy of the agent's
+credentials. A store is removed only when no container for it exists under any
+installed runtime: a stopped container can be started again, and nothing a
+reclaim can hold would stop it. A store is also kept when a runtime cannot be
+asked, and when it was written to in the last fifteen minutes, since a store is
+seeded before the session that owns it is recorded. The pass refuses to run
+while a store move is in flight or an existing namespace has a missing,
+unreadable or unsupported purge-ownership journal. Failed irreversible purges
+retain their stores even when the session row no longer exists.
+
+A session still on the legacy shared store has no private store to reclaim; deleting it leaves the shared store for migration. The shared Claude credential file `sandbox-v2/.credentials.json` belongs to no session and is not reclaimed; remove it manually only after the last Claude sandbox is gone.
+
+## Host loopback services
+
+On Docker Desktop, OrbStack and Podman machine, a sandbox container reaches services bound to the host's `127.0.0.1` through `host.docker.internal` or `host.containers.internal`, and the host sees a loopback peer. Treat every host loopback listener as reachable by sandboxed code. For this reason `aoe serve --auth none` requires `--behind-proxy` or `--tailnet`; the default token auth and `--auth passphrase` stay safe against containers.
+
+## Worktrees
+
+Git worktrees need the bare repo pattern so the container can reach the repo's git directory. See [Worktrees](worktrees.md#bare-repos).
 
 ## Troubleshooting
 
-### Container killed due to memory (OOM)
+### Container killed (OOM)
 
-**Symptoms:** Your sandboxed session exits unexpectedly, the container disappears, or you see "Killed" in the output. Running `docker inspect <container>` shows `OOMKilled: true`.
+For Docker, without `--rm`, an OOM-killed container stops but remains available to inspect. Before deleting the session, run `docker inspect <container>` and check `State.OOMKilled`. `sandbox.extra_run_args` can add `--rm`, which removes the container on exit. Docker Desktop runs containers in a Linux VM with a configurable memory ceiling. The VM's kernel can kill containers when memory runs out.
 
-**Cause:** On macOS (and Windows), Docker runs inside a Linux VM with a fixed memory ceiling. Docker Desktop defaults to 2 GB for the entire VM. If a container tries to use more memory than the VM has available, the Linux OOM killer terminates it. This commonly happens with AI coding agents that load large language model contexts or process big codebases.
+Check Docker Desktop's configured VM memory under **Settings > Resources > Advanced** before choosing `[sandbox] memory_limit`. Raise the VM allocation if needed, and give each container an explicit limit no larger than the VM's available memory. `docker stats --no-stream` shows the limit a running container got. With Docker Engine running directly on Linux, there is no Desktop VM ceiling; a container limit can stop one container from taking all the host's RAM.
 
-**Fix:**
+### Sandboxed OpenCode fails to start after a container-image upgrade
 
-1. **Increase Docker Desktop VM memory:**
-   Open Docker Desktop, go to **Settings > Resources > Advanced**, increase the **Memory** slider (8 GB+ recommended for AI coding agents), then click **Apply & Restart**.
+**Symptoms:** After bumping the sandbox container image, launching or resuming a sandboxed OpenCode session fails on boot with a drizzle or SQLite migration error (e.g. `no such column`, `CREATE TABLE ... already exists`, `Failed to run the query`). Non-sandboxed OpenCode sessions on the same host are unaffected.
 
-2. **Set a per-container memory limit** in your AOE config (`~/.agent-of-empires/config.toml`) so containers have an explicit allocation rather than competing for the VM's total memory:
+**Cause:** On the current private-store layout, each session's OpenCode database normally lives at `~/.local/share/opencode/sandbox-v2/<full-AoE-instance-id>/opencode.db`, with its `-wal` and `-shm` companions. Use the full AoE instance ID, not OpenCode's native `ses_*` ID. The database survives restarts of that session, but is not shared with other sessions. An upgraded sandbox image can ship OpenCode migrations incompatible with that existing database.
 
-   ```toml
-   [sandbox]
-   memory_limit = "8g"
-   ```
+**Fix:** Stop the affected session and its container before touching the database. Confirm the host directory actually bind-mounted to OpenCode's data path; `agent_config_dir` overrides or a custom `OPENCODE_DB` path may differ from the default above. Back up `opencode.db`, `opencode.db-wal` and `opencode.db-shm` together, including any companions present, outside the active store. Only then move or remove those three files from the confirmed private store and start a fresh conversation.
 
-   The per-container limit must be less than or equal to the Docker Desktop VM memory. If you set `memory_limit = "8g"` but your VM only has 4 GB, the container will still be OOM-killed.
+This abandons that session's native OpenCode history, not other sessions' conversations or the host's native state. Do not assume the old `ses_*` conversation can resume after its database is removed. To preserve the history, return to the previous image or use an OpenCode migration compatible with the database instead.
 
-3. **Verify the fix:** Start a new session and check the container's limit:
+Do not delete a shared legacy `sandbox/` database or any `.aoe-sandbox-recovery` original as part of this procedure. Other sessions or deferred migrations may still depend on them. See [Per-session agent stores](#per-session-agent-stores).
 
-   ```bash
-   docker stats --no-stream
-   ```
-
-   The `MEM LIMIT` column should reflect your configured value.
-
-**Note:** On Linux, Docker runs natively without a VM, so the memory ceiling is your host's physical RAM. You typically only need `memory_limit` on Linux to prevent a single container from consuming all system memory.
+**Note:** This is a rare event tied to breaking schema changes in OpenCode releases; most upgrades migrate cleanly. If you hit it repeatedly on the same image bump, please file an issue upstream at [anomalyco/opencode](https://github.com/anomalyco/opencode) with the migration error output.

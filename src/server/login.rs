@@ -1,29 +1,12 @@
 //! Passphrase-based login as a second authentication factor.
-//!
-//! When a passphrase is configured, users must enter it after token auth
-//! to access the dashboard. Login sessions are tracked server-side with
-//! a device-binding secret (replaces the prior strict IP binding, see
-//! #1131) and a 30-day sliding expiry window. Active use refreshes
-//! the deadline; 30 days of inactivity logs the device out and
-//! requires re-entering the passphrase. See #1137 for the rationale,
-//! and #1163 / #1167 for the lifetime extension (matches the
-//! "rarely-ever-log-out" experience users expect from a single-owner
-//! dev tool).
-//!
-//! The device-binding model: the client generates 32 random bytes via
-//! `crypto.getRandomValues`, stores them in `localStorage`, and presents
-//! them on every authenticated request. The server stores only the
-//! SHA-256 hash and uses a constant-time compare. A leaked session
-//! cookie alone is therefore insufficient, the attacker also needs the
-//! binding secret. Mobile IP rotation no longer logs anyone out because
-//! IP is now telemetry only.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRequest, State};
+use axum::extract::{ConnectInfo, FromRequest, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -33,26 +16,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use super::auth::resolve_client_ip;
+use super::secure_store::{check_path_security, write_private};
 use super::AppState;
+use crate::util::{now_ms, system_time_to_ms};
 
-/// Session lifetime (sliding window). Refreshes on every
-/// authenticated request, so an active user never sees it; the
-/// effective behavior is "log out after 30 days of inactivity",
-/// matching the rarely-prompt experience users expect from a tool
-/// they live in (GitHub-style, not banking-style). The cookie's
-/// `Max-Age=2592000` already advertised 30 days; this aligns the
-/// server-side TTL with the client-side hint. See #1137 (initial
-/// 24h window) and #1167 (extension rationale: bound devices stay
-/// signed in independent of token rotation).
-///
-/// `pub(crate)` so cross-module tests can pin the value and catch
-/// a silent regression to the old 24h window.
+/// Session lifetime (sliding window).
 pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Step-up elevation window. Required for high-risk operations
-/// (terminal attach, structured view command execution, file writes,
-/// destructive session ops). See #1131.
+/// Step-up elevation window.
 const ELEVATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 /// Maximum concurrent login sessions before evicting the oldest.
@@ -62,76 +33,53 @@ const MAX_SESSIONS: usize = 50;
 const MIN_PASSPHRASE_LENGTH: usize = 8;
 
 /// Length in raw bytes of the client-generated device binding secret.
-/// 32 bytes (256 bits) of entropy from `crypto.getRandomValues`. We
-/// reject shorter or longer payloads to catch typos and tampering.
 const BINDING_SECRET_BYTES: usize = 32;
 
 /// Filename for the persisted login-session store under the app dir.
-/// Owner-only (0600); survives daemon restart so signed-in devices are
-/// not re-prompted for the passphrase on every `aoe serve` bounce. See
-/// #1235.
 const SESSIONS_FILE: &str = "login_sessions.toml";
 
-/// Schema version stamped into the persisted store. Bump on a breaking
-/// layout change; an older/newer/unparseable file is dropped (start
-/// empty) rather than migrated, since the cost of a re-login is one
-/// passphrase prompt.
+/// How long a plugin page ticket lets its frame load. Reusable until then so a reload or a
+/// second tab within the window still loads.
+const PAGE_TICKET_LIFETIME: Duration = Duration::from_secs(60);
+
+/// Schema version stamped into the persisted store.
 const SESSIONS_SCHEMA_VERSION: u32 = 1;
 
-/// The sliding window refreshes `expires_at` on every authenticated
-/// request, but rewriting the store on every request is unacceptable
-/// write amplification. Instead we only re-persist a refreshed deadline
-/// once it has advanced more than this threshold since the last write.
-/// Worst case after a crash: a session expires up to this much earlier
-/// than it would have in memory, which is invisible against the 30-day
-/// window. Mutating events (create / invalidate / elevation) always
-/// persist immediately. See #1235.
+/// The sliding window refreshes `expires_at` on every authenticated request, but rewriting
+/// the store on every request is unacceptable write amplification.
 const REFRESH_PERSIST_THRESHOLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct LoginSession {
     expires_at: Instant,
     /// SHA-256 hash of the client-presented device binding secret.
-    /// Constant-time compared on validation. We never store or log
-    /// the raw secret; a server-side leak of `LoginManager` state
-    /// must not be replayable.
     binding_hash: [u8; 32],
-    /// Step-up elevation deadline. `None` (or in the past) means the
-    /// session can browse the dashboard but cannot reach the
-    /// high-risk routes guarded by `is_elevated`. See #1131. Never
-    /// persisted: a daemon restart is a legitimate recency-break, so
-    /// a high-risk action re-prompts for the passphrase. See #1235.
+    /// Step-up elevation deadline.
     elevated_until: Option<Instant>,
     /// Per-session failed elevation attempts since the last reset.
-    /// Bound to the session id (not the client IP) so an attacker who
-    /// holds session + binding cannot defeat the rate limiter by
-    /// rotating IPs (mobile carrier, Tor, residential proxies).
-    /// Reset on a successful elevation or full lockout expiry.
     elevation_failures: u32,
-    /// Lockout deadline that gates further `/api/login/elevate`
-    /// attempts for this session. `None` outside an active lockout.
+    /// Lockout deadline that gates further `/api/login/elevate` attempts for this session.
     elevation_locked_until: Option<Instant>,
-    /// Wall-clock creation time, for the connected-devices view. Kept
-    /// as `SystemTime` (not `Instant`) so it round-trips across a
-    /// daemon restart. See #1235.
+    /// Wall-clock creation time, for the connected-devices view.
     created_at: SystemTime,
-    /// Client IP at creation, display-only telemetry for the devices
-    /// view. Never consulted for auth (#1131 removed IP binding).
+    /// Client IP at creation, display-only telemetry for the devices view.
     created_ip: String,
     /// User-agent string captured at login, for a friendly device
     /// label in the devices view. Display-only.
     user_agent: String,
-    /// Deadline value at the last time this session was persisted to
-    /// disk. Drives the `REFRESH_PERSIST_THRESHOLD` coalescing so a
-    /// sliding refresh only triggers a write once it has moved far
-    /// enough. Never serialized. See #1235.
+    /// Deadline value at the last time this session was persisted to disk.
     last_persisted_expires_at: Instant,
 }
 
-/// Threshold for the per-session elevation rate limiter. Tighter than
-/// the per-IP limiter on `/api/login` because the attacker must
-/// already hold a valid session + binding to even reach the elevate
-/// endpoint, so each failed attempt is a stronger signal of brute
-/// force. Three attempts trips a 15-minute lockout.
+/// A frame load cannot send the device-binding header, so a bound request mints this to
+/// stand in for it on one plugin page route.
+struct PageTicket {
+    session_id: String,
+    plugin_id: String,
+    page_id: String,
+    expires_at: Instant,
+}
+
+/// Threshold for the per-session elevation rate limiter.
 const MAX_ELEVATION_FAILURES: u32 = 3;
 const ELEVATION_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -139,62 +87,46 @@ const ELEVATION_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 pub struct LoginManager {
     passphrase_hash: Option<String>,
     sessions: RwLock<HashMap<String, LoginSession>>,
-    /// Path to the on-disk session store, when persistence is enabled
-    /// and an app dir is available. `None` disables persistence (tests,
-    /// `auth.persist_sessions = false`, or no resolvable app dir). See
-    /// #1235.
+    /// Keyed by the SHA-256 of the ticket value; never persisted.
+    page_tickets: RwLock<HashMap<[u8; 32], PageTicket>>,
+    /// Path to the on-disk session store, when persistence is enabled and an app dir is
+    /// available.
     sessions_path: Option<PathBuf>,
 }
 
-/// Argon2 hash of a passphrase with a fresh random salt. The PHC string
-/// carries its own salt, so a later `argon2_verify` against it detects
-/// a passphrase change across restarts even though two hashes of the
-/// same passphrase never compare byte-equal. See #1235.
-fn hash_passphrase(passphrase: &str) -> String {
-    use argon2::password_hash::SaltString;
+/// Argon2 hash of a passphrase with a fresh random salt.
+pub(super) fn hash_passphrase(passphrase: &str) -> String {
     use argon2::{Argon2, PasswordHasher};
-    use rand::RngExt;
 
-    let mut salt_bytes = [0u8; 16];
-    rand::rng().fill(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes).expect("salt encoding must succeed");
     Argon2::default()
-        .hash_password(passphrase.as_bytes(), &salt)
+        .hash_password(passphrase.as_bytes())
         .expect("argon2 hashing must not fail")
         .to_string()
 }
 
 /// Verify a passphrase against a stored argon2 PHC hash string.
-fn argon2_verify(passphrase: &str, hash: &str) -> bool {
-    use argon2::password_hash::PasswordHash;
+pub(super) fn argon2_verify(passphrase: &str, hash: &str) -> bool {
     use argon2::{Argon2, PasswordVerifier};
 
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
     Argon2::default()
-        .verify_password(passphrase.as_bytes(), &parsed)
+        .verify_password(passphrase.as_bytes(), hash)
         .is_ok()
 }
 
 impl LoginManager {
-    /// Create a new login manager without persistence. If `passphrase`
-    /// is `Some`, hash it with argon2. Used by tests and any caller that
-    /// does not want an on-disk store.
+    /// Create a new login manager without persistence.
     pub fn new(passphrase: Option<&str>) -> Self {
         Self {
             passphrase_hash: passphrase.map(hash_passphrase),
             sessions: RwLock::new(HashMap::new()),
+            page_tickets: RwLock::new(HashMap::new()),
             sessions_path: None,
         }
     }
 
-    /// Create a login manager that persists sessions under `app_dir`,
-    /// rehydrating any previously stored sessions whose passphrase still
-    /// matches and whose sliding window has not lapsed. A missing,
-    /// unreadable, corrupt, or wrong-permission store starts empty
-    /// (logged), never an error: the worst case is one extra passphrase
-    /// prompt. See #1235.
+    /// Create a login manager that persists sessions under `app_dir`, rehydrating any
+    /// previously stored sessions whose passphrase still matches and whose sliding window
+    /// has not lapsed.
     pub fn with_persistence(passphrase: Option<&str>, app_dir: &Path) -> Self {
         let passphrase_hash = passphrase.map(hash_passphrase);
         let sessions_path = app_dir.join(SESSIONS_FILE);
@@ -211,30 +143,15 @@ impl LoginManager {
             }
         };
 
-        // Rewrite the store once at startup so the passphrase hash is
-        // refreshed (rotates the salt) and any dropped/expired entries
-        // are pruned on disk. Synchronous: a one-time tiny write, and no
-        // tokio lock is held yet. Skip the rewrite when the path is
-        // insecure (symlink, loose perms, untrusted parent dir): writing
-        // there would be the same fail-open the load-side rejection
-        // guards against. See #1235.
-        match check_path_security(&sessions_path) {
-            Ok(()) => {
-                let snapshot = build_persisted(&passphrase_hash, &sessions);
-                write_sessions(&sessions_path, &snapshot);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "auth.passphrase",
-                    error = %e,
-                    "refusing to write persisted login sessions to an insecure path"
-                );
-            }
-        }
+        // Rewrite the store once at startup so the passphrase hash is refreshed (rotates
+        // the salt) and any dropped/expired entries are pruned on disk.
+        let snapshot = build_persisted(&passphrase_hash, &sessions);
+        write_sessions(&sessions_path, &snapshot);
 
         Self {
             passphrase_hash,
             sessions: RwLock::new(sessions),
+            page_tickets: RwLock::new(HashMap::new()),
             sessions_path: Some(sessions_path),
         }
     }
@@ -252,11 +169,7 @@ impl LoginManager {
         }
     }
 
-    /// Create a new login session bound to a device. Returns the
-    /// session ID (64-char hex). `binding_secret_bytes` is the raw 32
-    /// random bytes the client generated; only its SHA-256 hash is
-    /// retained. `created_ip` and `user_agent` are display-only metadata
-    /// for the connected-devices view; neither is consulted for auth.
+    /// Create a new login session bound to a device.
     pub async fn create_session(
         &self,
         binding_secret_bytes: &[u8],
@@ -298,12 +211,7 @@ impl LoginManager {
         session_id
     }
 
-    /// Validate a session. Checks existence, expiry, and a
-    /// constant-time match against the stored device binding hash.
-    /// On success, extends the sliding window. IP is no longer
-    /// consulted, mobile network rotation is a normal pattern and
-    /// the device-binding secret carries the identity instead. See
-    /// #1131.
+    /// Validate a session.
     pub async fn validate_session(&self, session_id: &str, presented_binding: &[u8]) -> bool {
         if session_id.is_empty() || presented_binding.len() != BINDING_SECRET_BYTES {
             return false;
@@ -311,16 +219,10 @@ impl LoginManager {
 
         let presented_hash = hash_binding_secret(presented_binding);
 
-        // `needs_persist` is set under the lock, acted on after release:
-        // a sliding refresh only re-persists once the deadline has moved
-        // past `REFRESH_PERSIST_THRESHOLD`, and an expiry eviction
-        // persists immediately. See #1235.
+        // `needs_persist` is set under the lock, acted on after release.
         let mut needs_persist = false;
-        // `Some(deadline)` when this validation refreshed the sliding
-        // window far enough to re-persist. The watermark is advanced only
-        // after a successful write (below), so a failed persist keeps
-        // retrying on later refreshes instead of suppressing them for the
-        // next ~24h. See #1235.
+        // `Some(deadline)` when this validation refreshed the sliding window far enough to
+        // re-persist.
         let mut refreshed_deadline: Option<Instant> = None;
         let valid = {
             let mut sessions = self.sessions.write().await;
@@ -333,9 +235,7 @@ impl LoginManager {
                 needs_persist = true;
                 false
             } else if session.binding_hash.ct_eq(&presented_hash).unwrap_u8() == 0 {
-                // Constant-time compare. `Choice::unwrap_u8()` gives a
-                // 0/1 we interpret as `bool` without branching on the
-                // comparison result.
+                // Constant-time compare.
                 false
             } else {
                 // Sliding window: extend expiry on each valid access.
@@ -361,11 +261,56 @@ impl LoginManager {
         valid
     }
 
-    /// Mark a session as elevated (passphrase confirmed) for
-    /// `ELEVATION_LIFETIME`. Caller is responsible for verifying the
-    /// passphrase before calling. Also resets the per-session
-    /// elevation failure counter, since a successful confirmation
-    /// proves the legitimate user is driving the prompt.
+    /// Mint a ticket that lets `session_id` load one plugin page frame without the binding.
+    pub async fn mint_page_ticket(
+        &self,
+        session_id: &str,
+        plugin_id: &str,
+        page_id: &str,
+    ) -> String {
+        let ticket = super::generate_token();
+        self.page_tickets.write().await.insert(
+            Sha256::digest(ticket.as_bytes()).into(),
+            PageTicket {
+                session_id: session_id.to_string(),
+                plugin_id: plugin_id.to_string(),
+                page_id: page_id.to_string(),
+                expires_at: Instant::now() + PAGE_TICKET_LIFETIME,
+            },
+        );
+        ticket
+    }
+
+    /// Whether `ticket` was minted by the still-live `session_id` for this exact page.
+    /// Does not slide the session window.
+    pub async fn page_ticket_valid(
+        &self,
+        ticket: &str,
+        session_id: &str,
+        plugin_id: &str,
+        page_id: &str,
+    ) -> bool {
+        let key: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
+        let now = Instant::now();
+        let matches = self.page_tickets.read().await.get(&key).is_some_and(|t| {
+            now < t.expires_at
+                && t.session_id == session_id
+                && t.plugin_id == plugin_id
+                && t.page_id == page_id
+        });
+        matches && self.session_live(session_id).await
+    }
+
+    /// Whether `session_id` names an unexpired session, without checking its device binding.
+    pub async fn session_live(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|s| Instant::now() < s.expires_at)
+    }
+
+    /// Mark a session as elevated (passphrase confirmed) for `ELEVATION_LIFETIME`.
     pub async fn elevate_session(&self, session_id: &str) -> bool {
         if session_id.is_empty() {
             return false;
@@ -388,10 +333,7 @@ impl LoginManager {
         true
     }
 
-    /// Whether the session's elevation endpoint is locked out. Returns
-    /// the remaining seconds on the lockout window when active. Bound
-    /// to the session id (not IP) so an attacker who holds session +
-    /// binding can't defeat the limiter by rotating IPs. See #1131.
+    /// Whether the session's elevation endpoint is locked out.
     pub async fn elevation_lockout_remaining(&self, session_id: &str) -> Option<u64> {
         if session_id.is_empty() {
             return None;
@@ -406,10 +348,7 @@ impl LoginManager {
         Some(locked_until.saturating_duration_since(now).as_secs().max(1))
     }
 
-    /// Record a failed passphrase entry on `/api/login/elevate` for
-    /// this session. Increments the per-session counter and arms a
-    /// `ELEVATION_LOCKOUT` window when the threshold is crossed.
-    /// Returns true when this call triggered a fresh lockout.
+    /// Record a failed passphrase entry on `/api/login/elevate` for this session.
     pub async fn record_elevation_failure(&self, session_id: &str) -> bool {
         if session_id.is_empty() {
             return false;
@@ -450,11 +389,7 @@ impl LoginManager {
         armed
     }
 
-    /// Read elevation state. Returns `(elevated, elevated_until_secs)`:
-    /// the bool reflects whether the elevation window is still open,
-    /// the optional seconds-from-now value is what `/api/login/status`
-    /// surfaces to the client. Returns `(false, None)` for an unknown
-    /// or expired session.
+    /// Read elevation state.
     pub async fn elevation_state(&self, session_id: &str) -> (bool, Option<u64>) {
         if session_id.is_empty() {
             return (false, None);
@@ -477,8 +412,7 @@ impl LoginManager {
         (true, Some(remaining))
     }
 
-    /// Whether the session is currently elevated. Auth middleware
-    /// calls this to gate sensitive routes.
+    /// Whether the session is currently elevated.
     pub async fn is_elevated(&self, session_id: &str) -> bool {
         self.elevation_state(session_id).await.0
     }
@@ -492,8 +426,6 @@ impl LoginManager {
     }
 
     /// Revoke a single session by id from the connected-devices view.
-    /// Returns whether a session was actually removed. Same effect as a
-    /// logout, but initiated by another (elevated) device. See #1235.
     pub async fn revoke_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.write().await.remove(session_id).is_some();
         if removed {
@@ -502,10 +434,7 @@ impl LoginManager {
         removed
     }
 
-    /// Sign out every device: drop all sessions and persist the empty
-    /// store. The escape hatch that replaces the implicit "restart logs
-    /// everyone out" behavior persistence removes. Returns the number of
-    /// sessions cleared. See #1235.
+    /// Sign out every device.
     pub async fn logout_all(&self) -> usize {
         let count = {
             let mut sessions = self.sessions.write().await;
@@ -518,11 +447,6 @@ impl LoginManager {
     }
 
     /// Snapshot of the current sessions for the connected-devices view.
-    /// `last_seen` is derived from the sliding deadline
-    /// (`expires_at - SESSION_LIFETIME`), so it reflects the most recent
-    /// authenticated request without a dedicated field. The session that
-    /// owns `current_session_id` is flagged so the UI can label "this
-    /// device". See #1235.
     pub async fn device_snapshot(&self, current_session_id: Option<&str>) -> Vec<DeviceSession> {
         let sessions = self.sessions.read().await;
         let now_inst = Instant::now();
@@ -530,9 +454,8 @@ impl LoginManager {
         let mut out: Vec<DeviceSession> = sessions
             .iter()
             .map(|(id, s)| {
-                // last_seen = now - (time remaining until the deadline
-                // minus the full lifetime). Clamp to avoid a future
-                // timestamp on a freshly refreshed session.
+                // last_seen = now - (time remaining until the deadline minus the full
+                // lifetime).
                 let remaining = s.expires_at.saturating_duration_since(now_inst);
                 let since_last_seen = SESSION_LIFETIME.saturating_sub(remaining);
                 let last_seen = now_sys.checked_sub(since_last_seen).unwrap_or(now_sys);
@@ -540,8 +463,8 @@ impl LoginManager {
                     session_id: id.clone(),
                     user_agent: s.user_agent.clone(),
                     created_ip: s.created_ip.clone(),
-                    created_at: chrono::DateTime::<chrono::Utc>::from(s.created_at),
-                    last_seen: chrono::DateTime::<chrono::Utc>::from(last_seen),
+                    created_at: crate::time::Timestamp::from(s.created_at),
+                    last_seen: crate::time::Timestamp::from(last_seen),
                     current: current_session_id == Some(id.as_str()),
                 }
             })
@@ -562,18 +485,16 @@ impl LoginManager {
             sessions.retain(|_, s| now < s.expires_at);
             after = sessions.len();
         }
+        self.page_tickets
+            .write()
+            .await
+            .retain(|_, t| Instant::now() < t.expires_at);
         if after != before {
             self.persist().await;
         }
     }
 
     /// Persist the current sessions to disk when persistence is enabled.
-    /// Returns whether the store is now durable: `true` on a successful
-    /// write (or when persistence is disabled, nothing to do), `false`
-    /// when the write failed. Errors are logged, never propagated: a
-    /// failed write must not break an in-flight login. Runs the blocking
-    /// file write on a blocking thread so the async runtime is never
-    /// stalled. See #1235.
     async fn persist(&self) -> bool {
         let Some(path) = self.sessions_path.clone() else {
             return true;
@@ -605,34 +526,29 @@ impl LoginManager {
     }
 }
 
-/// Hash a device binding secret with SHA-256. The input has 256 bits
-/// of entropy from the client's `crypto.getRandomValues`, so plain
-/// SHA-256 is sufficient and avoids needing a process-scoped secret.
+/// Hash a device binding secret with SHA-256.
 fn hash_binding_secret(secret: &[u8]) -> [u8; 32] {
     Sha256::digest(secret).into()
 }
 
 // ── Persistence ──────────────────────────────────────────────────────────────
 
-/// A login session as surfaced to the connected-devices view. Derived
-/// from the live in-memory sessions, so it survives a daemon restart
-/// once persistence rehydrates them. See #1235.
+/// A login session as surfaced to the connected-devices view.
 #[derive(Clone, Serialize)]
 pub struct DeviceSession {
     pub session_id: String,
     pub user_agent: String,
     pub created_ip: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub created_at: crate::time::Timestamp,
+    pub last_seen: crate::time::Timestamp,
     /// True for the session making the request, so the UI can label
     /// "this device" and guard self-revocation.
     pub current: bool,
 }
 
-/// On-disk shape of `login_sessions.toml`. `passphrase_hash` is the
-/// argon2 PHC string of the passphrase in force when the file was last
-/// written; on load it gates whether the sessions are rehydrated (same
-/// passphrase) or dropped (changed). See #1235.
+/// On-disk shape of `login_sessions.toml`. `passphrase_hash` is the argon2 PHC string of
+/// the passphrase in force when the file was last written; on load it gates whether the
+/// sessions are rehydrated (same passphrase) or dropped (changed).
 #[derive(Serialize, Deserialize)]
 struct PersistedFile {
     schema_version: u32,
@@ -662,19 +578,7 @@ struct PersistedSession {
     elevation_locked_until_ms: u64,
 }
 
-fn system_time_to_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn now_ms() -> u64 {
-    system_time_to_ms(SystemTime::now())
-}
-
-/// Convert an in-memory `Instant` deadline to a wall-clock epoch-ms
-/// value for persistence. Returns 0 when the deadline is already in the
-/// past.
+/// Convert an in-memory `Instant` deadline to a wall-clock epoch-ms value for persistence.
 fn instant_deadline_to_ms(deadline: Instant, now_inst: Instant, now_ms_val: u64) -> u64 {
     let remaining = deadline.saturating_duration_since(now_inst);
     if remaining.is_zero() {
@@ -718,10 +622,7 @@ fn build_persisted(
     }
 }
 
-/// Atomically write the session store, owner-only (0600). Returns
-/// whether the write succeeded. Errors are logged, never propagated: a
-/// failed persist must not break a login, but the boolean lets callers
-/// avoid advancing the on-disk-expiry watermark on a failed write.
+/// Atomically write the session store, owner-only (0600).
 fn write_sessions(path: &Path, file: &PersistedFile) -> bool {
     let toml = match toml::to_string(file) {
         Ok(s) => s,
@@ -730,69 +631,14 @@ fn write_sessions(path: &Path, file: &PersistedFile) -> bool {
             return false;
         }
     };
-    if let Err(e) = crate::session::atomic_write(path, toml.as_bytes()) {
+    if let Err(e) = write_private(path, toml.as_bytes()) {
         tracing::warn!(target: "auth.passphrase", error = %e, "write login sessions");
         return false;
-    }
-    // `atomic_write` lands the file via a `NamedTempFile`, which is 0600
-    // on first create; re-assert it defensively so the secret can never
-    // widen even if an earlier file had looser perms.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     true
 }
 
-/// Fail-closed check that the sessions store is safe to read from or
-/// write to: the parent dir must exist, not be a symlink, and not be
-/// group/world writable; the file itself (when it exists) must be a
-/// regular, owner-only (0600) file, not a symlink. Shared by the load
-/// path and the startup rewrite so neither fails open on a tampered or
-/// misconfigured app dir. A missing file is fine, it has not been
-/// created yet. See #1235.
-fn check_path_security(path: &Path) -> anyhow::Result<()> {
-    use anyhow::{bail, Context};
-
-    if let Some(parent) = path.parent() {
-        let pmeta = std::fs::symlink_metadata(parent).context("stat login sessions parent dir")?;
-        if pmeta.file_type().is_symlink() {
-            bail!("login sessions parent dir is a symlink; refusing");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if pmeta.permissions().mode() & 0o022 != 0 {
-                bail!("login sessions parent dir is group/world writable; refusing");
-            }
-        }
-    }
-
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("login sessions path is a symlink; refusing");
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o077 != 0 {
-                    bail!("login sessions file is group/world accessible; refusing");
-                }
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("stat login sessions file"),
-    }
-}
-
-/// Load and rehydrate persisted sessions. Returns an empty map (not an
-/// error) for the benign cases: file missing, schema mismatch, or
-/// passphrase changed. Returns `Err` only for states that warrant a
-/// visible warning (symlink, loose perms, unreadable, unparseable), in
-/// which case the caller also starts empty. See #1235.
+/// Load and rehydrate persisted sessions.
 fn load_sessions(
     path: &Path,
     passphrase: Option<&str>,
@@ -895,9 +741,6 @@ fn load_sessions(
 }
 
 /// Decode a base64url-encoded device binding secret from the wire.
-/// Returns the raw bytes only when they decode to exactly
-/// `BINDING_SECRET_BYTES`. Both padded and unpadded base64url are
-/// accepted because browser base64url emitters disagree on padding.
 pub fn decode_binding_secret(s: &str) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
@@ -935,20 +778,60 @@ pub fn check_passphrase_strength(passphrase: &str) -> Option<String> {
 #[derive(Deserialize)]
 pub struct LoginRequest {
     passphrase: String,
-    /// Base64url encoding of 32 random bytes the client persists in
-    /// `localStorage`. Required since #1131; without it the session
-    /// cannot be device-bound and the response is 400.
+    /// Base64url encoding of 32 random bytes the client persists in `localStorage`.
     device_binding_secret: String,
+}
+
+/// Create a device-bound login session and build the success response (cookie and
+/// new-login push). Shared by passphrase and passkey login.
+pub(super) async fn issue_session(
+    state: &Arc<AppState>,
+    binding_bytes: &[u8],
+    client_ip: std::net::IpAddr,
+    headers: &axum::http::HeaderMap,
+) -> axum::response::Response {
+    // Display-only, for the connected-devices label and the new-login push.
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let session_id = state
+        .login_manager
+        .create_session(binding_bytes, &client_ip.to_string(), &user_agent)
+        .await;
+
+    // Fire-and-forget push to every existing subscriber.
+    let state_for_push = state.clone();
+    tokio::spawn(async move {
+        trigger_new_login_push(&state_for_push, &user_agent).await;
+    });
+
+    let cookie = build_login_cookie(&session_id, state.behind_tunnel);
+    let mut response = Json(serde_json::json!({ "ok": true })).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        cookie.parse().expect("cookie format must be valid"),
+    );
+    response
 }
 
 /// POST /api/login
 pub async fn login_handler(
     State(state): State<Arc<AppState>>,
-    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    peer: super::peer::ConnectionPeer,
     headers: axum::http::HeaderMap,
     login_body: Result<Json<LoginRequest>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
-    let client_ip = resolve_client_ip(addr, &headers);
+    let super::peer::ConnectionPeer::Tcp(addr) = peer else {
+        return (
+            StatusCode::CONFLICT,
+            "Local owner authentication does not use browser login",
+        )
+            .into_response();
+    };
+    let client_ip = state.ingress(addr, &headers).client_ip;
 
     if !state.login_manager.is_enabled() {
         return (
@@ -962,7 +845,11 @@ pub async fn login_handler(
     }
 
     // Rate limit check
-    if let Some(remaining) = state.rate_limiter.check_locked(client_ip).await {
+    if let Some(remaining) = state
+        .rate_limiter
+        .check_locked(client_ip, super::rate_limit::AuthBudget::Passphrase)
+        .await
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After", remaining.to_string())],
@@ -989,9 +876,8 @@ pub async fn login_handler(
     };
 
     let Some(binding_bytes) = decode_binding_secret(&login_req.device_binding_secret) else {
-        // Treat malformed bindings as a usage error (the client sent
-        // garbage), not a failed login attempt: no rate-limiter
-        // increment, no audit log.
+        // Treat malformed bindings as a usage error (the client sent garbage), not a failed
+        // login attempt.
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -1012,49 +898,17 @@ pub async fn login_handler(
     );
 
     if state.login_manager.verify_passphrase(&login_req.passphrase) {
-        state.rate_limiter.record_success(client_ip).await;
-
-        // Captured for the persisted session's connected-devices label
-        // and reused for the new-login push below. Display-only.
-        let user_agent = headers
-            .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let session_id = state
-            .login_manager
-            .create_session(&binding_bytes, &client_ip.to_string(), &user_agent)
+        state
+            .rate_limiter
+            .record_success(client_ip, super::rate_limit::AuthBudget::Passphrase)
             .await;
-
         tracing::info!(target: "auth.passphrase", ip = %client_ip, "passphrase login successful");
-
-        // Fire-and-forget push to every existing subscriber: a new
-        // device just signed in. This is the operational mitigation
-        // for the one attack neither device binding nor step-up auth
-        // can prevent: an attacker who has both the first-factor token
-        // URL AND the passphrase (e.g. shoulder-surf + URL share). The
-        // legitimate owner sees the notification on their existing
-        // device and can rotate credentials. See #1131.
-        let state_for_push = state.clone();
-        tokio::spawn(async move {
-            trigger_new_login_push(&state_for_push, &user_agent).await;
-        });
-
-        let cookie = build_login_cookie(&session_id, state.behind_tunnel);
-        let mut response = Json(serde_json::json!({
-            "ok": true
-        }))
-        .into_response();
-
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            cookie.parse().expect("cookie format must be valid"),
-        );
-
-        response
+        issue_session(&state, &binding_bytes, client_ip, &headers).await
     } else {
-        let locked = state.rate_limiter.record_failure(client_ip).await;
+        let locked = state
+            .rate_limiter
+            .record_failure(client_ip, super::rate_limit::AuthBudget::Passphrase)
+            .await;
         tracing::warn!(
             target: "auth.passphrase",
             ip = %client_ip,
@@ -1080,20 +934,19 @@ pub struct ElevateRequest {
 }
 
 /// POST /api/login/elevate
-///
-/// Re-verifies the passphrase against the configured hash and, on
-/// success, sets the calling session's elevation window. Sensitive
-/// routes (terminal attach, structured view command execution, file writes)
-/// gate on the resulting `is_elevated` flag in the auth middleware.
-/// Already requires a valid token, login session cookie, and device
-/// binding by the time the handler runs (the middleware enforces all
-/// of those). See #1131.
 pub async fn elevate_handler(
     State(state): State<Arc<AppState>>,
-    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    peer: super::peer::ConnectionPeer,
     request: axum::extract::Request,
 ) -> axum::response::Response {
-    let client_ip = resolve_client_ip(addr, request.headers());
+    let super::peer::ConnectionPeer::Tcp(addr) = peer else {
+        return (
+            StatusCode::CONFLICT,
+            "Local owner authentication does not use browser elevation",
+        )
+            .into_response();
+    };
+    let client_ip = state.ingress(addr, request.headers()).client_ip;
 
     if !state.login_manager.is_enabled() {
         return (
@@ -1117,14 +970,7 @@ pub async fn elevate_handler(
             .into_response();
     };
 
-    // Two rate limiters guard this endpoint:
-    //   - Per-IP via `state.rate_limiter`, shared with `/api/login`.
-    //   - Per-session via `LoginManager::elevation_lockout_remaining`,
-    //     so an attacker who already holds session + binding can't
-    //     defeat the per-IP limiter by rotating IPs (mobile carrier,
-    //     Tor, residential proxies). See #1131.
-    // The session lockout is checked first so a locked session shows
-    // a consistent message regardless of the caller's IP.
+    // Two rate limiters guard this endpoint.
     if let Some(remaining) = state
         .login_manager
         .elevation_lockout_remaining(&session_id)
@@ -1141,7 +987,11 @@ pub async fn elevate_handler(
             .into_response();
     }
 
-    if let Some(remaining) = state.rate_limiter.check_locked(client_ip).await {
+    if let Some(remaining) = state
+        .rate_limiter
+        .check_locked(client_ip, super::rate_limit::AuthBudget::Passphrase)
+        .await
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After", remaining.to_string())],
@@ -1172,7 +1022,10 @@ pub async fn elevate_handler(
         .login_manager
         .verify_passphrase(&elevate_req.passphrase)
     {
-        let ip_locked = state.rate_limiter.record_failure(client_ip).await;
+        let ip_locked = state
+            .rate_limiter
+            .record_failure(client_ip, super::rate_limit::AuthBudget::Passphrase)
+            .await;
         let session_locked = state
             .login_manager
             .record_elevation_failure(&session_id)
@@ -1195,7 +1048,10 @@ pub async fn elevate_handler(
             .into_response();
     }
 
-    state.rate_limiter.record_success(client_ip).await;
+    state
+        .rate_limiter
+        .record_success(client_ip, super::rate_limit::AuthBudget::Passphrase)
+        .await;
     let elevated = state.login_manager.elevate_session(&session_id).await;
     if !elevated {
         return (
@@ -1227,9 +1083,28 @@ pub async fn logout_handler(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
-    // Extract session cookie
     if let Some(session_id) = extract_login_session(&request) {
         state.login_manager.invalidate_session(&session_id).await;
+        // Read off the request, not an extractor: a missing peer stamp must
+        // not fail the logout before the session is invalidated.
+        let addr = match request
+            .extensions()
+            .get::<ConnectInfo<super::peer::ConnectionPeer>>()
+        {
+            Some(ConnectInfo(super::peer::ConnectionPeer::Tcp(addr))) => Some(*addr),
+            Some(_) => None,
+            None => request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| *addr),
+        };
+        match addr {
+            Some(addr) => {
+                let ip = state.ingress(addr, request.headers()).client_ip;
+                tracing::info!(target: "auth.passphrase", %ip, "device logged out");
+            }
+            None => tracing::info!(target: "auth.passphrase", "device logged out"),
+        }
     }
 
     let clear_cookie = clear_login_cookie(state.behind_tunnel);
@@ -1252,10 +1127,6 @@ fn clear_login_cookie(secure: bool) -> String {
 }
 
 /// GET /api/devices
-///
-/// Lists the persisted login sessions as connected devices for the
-/// settings devices view. The session making the request is flagged
-/// `current` so the UI can label "this device". See #1235.
 pub async fn devices_handler(
     State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
@@ -1270,12 +1141,6 @@ pub async fn devices_handler(
 }
 
 /// POST /api/login/logout-all
-///
-/// Signs every device out: drops all persisted login sessions. The
-/// escape hatch that replaces the implicit "daemon restart logs
-/// everyone out" behavior persistence removes. Elevation-gated by the
-/// auth middleware (`requires_elevation`). Also clears the caller's own
-/// cookie, since its session is among those dropped. See #1235.
 pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::response::Response {
     let count = state.login_manager.logout_all().await;
     tracing::info!(target: "auth.passphrase", count, "signed out all devices");
@@ -1291,10 +1156,6 @@ pub async fn logout_all_handler(State(state): State<Arc<AppState>>) -> axum::res
 }
 
 /// DELETE /api/login/sessions/{id}
-///
-/// Revokes a single device's login session from the devices view.
-/// Elevation-gated. When the caller revokes its own session, the
-/// response also clears the cookie. See #1235.
 pub async fn revoke_session_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1316,18 +1177,28 @@ pub async fn revoke_session_handler(
     response
 }
 
+#[derive(Deserialize)]
+pub struct LoginStatusQuery {
+    /// The browser's `window.location.origin`; same-origin GETs carry no `Origin` header.
+    origin: Option<String>,
+}
+
 /// GET /api/login/status
-///
-/// Returns whether passphrase login is required, whether the caller
-/// currently holds a valid login session, and the elevation state
-/// (used by the frontend to decide whether to prompt for the
-/// passphrase again before a high-risk action). `authenticated` is
-/// only true when both the session cookie AND the device binding
-/// secret match, mirroring the auth middleware's enforcement (#1131).
 pub async fn login_status_handler(
     State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<LoginStatusQuery>,
     request: axum::extract::Request,
 ) -> Json<serde_json::Value> {
+    if request
+        .extensions()
+        .get::<super::principal::Principal>()
+        .is_some_and(super::principal::Principal::is_local_peer)
+    {
+        return Json(serde_json::json!({
+            "required": false, "authenticated": true, "elevated": true,
+            "elevated_until_secs": null, "principal": "local_owner"
+        }));
+    }
     let required = state.login_manager.is_enabled();
 
     if !required {
@@ -1355,18 +1226,26 @@ pub async fn login_status_handler(
         None => (false, None),
     };
 
+    let passkey_available =
+        super::passkeys::availability(&state, request.headers(), query.origin.as_deref()).await;
+
     Json(serde_json::json!({
         "required": required,
         "authenticated": authenticated,
         "elevated": elevated,
         "elevated_until_secs": elevated_secs,
+        "passkey_available": passkey_available,
     }))
 }
 
 /// Extract the `aoe_session` cookie value from a request.
 pub fn extract_login_session(request: &axum::extract::Request) -> Option<String> {
-    let cookie_header = request.headers().get(header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
+    session_id_from_headers(request.headers())
+}
+
+/// The `aoe_session` cookie value in `headers`.
+pub(super) fn session_id_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let cookie_str = headers.get(header::COOKIE)?.to_str().ok()?;
     for cookie in cookie_str.split(';') {
         let cookie = cookie.trim();
         if let Some(value) = cookie.strip_prefix("aoe_session=") {
@@ -1378,12 +1257,8 @@ pub fn extract_login_session(request: &axum::extract::Request) -> Option<String>
     None
 }
 
-/// Fire a fire-and-forget web push to every existing subscriber that
-/// a new dashboard login just succeeded. Best-effort: any failure
-/// (no push state, no subscribers, network error, encryption error)
-/// is swallowed. The payload never includes the binding secret,
-/// session id, auth token, or passphrase; only the user-agent string
-/// truncated for display. See #1131.
+/// Fire a fire-and-forget web push to every existing subscriber that a new dashboard login
+/// just succeeded.
 async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
     let Some(push) = state.push.as_ref() else {
         return;
@@ -1437,7 +1312,11 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
                 continue;
             }
         };
-        let _ = client
+        let host = reqwest::Url::parse(&sub.endpoint)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        match client
             .post(&sub.endpoint)
             .header("Authorization", &auth_header)
             .header("Content-Encoding", "aes128gcm")
@@ -1445,7 +1324,16 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             .header("TTL", "60")
             .body(cipher)
             .send()
-            .await;
+            .await
+        {
+            Ok(response) if !response.status().is_success() => {
+                tracing::warn!(target: "auth.passphrase", %host, status = %response.status(), "login push failed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(target: "auth.passphrase", %host, error = %error.without_url(), "login push failed");
+            }
+        }
     }
 }
 
@@ -1461,188 +1349,141 @@ pub fn build_login_cookie(session_id: &str, secure: bool) -> String {
     cookie
 }
 
+/// Build the Set-Cookie header carrying a plugin page ticket, scoped to that page's URL.
+pub fn build_page_ticket_cookie(ticket: &str, page_path: &str, secure: bool) -> String {
+    let mut cookie = format!(
+        "aoe_page_ticket={ticket}; HttpOnly; SameSite=Strict; Path={page_path}; Max-Age={}",
+        PAGE_TICKET_LIFETIME.as_secs()
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+/// Every `aoe_page_ticket` cookie value on the request; an older ticket can share the name.
+pub fn extract_page_tickets(request: &axum::extract::Request) -> Vec<String> {
+    request
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .filter_map(|c| c.trim().strip_prefix("aoe_page_ticket="))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn login_manager_disabled_when_no_passphrase() {
-        let mgr = LoginManager::new(None);
-        assert!(!mgr.is_enabled());
-    }
-
-    #[test]
-    fn login_manager_enabled_when_passphrase_set() {
-        let mgr = LoginManager::new(Some("test123"));
-        assert!(mgr.is_enabled());
-    }
-
-    #[test]
-    fn verify_correct_passphrase() {
-        let mgr = LoginManager::new(Some("my_secret"));
-        assert!(mgr.verify_passphrase("my_secret"));
-    }
-
-    #[test]
-    fn verify_incorrect_passphrase() {
-        let mgr = LoginManager::new(Some("my_secret"));
-        assert!(!mgr.verify_passphrase("wrong"));
-    }
-
-    #[test]
-    fn verify_empty_passphrase() {
-        let mgr = LoginManager::new(Some("my_secret"));
-        assert!(!mgr.verify_passphrase(""));
-    }
-
-    #[test]
-    fn verify_fails_when_disabled() {
-        let mgr = LoginManager::new(None);
-        assert!(!mgr.verify_passphrase("anything"));
-    }
 
     fn binding(byte: u8) -> Vec<u8> {
         vec![byte; BINDING_SECRET_BYTES]
     }
 
+    async fn session(mgr: &LoginManager, secret: &[u8]) -> String {
+        mgr.create_session(secret, "127.0.0.1", "test-agent").await
+    }
+
+    #[test]
+    fn passphrase_verification_is_all_or_nothing() {
+        let mgr = LoginManager::new(Some("my_secret"));
+        assert!(mgr.is_enabled());
+        assert!(mgr.verify_passphrase("my_secret"));
+        for wrong in ["wrong", "", "my_secre"] {
+            assert!(!mgr.verify_passphrase(wrong), "{wrong:?}");
+        }
+
+        let disabled = LoginManager::new(None);
+        assert!(!disabled.is_enabled());
+        assert!(!disabled.verify_passphrase("anything"));
+
+        // Persisted stores hold hashes produced by argon2 0.5.3.
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$YW9lLWZpeGVkLXNhbHQxNg$DsLn90oHo6VdenuubImBcuPgEWcMMEPqYxc8jPxJZcY";
+        assert!(argon2_verify("hunter2", hash));
+        assert!(!argon2_verify("hunter3", hash));
+
+        assert!(check_passphrase_strength("short").is_some());
+        assert!(check_passphrase_strength("longenough").is_none());
+    }
+
+    /// A session is keyed by its binding secret, not its IP (#1131), and the secret must
+    /// match in full: a prefix of the right bytes is still a different device.
     #[tokio::test]
-    async fn create_and_validate_session() {
+    async fn validate_session_matches_on_the_whole_binding_secret() {
         let mgr = LoginManager::new(Some("test"));
         let secret = binding(0xAA);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(mgr.validate_session(&session_id, &secret).await);
-    }
+        let id = session(&mgr, &secret).await;
 
-    #[tokio::test]
-    async fn validate_rejects_wrong_binding() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0xAA);
-        let other = binding(0xBB);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(!mgr.validate_session(&session_id, &other).await);
-    }
+        assert!(mgr.validate_session(&id, &secret).await);
+        assert!(mgr.validate_session(&id, &secret).await, "IP is not bound");
+        assert!(!mgr.validate_session(&id, &binding(0xBB)).await);
+        assert!(
+            !mgr.validate_session(&id, &[0xAA; BINDING_SECRET_BYTES - 1])
+                .await,
+            "a truncated secret must not match on its prefix"
+        );
+        for unknown in ["nonexistent", ""] {
+            assert!(!mgr.validate_session(unknown, &secret).await, "{unknown:?}");
+        }
 
-    #[tokio::test]
-    async fn validate_accepts_after_ip_change_when_binding_matches() {
-        // Regression for #1131: a mobile client whose public IP rotates
-        // (Wi-Fi -> cellular handoff, CGNAT, iCloud Private Relay) must
-        // not be logged out as long as the device-binding secret still
-        // matches. The session has no IP field anymore; just verify
-        // back-to-back validations on the same secret keep working.
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0xCC);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(mgr.validate_session(&session_id, &secret).await);
-        assert!(mgr.validate_session(&session_id, &secret).await);
-    }
-
-    #[tokio::test]
-    async fn validate_rejects_missing_or_empty() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0xDD);
-        let _session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(!mgr.validate_session("nonexistent", &secret).await);
-        assert!(!mgr.validate_session("", &secret).await);
-    }
-
-    #[tokio::test]
-    async fn validate_rejects_wrong_length_binding() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0xEE);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        // 31 bytes -> rejected even though the prefix matches.
-        let short = vec![0xEE; BINDING_SECRET_BYTES - 1];
-        assert!(!mgr.validate_session(&session_id, &short).await);
-    }
-
-    #[tokio::test]
-    async fn invalidate_session_removes_it() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x11);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        mgr.invalidate_session(&session_id).await;
-        assert!(!mgr.validate_session(&session_id, &secret).await);
-    }
-
-    #[tokio::test]
-    async fn invalidate_unknown_session_is_noop() {
-        let mgr = LoginManager::new(Some("test"));
+        mgr.invalidate_session(&id).await;
+        assert!(!mgr.validate_session(&id, &secret).await);
         mgr.invalidate_session("nonexistent").await;
     }
 
+    /// #1131 follow-up: the failure budget arms a lockout once, a success resets it,
+    /// and an unknown session never arms anything.
     #[tokio::test]
-    async fn elevation_starts_false_and_can_be_set() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x22);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(!mgr.is_elevated(&session_id).await);
-        assert!(mgr.elevate_session(&session_id).await);
-        let (elevated, remaining) = mgr.elevation_state(&session_id).await;
-        assert!(elevated);
-        assert!(remaining.is_some());
-    }
-
-    #[tokio::test]
-    async fn elevation_rejects_unknown_session() {
-        let mgr = LoginManager::new(Some("test"));
-        assert!(!mgr.elevate_session("nope").await);
-        assert!(!mgr.is_elevated("nope").await);
-    }
-
-    #[tokio::test]
-    async fn elevation_lockout_arms_after_threshold() {
-        // Regression for #1131 follow-up: per-session lockout so an
-        // attacker with stolen session + binding can't rotate IPs to
-        // defeat the per-IP rate limit while brute-forcing elevation.
+    async fn elevation_lockout_arms_once_per_failure_budget() {
         let mgr = LoginManager::new(Some("test"));
         let secret = binding(0x77);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(mgr.elevation_lockout_remaining(&session_id).await.is_none());
-        for _ in 0..(MAX_ELEVATION_FAILURES - 1) {
-            assert!(!mgr.record_elevation_failure(&session_id).await);
-        }
-        // Threshold-crossing failure arms the lockout.
-        assert!(mgr.record_elevation_failure(&session_id).await);
-        assert!(mgr.elevation_lockout_remaining(&session_id).await.is_some());
-        // Additional failures while locked don't extend the window.
-        assert!(!mgr.record_elevation_failure(&session_id).await);
-    }
+        let id = session(&mgr, &secret).await;
 
-    #[tokio::test]
-    async fn elevation_success_clears_failure_counter() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x88);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(!mgr.record_elevation_failure(&session_id).await);
-        assert!(mgr.elevate_session(&session_id).await);
-        // Counter reset; the next failure budget starts fresh.
+        assert!(mgr.elevation_lockout_remaining(&id).await.is_none());
         for _ in 0..(MAX_ELEVATION_FAILURES - 1) {
-            assert!(!mgr.record_elevation_failure(&session_id).await);
+            assert!(!mgr.record_elevation_failure(&id).await);
         }
-        assert!(mgr.elevation_lockout_remaining(&session_id).await.is_none());
-    }
+        assert!(mgr.record_elevation_failure(&id).await, "threshold crossed");
+        assert!(mgr.elevation_lockout_remaining(&id).await.is_some());
+        assert!(
+            !mgr.record_elevation_failure(&id).await,
+            "failures while locked do not extend the window"
+        );
 
-    #[tokio::test]
-    async fn elevation_failure_unknown_session_is_noop() {
-        let mgr = LoginManager::new(Some("test"));
+        assert!(mgr.elevate_session(&id).await);
+        for _ in 0..(MAX_ELEVATION_FAILURES - 1) {
+            assert!(!mgr.record_elevation_failure(&id).await);
+        }
+        assert!(
+            mgr.elevation_lockout_remaining(&id).await.is_none(),
+            "a success starts a fresh budget"
+        );
+
         assert!(!mgr.record_elevation_failure("nope").await);
         assert!(mgr.elevation_lockout_remaining("nope").await.is_none());
-    }
 
-    #[tokio::test]
-    async fn elevation_expires() {
+        // Elevation starts false, expires, and is refused for an unknown session.
         let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x33);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        assert!(mgr.elevate_session(&session_id).await);
-        // Manually rewind the deadline into the past.
+        let secret = binding(0x22);
+        let id = session(&mgr, &secret).await;
+
+        assert!(!mgr.is_elevated(&id).await);
+        assert!(mgr.elevate_session(&id).await);
+        let (elevated, remaining) = mgr.elevation_state(&id).await;
+        assert!(elevated && remaining.is_some());
+
         {
             let mut sessions = mgr.sessions.write().await;
-            if let Some(s) = sessions.get_mut(&session_id) {
-                s.elevated_until = Some(Instant::now() - Duration::from_secs(1));
-            }
+            let entry = sessions.get_mut(&id).expect("session");
+            entry.elevated_until = Some(Instant::now() - Duration::from_secs(1));
         }
-        assert!(!mgr.is_elevated(&session_id).await);
+        assert!(!mgr.is_elevated(&id).await);
+
+        assert!(!mgr.elevate_session("nope").await);
+        assert!(!mgr.is_elevated("nope").await);
     }
 
     #[tokio::test]
@@ -1651,233 +1492,36 @@ mod tests {
         let secret = binding(0x44);
         let mut first_id = String::new();
         for i in 0..MAX_SESSIONS {
-            let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
+            let id = session(&mgr, &secret).await;
             if i == 0 {
                 first_id = id;
             }
         }
         assert!(mgr.validate_session(&first_id, &secret).await);
-        let _new_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        let sessions = mgr.sessions.read().await;
-        assert_eq!(sessions.len(), MAX_SESSIONS);
+        session(&mgr, &secret).await;
+        assert_eq!(mgr.sessions.read().await.len(), MAX_SESSIONS);
     }
 
     #[tokio::test]
-    async fn cleanup_expired_removes_stale() {
-        let mgr = LoginManager::new(Some("test"));
-        let secret = binding(0x55);
-        let session_id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-        {
-            let mut sessions = mgr.sessions.write().await;
-            if let Some(s) = sessions.get_mut(&session_id) {
-                s.expires_at = Instant::now() - Duration::from_secs(1);
-            }
-        }
-        mgr.cleanup_expired().await;
-        assert!(!mgr.validate_session(&session_id, &secret).await);
-    }
-
-    #[test]
-    fn decode_binding_secret_accepts_url_safe_no_pad() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-        let raw = [0xAB; BINDING_SECRET_BYTES];
-        let encoded = URL_SAFE_NO_PAD.encode(raw);
-        let decoded = decode_binding_secret(&encoded).expect("decodes");
-        assert_eq!(decoded, raw);
-    }
-
-    #[test]
-    fn decode_binding_secret_rejects_wrong_length() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-        let too_short = URL_SAFE_NO_PAD.encode([0xAB; 16]);
-        assert!(decode_binding_secret(&too_short).is_none());
-        let too_long = URL_SAFE_NO_PAD.encode([0xAB; 64]);
-        assert!(decode_binding_secret(&too_long).is_none());
-    }
-
-    #[test]
-    fn decode_binding_secret_rejects_garbage() {
-        assert!(decode_binding_secret("").is_none());
-        assert!(decode_binding_secret("!@#$%^&*()").is_none());
-    }
-
-    #[test]
-    fn passphrase_strength_short() {
-        assert!(check_passphrase_strength("short").is_some());
-    }
-
-    #[test]
-    fn passphrase_strength_adequate() {
-        assert!(check_passphrase_strength("longenough").is_none());
-    }
-
-    #[test]
-    fn build_cookie_without_secure() {
-        let cookie = build_login_cookie("abc123", false);
-        assert!(cookie.contains("aoe_session=abc123"));
-        assert!(cookie.contains("HttpOnly"));
-        assert!(cookie.contains("SameSite=Strict"));
-        assert!(cookie.contains("Max-Age=2592000"));
-        assert!(!cookie.contains("Secure"));
-    }
-
-    #[test]
-    fn build_cookie_with_secure() {
-        let cookie = build_login_cookie("abc123", true);
-        assert!(cookie.contains("Secure"));
-    }
-
-    #[test]
-    fn extract_session_from_cookie_header() {
-        let request = axum::http::Request::builder()
-            .header(header::COOKIE, "aoe_token=foo; aoe_session=bar123")
-            .body(axum::body::Body::empty())
-            .unwrap();
-
-        assert_eq!(extract_login_session(&request), Some("bar123".to_string()));
-    }
-
-    #[test]
-    fn extract_session_missing_cookie() {
-        let request = axum::http::Request::builder()
-            .header(header::COOKIE, "aoe_token=foo")
-            .body(axum::body::Body::empty())
-            .unwrap();
-
-        assert_eq!(extract_login_session(&request), None);
-    }
-
-    #[test]
-    fn extract_session_no_cookie_header() {
-        let request = axum::http::Request::builder()
-            .body(axum::body::Body::empty())
-            .unwrap();
-
-        assert_eq!(extract_login_session(&request), None);
-    }
-
-    // ── Persistence (#1235) ─────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn persisted_session_survives_restart() {
-        // Regression for #1235: a logged-in device must not be logged out
-        // when the daemon restarts. Fails on the in-memory-only tree
-        // because a fresh manager starts with an empty session map.
-        let dir = tempfile::tempdir().unwrap();
-        let secret = binding(0xA1);
-
-        let session_id = {
-            let mgr = LoginManager::with_persistence(Some("hunter2"), dir.path());
-            let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-            assert!(mgr.validate_session(&id, &secret).await);
-            id
-        };
-
-        // Simulate a daemon restart: a brand-new manager over the same
-        // app dir and passphrase.
-        let mgr2 = LoginManager::with_persistence(Some("hunter2"), dir.path());
-        assert!(
-            mgr2.validate_session(&session_id, &secret).await,
-            "session should rehydrate across restart"
-        );
-    }
-
-    #[tokio::test]
-    async fn passphrase_change_drops_persisted_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = binding(0xB2);
-
-        let session_id = {
-            let mgr = LoginManager::with_persistence(Some("first-pass"), dir.path());
-            mgr.create_session(&secret, "127.0.0.1", "test-agent").await
-        };
-
-        // Restart with a different passphrase: the persisted sessions
-        // must be invalidated.
-        let mgr2 = LoginManager::with_persistence(Some("second-pass"), dir.path());
-        assert!(
-            !mgr2.validate_session(&session_id, &secret).await,
-            "changing the passphrase must drop persisted sessions"
-        );
-    }
-
-    #[tokio::test]
-    async fn elevation_does_not_survive_restart() {
-        // A daemon restart is a legitimate step-up recency break: the
-        // session stays valid but must require re-elevation. See #1235.
-        let dir = tempfile::tempdir().unwrap();
-        let secret = binding(0xC3);
-
-        let session_id = {
-            let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
-            let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-            assert!(mgr.elevate_session(&id).await);
-            assert!(mgr.is_elevated(&id).await);
-            id
-        };
-
-        let mgr2 = LoginManager::with_persistence(Some("pass"), dir.path());
-        assert!(mgr2.validate_session(&session_id, &secret).await);
-        assert!(
-            !mgr2.is_elevated(&session_id).await,
-            "elevation must not persist across restart"
-        );
-    }
-
-    #[tokio::test]
-    async fn lockout_state_survives_restart() {
-        // A restart must not reset an attacker's elevation failure budget.
-        let dir = tempfile::tempdir().unwrap();
-        let secret = binding(0xD4);
-
-        let session_id = {
-            let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
-            let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-            for _ in 0..MAX_ELEVATION_FAILURES {
-                mgr.record_elevation_failure(&id).await;
-            }
-            assert!(mgr.elevation_lockout_remaining(&id).await.is_some());
-            id
-        };
-
-        let mgr2 = LoginManager::with_persistence(Some("pass"), dir.path());
-        assert!(
-            mgr2.elevation_lockout_remaining(&session_id)
-                .await
-                .is_some(),
-            "an armed lockout must survive a restart"
-        );
-    }
-
-    #[tokio::test]
-    async fn logout_all_clears_and_persists() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = binding(0xE5);
-
-        let session_id = {
-            let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
-            let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
-            assert_eq!(mgr.logout_all().await, 1);
-            assert!(!mgr.validate_session(&id, &secret).await);
-            id
-        };
-
-        // The cleared state must also be persisted, not just in memory.
-        let mgr2 = LoginManager::with_persistence(Some("pass"), dir.path());
-        assert!(!mgr2.validate_session(&session_id, &secret).await);
-    }
-
-    #[tokio::test]
-    async fn revoke_session_removes_one() {
+    async fn revoke_and_expiry_end_a_session() {
         let mgr = LoginManager::new(Some("pass"));
         let secret = binding(0xF6);
-        let id = mgr.create_session(&secret, "127.0.0.1", "test-agent").await;
+        let id = session(&mgr, &secret).await;
         assert!(mgr.revoke_session(&id).await);
         assert!(!mgr.validate_session(&id, &secret).await);
-        // Revoking a gone session reports false.
-        assert!(!mgr.revoke_session(&id).await);
+        assert!(
+            !mgr.revoke_session(&id).await,
+            "a gone session reports false"
+        );
+
+        let id = session(&mgr, &secret).await;
+        {
+            let mut sessions = mgr.sessions.write().await;
+            sessions.get_mut(&id).expect("session").expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        mgr.cleanup_expired().await;
+        assert!(!mgr.sessions.read().await.contains_key(&id));
     }
 
     #[tokio::test]
@@ -1890,20 +1534,99 @@ mod tests {
 
         let devices = mgr.device_snapshot(Some(&id)).await;
         assert_eq!(devices.len(), 1);
-        let d = &devices[0];
-        assert_eq!(d.session_id, id);
-        assert_eq!(d.created_ip, "10.0.0.9");
-        assert_eq!(d.user_agent, "Mozilla/5.0 Firefox/123");
-        assert!(d.current, "the requesting session is flagged current");
-
-        let others = mgr.device_snapshot(Some("someone-else")).await;
-        assert!(!others[0].current);
+        assert_eq!(devices[0].session_id, id);
+        assert_eq!(devices[0].created_ip, "10.0.0.9");
+        assert_eq!(devices[0].user_agent, "Mozilla/5.0 Firefox/123");
+        assert!(devices[0].current, "the requesting session is flagged");
+        assert!(!mgr.device_snapshot(Some("someone-else")).await[0].current);
     }
 
+    #[test]
+    fn decode_binding_secret_accepts_only_a_full_url_safe_secret() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let raw = [0xAB; BINDING_SECRET_BYTES];
+        assert_eq!(
+            decode_binding_secret(&URL_SAFE_NO_PAD.encode(raw)).as_deref(),
+            Some(&raw[..])
+        );
+        for wrong_length in [
+            URL_SAFE_NO_PAD.encode([0xAB; 16]),
+            URL_SAFE_NO_PAD.encode([0xAB; 64]),
+        ] {
+            assert!(decode_binding_secret(&wrong_length).is_none());
+        }
+        for garbage in ["", "!@#$%^&*()"] {
+            assert!(decode_binding_secret(garbage).is_none());
+        }
+    }
+
+    #[test]
+    fn extract_login_session_reads_only_the_session_cookie() {
+        let request = |cookie: Option<&str>| {
+            let mut builder = axum::http::Request::builder();
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+        assert_eq!(
+            extract_login_session(&request(Some("aoe_token=foo; aoe_session=bar123"))),
+            Some("bar123".to_string())
+        );
+        assert_eq!(extract_login_session(&request(Some("aoe_token=foo"))), None);
+        assert_eq!(extract_login_session(&request(None)), None);
+
+        let insecure = build_login_cookie("abc123", false);
+        for needle in [
+            "aoe_session=abc123",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=2592000",
+        ] {
+            assert!(insecure.contains(needle), "{insecure:?} lacks {needle}");
+        }
+        assert!(!insecure.contains("Secure"));
+        assert!(build_login_cookie("abc123", true).contains("Secure"));
+    }
+
+    /// #1235: a session survives a restart, but only while the passphrase that minted
+    /// it does. Elevation is a recency claim, so a restart breaks it; an armed lockout
+    /// is an attacker's budget, so a restart must not reset it.
     #[tokio::test]
-    async fn load_drops_expired_entries() {
-        // Hand-craft a store whose single session has a past deadline; it
-        // must be dropped on load while the file itself stays valid.
+    async fn persisted_sessions_rehydrate_but_elevation_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = binding(0xA1);
+
+        let id = {
+            let mgr = LoginManager::with_persistence(Some("hunter2"), dir.path());
+            let id = session(&mgr, &secret).await;
+            assert!(mgr.elevate_session(&id).await);
+            for _ in 0..MAX_ELEVATION_FAILURES {
+                mgr.record_elevation_failure(&id).await;
+            }
+            id
+        };
+
+        let restarted = LoginManager::with_persistence(Some("hunter2"), dir.path());
+        assert!(restarted.validate_session(&id, &secret).await);
+        assert!(
+            !restarted.is_elevated(&id).await,
+            "elevation is not persisted"
+        );
+        assert!(
+            restarted.elevation_lockout_remaining(&id).await.is_some(),
+            "an armed lockout must survive a restart"
+        );
+
+        let rekeyed = LoginManager::with_persistence(Some("second-pass"), dir.path());
+        assert!(
+            !rekeyed.validate_session(&id, &secret).await,
+            "changing the passphrase must drop persisted sessions"
+        );
+
+        // An expired persisted entry is dropped on load.
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
 
@@ -1930,69 +1653,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistence_disabled_writes_no_file() {
-        // `new` (no persistence) must never touch disk.
+    async fn logout_all_clears_and_persists() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = LoginManager::new(Some("pass"));
-        let secret = binding(0x19);
-        mgr.create_session(&secret, "127.0.0.1", "ua").await;
-        assert!(
-            !dir.path().join(SESSIONS_FILE).exists(),
-            "no persistence path means no file"
-        );
+        let secret = binding(0xE5);
+
+        let id = {
+            let mgr = LoginManager::with_persistence(Some("pass"), dir.path());
+            let id = session(&mgr, &secret).await;
+            assert_eq!(mgr.logout_all().await, 1);
+            assert!(!mgr.validate_session(&id, &secret).await);
+            id
+        };
+
+        let restarted = LoginManager::with_persistence(Some("pass"), dir.path());
+        assert!(!restarted.validate_session(&id, &secret).await);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn check_path_security_rejects_symlink_and_loose_perms() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-
-        // A symlink at the sessions path is rejected (no following).
-        let target = dir.path().join("real.toml");
-        std::fs::write(&target, "x").unwrap();
-        let link = dir.path().join("link.toml");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(
-            check_path_security(&link).is_err(),
-            "symlink must be rejected"
-        );
-
-        // A world/group-accessible file is rejected.
-        let loose = dir.path().join("loose.toml");
-        std::fs::write(&loose, "x").unwrap();
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            check_path_security(&loose).is_err(),
-            "0644 file must be rejected"
-        );
-
-        // A 0600 file under a private dir passes.
-        let ok = dir.path().join("ok.toml");
-        std::fs::write(&ok, "x").unwrap();
-        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // tempfile dirs are 0700, so the parent check passes too.
-        assert!(check_path_security(&ok).is_ok(), "0600 file should pass");
-
-        // A missing file (not yet created) passes: the parent is fine.
-        assert!(check_path_security(&dir.path().join("missing.toml")).is_ok());
-    }
-
+    /// The store is fail-closed on a planted symlink: neither the write path nor the
+    /// startup rewrite may follow one, and a loose-permission file is refused too.
     #[cfg(unix)]
     #[tokio::test]
-    async fn with_persistence_skips_rewrite_on_symlinked_path() {
-        // Regression for the fail-closed contract: a symlinked store must
-        // not be rewritten (which would write through the link). See #1235.
+    async fn a_symlinked_session_store_is_refused_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("outside.toml");
         std::fs::write(&target, "original").unwrap();
         let store = dir.path().join(SESSIONS_FILE);
         std::os::unix::fs::symlink(&target, &store).unwrap();
 
-        let _mgr = LoginManager::with_persistence(Some("pass"), dir.path());
+        let file = PersistedFile {
+            schema_version: SESSIONS_SCHEMA_VERSION,
+            passphrase_hash: Some(hash_passphrase("pass")),
+            sessions: vec![],
+        };
+        assert!(!write_sessions(&store, &file));
+        assert!(check_path_security(&store).is_err());
 
-        // The symlink target is untouched: the startup rewrite was skipped.
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        let _mgr = LoginManager::with_persistence(Some("pass"), dir.path());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original",
+            "the symlink target must never receive the session store"
+        );
+
+        // Permissions: only a 0600 file (under the 0700 tempdir) is accepted, and a
+        // path that does not exist yet is fine.
+        for (mode, ok) in [(0o644, false), (0o600, true)] {
+            let path = dir.path().join(format!("perm{mode:o}.toml"));
+            std::fs::write(&path, "x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(check_path_security(&path).is_ok(), ok, "mode {mode:o}");
+        }
+        assert!(check_path_security(&dir.path().join("missing.toml")).is_ok());
     }
 }

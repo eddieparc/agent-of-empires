@@ -1,21 +1,23 @@
 # aoe-sandbox: Docker image for Agent of Empires sandbox sessions
-# This image provides Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Antigravity CLI, Cursor CLI, Copilot CLI, Pi, Kiro CLI, and Qwen Code in an isolated environment
+# This image provides Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Antigravity CLI, Cursor CLI, Copilot CLI, Pi, OMP, Kiro CLI, Qwen Code, Kimi Code, and Prime Agent in an isolated environment
 
 FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     build-essential \
     ca-certificates \
     gnupg \
     jq \
+    python3 \
     openssh-client \
     ripgrep \
     fzf \
     unzip \
+    zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node.js (required for Codex CLI)
@@ -30,9 +32,15 @@ WORKDIR /root
 RUN curl -fsSL https://claude.ai/install.sh | bash
 ENV PATH="/root/.local/bin:${PATH}"
 
-# Install OpenCode
-RUN curl -fsSL https://opencode.ai/install | bash
+# Install Oh My Pi (OMP) using its official prebuilt-binary installer
+RUN curl -fsSL https://omp.sh/install | sh
+
+# Install OpenCode, pinned to a release in the attested list of
+# `OpenCodeSessionSchema::from_version_output`. The installer only serves 1.x.
+RUN curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.35
 ENV PATH="/root/.opencode/bin:${PATH}"
+# Without this OpenCode updates itself at startup, past the pinned release.
+ENV OPENCODE_DISABLE_AUTOUPDATE=1
 
 # Install Hermes (NousResearch/hermes-agent)
 # --skip-setup avoids the interactive wizard; the FHS-style root install
@@ -70,6 +78,23 @@ RUN curl -fsSL https://cli.kiro.dev/install | bash
 # Install Qwen Code (Alibaba / QwenLM)
 RUN npm install -g @qwen-code/qwen-code
 
+# Install Kimi Code (Moonshot AI). Ships its own native ACP server
+# (`kimi acp`), so no separate adapter is needed below. Install to
+# /usr/local (binary at /usr/local/bin/kimi) rather than the default
+# ~/.kimi-code/bin: the aoe sandbox bind-mounts the host's ~/.kimi-code
+# config over /root/.kimi-code, which would otherwise shadow the binary.
+RUN curl -fsSL https://code.kimi.com/kimi-code/install.sh \
+    | KIMI_INSTALL_DIR=/usr/local KIMI_NO_MODIFY_PATH=1 bash
+
+# Install native Prime Agent. The installer verifies the release tarball and
+# places its binary in ~/.local/bin, already on PATH above. The configuration
+# mount at /root/.prime/agent does not shadow the installation.
+RUN curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh \
+        -o /tmp/install-prime-agent.sh \
+    && sh /tmp/install-prime-agent.sh \
+    && command -v prime-agent \
+    && rm /tmp/install-prime-agent.sh
+
 # Install ACP adapters used by `aoe`'s structured view mode when the session is
 # sandboxed. The structured view runner `docker exec`s these by their bare binary
 # name (see `src/acp/agent_registry.rs`); if they aren't present in
@@ -79,8 +104,8 @@ RUN npm install -g @qwen-code/qwen-code
 # `gemini --acp`, `vibe-acp`) are already provided by their respective
 # CLIs above.
 RUN npm install -g \
-    @agentclientprotocol/claude-agent-acp@^0.44.0 \
-    @zed-industries/codex-acp \
+    @agentclientprotocol/claude-agent-acp@^0.103.0 \
+    @agentclientprotocol/codex-acp@latest \
     pi-acp
 
 # Create directories for credential mounts
@@ -95,9 +120,12 @@ RUN mkdir -p /root/.claude \
     /root/.cursor \
     /root/.copilot \
     /root/.pi \
+    /root/.omp \
     /root/.factory \
     /root/.kiro \
     /root/.qwen \
+    /root/.kimi-code \
+    /root/.prime/agent \
     /root/.ssh
 
 # Allow Claude Code to use --dangerously-skip-permissions as root

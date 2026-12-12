@@ -1,12 +1,20 @@
 //! Shared worktree cleanup utilities used by both CLI and TUI deletion paths.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::containers::DockerContainer;
+use crate::session::path_identity::{canonicalize_or_raw, CleanupProtection};
 use crate::session::Instance;
 
 use super::open_repo_at;
 use super::GitWorktree;
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorktreeCleanupOptions {
+    pub force: bool,
+    pub allow_container_removal: bool,
+    pub allow_root_cleanup: bool,
+}
 
 /// Cap on the number of dirty file entries we list inline in error messages so
 /// the TUI output pane does not get blown out on a worktree with thousands of
@@ -37,10 +45,12 @@ const MAX_PARENT_PRUNE_HOPS: usize = 4;
 /// Best-effort: failures are logged and swallowed. The caller's worktree
 /// removal already succeeded; an orphaned wrapper is a cosmetic leak, not a
 /// reason to fail the deletion.
-fn prune_empty_parent_dirs(worktree_path: &Path, main_repo: &Path) {
-    let main_canonical = main_repo
-        .canonicalize()
-        .unwrap_or_else(|_| main_repo.to_path_buf());
+fn prune_empty_parent_dirs(
+    worktree_path: &Path,
+    main_repo: &Path,
+    protection: &[&CleanupProtection],
+) {
+    let main_canonical = canonicalize_or_raw(main_repo);
     let home = dirs::home_dir();
 
     let mut current = worktree_path.parent().map(|p| p.to_path_buf());
@@ -56,9 +66,13 @@ fn prune_empty_parent_dirs(worktree_path: &Path, main_repo: &Path) {
             break;
         }
 
-        let parent_canonical = parent
-            .canonicalize()
-            .unwrap_or_else(|_| parent.to_path_buf());
+        let parent_canonical = canonicalize_or_raw(&parent);
+        if protection
+            .iter()
+            .any(|owner| owner.references_path(&parent))
+        {
+            break;
+        }
 
         // Refuse to touch the main repo or any of its ancestors.
         if main_canonical.starts_with(&parent_canonical) {
@@ -155,6 +169,23 @@ pub fn is_dirty_worktree_error(error: &str) -> bool {
     let lower = error.to_lowercase();
     lower.contains("modified or untracked files")
         || (lower.contains("--force") && lower.contains("contains"))
+}
+
+/// Returns true if a `git worktree` stderr indicates git has no admin entry
+/// for the path (`fatal: '<path>' is not a working tree`).
+///
+/// This is the "already gone from git's point of view" case, not a failure to
+/// act on: the checkout can still be on disk with a dangling `.git` pointer
+/// (its `gitdir:` target under `.git/worktrees/` was pruned or the repo was
+/// re-cloned), so `git worktree remove` refuses while the directory itself is
+/// still ours to delete. Callers recover by removing the directory by hand and
+/// pruning, the same path a missing `.git` takes.
+///
+/// Without this classifier the error fell through to the generic arm and the
+/// trash auto-purge failed on every hourly sweep forever, never draining the
+/// expired session (#3171).
+pub fn is_not_a_worktree_error(error: &str) -> bool {
+    error.to_lowercase().contains("is not a working tree")
 }
 
 /// Enumerate modified, staged, and untracked files inside a worktree using
@@ -287,69 +318,41 @@ pub fn enrich_worktree_remove_error(stderr: &str, worktree_path: &Path) -> Strin
     out
 }
 
-/// Returns true if a `git worktree remove` stderr indicates the failure was
-/// caused by initialised submodules. Git refuses to remove a worktree whose
-/// checkout still has live submodule entries, even with `--force`; submodule
-/// state lives under `.git/worktrees/<name>/modules/` and orphaning it would
-/// corrupt the main repo.
+/// Returns true if a `git worktree move`/`remove` stderr indicates the failure
+/// was caused by submodules. Git refuses both whenever the worktree's admin dir
+/// still holds `modules/<sub>`, which is where a linked worktree's submodule
+/// state lives; orphaning it would corrupt the main repo. Note that the refusal
+/// keys on that admin dir alone, so `git submodule deinit` does not lift it:
+/// only removing `modules/<sub>` does.
 pub fn is_submodule_blocker(error: &str) -> bool {
     let lower = error.to_lowercase();
     lower.contains("working trees containing submodules cannot be moved or removed")
 }
 
-/// Deinitialise any submodules under `worktree_path` so `git worktree remove`
-/// will let the worktree go. Best-effort and idempotent: a no-op when the
-/// worktree has no `.gitmodules`, no initialised submodules, or git itself
-/// isn't reachable. The `-f` on `submodule deinit` is "force-deinit modified
-/// submodules"; distinct from aoe's worktree-level `force`, which means
-/// "discard uncommitted/untracked files in the worktree itself"; so applying
-/// it here doesn't conflate the two semantics.
-pub fn deinit_submodules_if_present(worktree_path: &Path) {
-    if !worktree_path.join(".gitmodules").exists() {
-        return;
-    }
-    let output = super::command::run_git(worktree_path, ["submodule", "deinit", "-f", "--all"]);
-    match output {
-        Ok(o) if o.status.success() => {
-            tracing::debug!(target: "git.worktree",
-                path = %worktree_path.display(),
-                "deinitialised submodules before worktree removal"
-            );
-        }
-        Ok(o) => {
-            tracing::debug!(target: "git.worktree",
-                path = %worktree_path.display(),
-                stderr = %String::from_utf8_lossy(&o.stderr),
-                "submodule deinit returned non-zero; continuing"
-            );
-        }
-        Err(e) => {
-            tracing::debug!(target: "git.worktree",
-                path = %worktree_path.display(),
-                error = %e,
-                "submodule deinit failed to spawn; continuing"
-            );
-        }
-    }
+/// Resolve a linked worktree's `.git` pointer to its admin dir.
+///
+/// The target is resolved against the worktree, since aoe rewrites every
+/// managed worktree's pointer to a relative path in `create_worktree` and git
+/// itself writes one under `worktree.useRelativePaths`.
+pub(crate) fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
+    let contents = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
+    let raw = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))?;
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        worktree_path.join(path)
+    })
 }
 
-/// Read `.git` (file form) in a worktree to recover the linked worktree's
-/// administrative name. Returns the basename of the gitdir path, e.g.
-/// `<main_repo>/.git/worktrees/feature-foo` → `feature-foo`. None when the
-/// `.git` file is missing or doesn't carry a `gitdir:` line.
+/// Recover the linked worktree's administrative name from its `.git` pointer.
 fn read_linked_worktree_name(worktree_path: &Path) -> Option<String> {
-    let dotgit = worktree_path.join(".git");
-    let contents = std::fs::read_to_string(&dotgit).ok()?;
-    for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("gitdir:") {
-            let gitdir = Path::new(rest.trim());
-            return gitdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string());
-        }
-    }
-    None
+    read_linked_worktree_gitdir(worktree_path)?
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
 }
 
 /// Manual cleanup fallback for the submodule-blocker error. Removes the
@@ -364,6 +367,10 @@ pub fn manual_submodule_worktree_cleanup(
     main_repo: &Path,
 ) -> Vec<String> {
     let mut errors = Vec::new();
+
+    // This path reaps the admin entry with `prune` (below), which skips locked
+    // worktrees; unlock first so an aoe-locked entry is actually removed.
+    git_wt.unlock_worktree(worktree_path);
 
     if let Some(name) = read_linked_worktree_name(worktree_path) {
         let modules_dir = main_repo.join(".git/worktrees").join(&name).join("modules");
@@ -403,54 +410,87 @@ pub fn is_permission_error(error: &str) -> bool {
         || lower.contains("access is denied")
 }
 
-/// Delete worktree contents from inside the sandbox container.
-///
-/// Starts the container if it exists but is stopped, then runs
-/// `find . -mindepth 1 -delete` to remove all contents (including
-/// root-owned files that the host user cannot delete directly).
-///
-/// Returns true if the container successfully deleted the contents.
-pub fn cleanup_sandbox_worktree(instance: &Instance) -> bool {
+/// Preclean without starting the managed entrypoint.
+/// Blocked cleanup retains the container until host worktree removal succeeds.
+#[derive(Debug)]
+pub enum SandboxCleanup {
+    Cleaned,
+    Absent,
+    Blocked(String),
+}
+
+pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
     let container = DockerContainer::from_session_id(&instance.id);
-    if !container.exists().unwrap_or(false) {
-        return false;
+    match container.exists() {
+        Ok(true) => {}
+        Ok(false) => return SandboxCleanup::Absent,
+        Err(e) => {
+            tracing::warn!(
+                target: "containers.runtime",
+                session = %instance.id,
+                error = %e,
+                "container existence probe failed during worktree cleanup; retaining worktree"
+            );
+            return SandboxCleanup::Blocked(format!(
+                "Cannot inspect {:?} container {} for worktree cleanup at {}: {e}. AoE did not restart the sandbox.",
+                container.runtime().kind, container.name, instance.project_path,
+            ));
+        }
     }
-    if !container.is_running().unwrap_or(false) && container.start().is_err() {
-        return false;
+    match container.probe_running() {
+        crate::containers::Probe::Running => {}
+        crate::containers::Probe::NotRunning => {
+            tracing::warn!(
+                target: "containers.runtime",
+                session = %instance.id,
+                "container is stopped; retaining worktree because in-container cleanup is impossible"
+            );
+            return SandboxCleanup::Blocked(format!(
+                "{:?} container {} is stopped. AoE retained it and worktree {} without restarting the sandbox. Repair ownership or remove host-unwritable files with elevated host permissions, then retry purge.",
+                container.runtime().kind, container.name, instance.project_path,
+            ));
+        }
+        crate::containers::Probe::Unknown(e) => {
+            tracing::warn!(
+                target: "containers.runtime",
+                session = %instance.id,
+                error = %e,
+                "container running-state probe failed during worktree cleanup; retaining worktree"
+            );
+            return SandboxCleanup::Blocked(format!(
+                "Cannot prove the running state of {:?} container {} for worktree cleanup at {}: {e}. AoE did not restart the sandbox.",
+                container.runtime().kind, container.name, instance.project_path,
+            ));
+        }
     }
     match container.exec(&["find", ".", "-mindepth", "1", "-delete"]) {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
+        Ok(output) if output.status.success() => SandboxCleanup::Cleaned,
+        Ok(output) => SandboxCleanup::Blocked(format!(
+            "Worktree preclean in {:?} container {} at {} exited with {}. AoE did not remove the container or restart the sandbox.",
+            container.runtime().kind, container.name, instance.project_path, output.status,
+        )),
+        Err(error) => SandboxCleanup::Blocked(format!(
+            "Worktree preclean in {:?} container {} at {} failed: {error}. AoE did not remove the container or restart the sandbox.",
+            container.runtime().kind, container.name, instance.project_path,
+        )),
     }
 }
 
-/// Perform full worktree cleanup with automatic sandbox fallback.
-///
-/// Handles both cases:
-/// - `.git` file missing: removes directory and prunes stale references
-/// - `.git` file present: uses `git worktree remove`, falls back to
-///   container cleanup for sandboxed sessions with permission errors
-///
-/// `allow_container_removal` controls whether the sandbox fallback is
-/// permitted to force-remove the container as part of its recovery.
-/// Set to `true` when the caller has already requested container
-/// deletion (or is about to), and `false` when the caller wants to
-/// preserve the container (e.g. `aoe remove --keep-container` or
-/// `delete_worktree=true, delete_sandbox=false`). When `false` and
-/// the fallback is the only way to make progress, the worktree
-/// removal fails with the original permission error instead of
-/// quietly tearing down the container behind the user's back.
-///
-/// Returns `Ok(())` if the worktree was successfully removed, or
-/// `Err(errors)` with error messages on failure.
-pub fn remove_managed_worktree(
+/// Remove a managed checkout without exceeding the caller's sandbox permissions.
+/// Whole-root cleanup and container removal are independent permissions.
+pub(crate) fn remove_managed_worktree(
     git_wt: &GitWorktree,
     worktree_path: &Path,
     main_repo: &Path,
     instance: &Instance,
-    force: bool,
-    allow_container_removal: bool,
+    options: WorktreeCleanupOptions,
+    protection: &[&CleanupProtection],
 ) -> Result<(), Vec<String>> {
+    let WorktreeCleanupOptions {
+        force,
+        allow_container_removal,
+        allow_root_cleanup,
+    } = options;
     let mut errors = Vec::new();
     let has_dot_git = worktree_path.join(".git").exists();
 
@@ -466,27 +506,12 @@ pub fn remove_managed_worktree(
     let mut worktree_removed = false;
 
     if !has_dot_git {
-        // .git is missing (manual deletion or other issue).
-        // Remove the dir ourselves and prune stale references.
-        //
-        // For sandboxed sessions, missing `.git` almost always means the
-        // in-container preclean (`find . -delete`) wiped the worktree
-        // along with `.git` itself. The only remaining content on the
-        // host is mount-point cruft from anonymous volumes (empty
-        // `target/`, `node_modules/`, `.venv/` dirs created by Docker
-        // as anchors for `-v /workspace/<repo>/target` style mounts).
-        // Strict `remove_dir` then fails with ENOTEMPTY ("Directory not
-        // empty (os error 66)" on macOS); escalate to `remove_dir_all`
-        // so the leftover empty mount-point dirs are cleaned up. The
-        // host-side dirty check in `perform_deletion` guarantees we
-        // only reach this code path when the user opted in to losing
-        // any uncommitted changes (via `force_delete=true`) or the
-        // worktree was clean.
-        //
-        // For non-sandboxed sessions, missing `.git` typically means
-        // the user did something manual; keep strict behavior gated on
-        // the explicit `force` flag.
-        let effective_force = force || instance.is_sandboxed();
+        // Preclean can leave mount-point debris after removing .git.
+        // Without permission to preclean, recursive removal still requires force.
+        // Unlock orphaned admin entries before pruning.
+        git_wt.unlock_worktree(worktree_path);
+
+        let effective_force = force || (instance.is_sandboxed() && allow_root_cleanup);
         match remove_worktree_dir(worktree_path, main_repo, effective_force) {
             Ok(()) => {
                 worktree_removed = true;
@@ -499,6 +524,8 @@ pub fn remove_managed_worktree(
                         main_repo,
                         instance,
                         allow_container_removal,
+                        allow_root_cleanup,
+                        &mut errors,
                     )
                 {
                     worktree_removed = true;
@@ -507,17 +534,17 @@ pub fn remove_managed_worktree(
                 }
             }
         }
+        // `prune` is repo-wide but lock-respecting: it reaps entries whose
+        // checkout is missing yet SKIPS locked ones, so an aoe-locked worktree
+        // whose checkout is invisible from here (a sibling sandbox, a container
+        // mount) is never wrongly reaped (#2414). If this session's own locked
+        // entry survives here because its stored path diverged from git's
+        // registered path, the scoped self-heal in `delete_branch` reaps it by
+        // the exact path git reports for this branch.
         if let Err(e) = git_wt.prune_worktrees() {
             errors.push(format!("Worktree: {}", e));
         }
     } else {
-        // Submodules are a normal repo state, not a destructive override;
-        // `git worktree remove` refuses to delete a worktree with live
-        // submodules even with --force, so deinit them ourselves before
-        // asking git to remove the checkout. No-op when the worktree has no
-        // .gitmodules.
-        deinit_submodules_if_present(worktree_path);
-
         match git_wt.remove_worktree(worktree_path, force) {
             Ok(()) => {
                 worktree_removed = true;
@@ -530,15 +557,56 @@ pub fn remove_managed_worktree(
                     is_submodule = is_submodule_blocker(&err_str),
                     "git worktree remove failed"
                 );
+                // git has no admin entry for this path, so there is nothing
+                // for `git worktree remove` to do and re-running can never
+                // succeed. The checkout is still on disk (with a dangling
+                // `.git` pointer), so finish the job by hand exactly as the
+                // missing-`.git` branch above does. Checked before the
+                // permission/submodule fallbacks: those recover a live
+                // worktree, and this one is not one. See #3171.
+                if read_linked_worktree_gitdir(worktree_path).is_some_and(|path| !path.exists())
+                    || is_not_a_worktree_error(&err_str)
+                {
+                    tracing::info!(target: "git.worktree",
+                        path = %worktree_path.display(),
+                        "git has no worktree entry for this path; removing the leftover directory by hand"
+                    );
+                    let effective_force = force || (instance.is_sandboxed() && allow_root_cleanup);
+                    match remove_worktree_dir(worktree_path, main_repo, effective_force) {
+                        Ok(()) => worktree_removed = true,
+                        Err(e2) if is_permission_error(&e2.to_string()) => {
+                            if try_sandbox_dir_cleanup(
+                                worktree_path,
+                                main_repo,
+                                instance,
+                                allow_container_removal,
+                                allow_root_cleanup,
+                                &mut errors,
+                            ) {
+                                worktree_removed = true;
+                            } else {
+                                errors.push(format!("Worktree: {}", e2));
+                            }
+                        }
+                        Err(e2) => errors.push(format!("Worktree: {}", e2)),
+                    }
+                    if worktree_removed {
+                        if let Err(e2) = git_wt.prune_worktrees() {
+                            errors.push(format!("Worktree: {}", e2));
+                        }
+                    }
+                }
                 // Container cleanup deletes everything including .git, so
                 // git worktree remove won't work afterward. Fall back to
                 // removing the directory and pruning stale references.
-                if is_permission_error(&err_str)
+                else if is_permission_error(&err_str)
                     && try_sandbox_dir_cleanup(
                         worktree_path,
                         main_repo,
                         instance,
                         allow_container_removal,
+                        allow_root_cleanup,
+                        &mut errors,
                     )
                 {
                     worktree_removed = true;
@@ -546,10 +614,10 @@ pub fn remove_managed_worktree(
                         errors.push(format!("Worktree: {}", e2));
                     }
                 } else if is_submodule_blocker(&err_str) {
-                    // Pre-deinit didn't fully resolve it (e.g. a broken
-                    // submodule), or the worktree carries orphaned modules
-                    // state without a live `.gitmodules`. Fall back to manual
-                    // teardown.
+                    // The only way past this refusal is removing the admin
+                    // `modules/<sub>` dir, which is what the manual teardown
+                    // does. `git submodule deinit` leaves that dir behind, so
+                    // it cannot serve as a pre-step here.
                     let manual_errors =
                         manual_submodule_worktree_cleanup(git_wt, worktree_path, main_repo);
                     if manual_errors.is_empty() {
@@ -573,12 +641,8 @@ pub fn remove_managed_worktree(
         }
     }
 
-    // Clean up empty wrapper directories created by nested path templates
-    // (e.g., `../{repo-name}-worktrees/{branch}/{repo-name}` leaves an empty
-    // `{branch}/` behind once the leaf is gone). Best-effort, never fails
-    // deletion.
     if worktree_removed {
-        prune_empty_parent_dirs(worktree_path, main_repo);
+        prune_empty_parent_dirs(worktree_path, main_repo, protection);
     }
 
     if errors.is_empty() {
@@ -588,43 +652,37 @@ pub fn remove_managed_worktree(
     }
 }
 
-/// Try to clean up a worktree directory using the sandbox container.
-///
-/// When worktree files are root-owned (from container execution), the host
-/// can't delete them directly. This function:
-/// 1. Runs `find . -mindepth 1 -delete` inside the container
-/// 2. Force-removes the container to release the bind mount
-/// 3. Retries directory removal (with VirtioFS delay handling)
-///
-/// Step 2 is gated on `allow_container_removal`: when the caller
-/// opted out of container deletion, we refuse to nuke the container
-/// just to free a permission-bound worktree. In that case the caller
-/// sees the original Worktree permission error and can decide what
-/// to do.
+/// Recover a permission failure only when whole-root cleanup and container removal are allowed.
 fn try_sandbox_dir_cleanup(
     worktree_path: &Path,
     main_repo: &Path,
     instance: &Instance,
     allow_container_removal: bool,
+    allow_root_cleanup: bool,
+    errors: &mut Vec<String>,
 ) -> bool {
     if !instance.is_sandboxed() {
         return false;
     }
-    if !allow_container_removal {
-        tracing::debug!(target: "git.worktree", "sandbox fallback skipped: caller forbade container removal");
+    if !allow_container_removal || !allow_root_cleanup {
+        tracing::debug!(target: "git.worktree", "sandbox fallback exceeds caller cleanup permissions");
         return false;
     }
 
-    let cleaned = cleanup_sandbox_worktree(instance);
-    tracing::debug!(target: "git.worktree", cleaned, "container cleanup attempted");
-    if !cleaned {
-        return false;
+    match cleanup_sandbox_worktree(instance) {
+        crate::git::cleanup::SandboxCleanup::Cleaned => {}
+        crate::git::cleanup::SandboxCleanup::Absent => {}
+        crate::git::cleanup::SandboxCleanup::Blocked(reason) => {
+            errors.push(reason);
+            return false;
+        }
     }
 
     let container = DockerContainer::from_session_id(&instance.id);
-    let rm_result = container.remove(true);
-    tracing::debug!(target: "git.worktree", ?rm_result, "container force-removed");
-    container.remove_named_ignore_volumes(&instance.id);
+    if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
+        tracing::debug!(target: "git.worktree", %error, "container removal failed; cleanup retained");
+        return false;
+    }
 
     match remove_worktree_dir(worktree_path, main_repo, true) {
         Ok(()) => true,
@@ -664,125 +722,86 @@ mod tests {
         assert!(!wt.exists());
     }
 
-    /// `try_sandbox_dir_cleanup` must respect `allow_container_removal=false`
-    /// by returning early without touching the container, even when the
-    /// instance is sandboxed and the worktree would otherwise be a
-    /// fallback candidate. We can't easily test the docker-side branch
-    /// without a real container runtime, but we CAN guarantee the
-    /// early-return: a non-sandboxed instance should also return false,
-    /// and a sandboxed instance with `allow_container_removal=false`
-    /// should not even attempt to invoke `cleanup_sandbox_worktree`.
-    /// This regression test is checked via a side effect: we point the
-    /// instance at a non-existent worktree path, so the only way the
-    /// function could reach the post-cleanup `remove_worktree_dir` call
-    /// is if it bypassed the early-return. If the flag is honored,
-    /// the function returns false immediately.
+    // Missing `.git` permits recursive sandbox cleanup only for an unshared root.
     #[test]
-    fn test_try_sandbox_dir_cleanup_respects_allow_container_removal_false() {
-        use crate::session::{Instance, SandboxInfo};
-        let mut instance = Instance::new("Test", "/tmp/aoe-cleanup-test-nonexistent");
-        instance.sandbox_info = Some(SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "alpine".to_string(),
-            container_name: "aoe-sandbox-doesnotexist".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-        });
-
-        let worktree = std::path::PathBuf::from("/tmp/aoe-cleanup-test-nonexistent");
-        let main_repo = std::path::PathBuf::from("/tmp/aoe-cleanup-test-main-nonexistent");
-
-        // With allow_container_removal=false, must return false without
-        // touching anything.
-        let result = try_sandbox_dir_cleanup(&worktree, &main_repo, &instance, false);
-        assert!(
-            !result,
-            "sandbox fallback must bail when allow_container_removal=false"
-        );
-    }
-
-    /// Anonymous-volume mount-point cruft: when a sandboxed session's
-    /// in-container preclean (`find . -delete`) runs, the bind mount on
-    /// the host loses its real contents (including `.git`) but Docker
-    /// leaves the anonymous-volume mount-point directories behind as
-    /// empty `target/`, `node_modules/`, `.venv/` dirs. Strict
-    /// `remove_dir` then fails with ENOTEMPTY ("Directory not empty
-    /// (os error 66)" on macOS) even though the user opted into
-    /// destroying the worktree. `remove_managed_worktree` must escalate
-    /// to `remove_dir_all` for sandboxed instances in this case.
-    #[test]
-    fn test_remove_managed_worktree_sandboxed_clears_mount_point_cruft() {
+    fn test_remove_managed_worktree_sandboxed_clears_only_unshared_root_cruft() {
         use crate::session::{Instance, SandboxInfo};
 
-        let tmp = tempfile::TempDir::new().unwrap();
-        let main_repo = tmp.path().join("main");
-        let worktree_path = tmp.path().join("worktree");
-        std::fs::create_dir(&main_repo).unwrap();
+        for allow_root_cleanup in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let main_repo = tmp.path().join("main");
+            let worktree_path = tmp.path().join("worktree");
+            std::fs::create_dir(&main_repo).unwrap();
 
-        let repo = git2::Repository::init(&main_repo).unwrap();
-        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-            .unwrap();
+            let repo = git2::Repository::init(&main_repo).unwrap();
+            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+            let tree_id = repo.index().unwrap().write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
 
-        let status = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "feature/cruft",
-                worktree_path.to_str().unwrap(),
-            ])
-            .current_dir(&main_repo)
-            .output()
-            .unwrap();
-        assert!(
-            status.status.success(),
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
+            let status = std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feature/cruft",
+                    worktree_path.to_str().unwrap(),
+                ])
+                .current_dir(&main_repo)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
 
-        // Simulate post-preclean state: `.git` was wiped along with
-        // everything else, only the anonymous-volume mount-point dirs
-        // remain on the host as empty directories.
-        std::fs::remove_file(worktree_path.join(".git")).unwrap();
-        std::fs::create_dir(worktree_path.join("target")).unwrap();
-        std::fs::create_dir(worktree_path.join("node_modules")).unwrap();
-        std::fs::create_dir(worktree_path.join(".venv")).unwrap();
+            // Model mount-point leftovers after the in-container preclean.
+            std::fs::remove_file(worktree_path.join(".git")).unwrap();
+            std::fs::create_dir(worktree_path.join("target")).unwrap();
+            std::fs::create_dir(worktree_path.join("node_modules")).unwrap();
+            std::fs::create_dir(worktree_path.join(".venv")).unwrap();
 
-        let mut instance = Instance::new("Test", worktree_path.to_str().unwrap());
-        instance.sandbox_info = Some(SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "alpine".to_string(),
-            container_name: "aoe-cruft-doesnotexist".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-        });
+            let mut instance = Instance::new("Test", worktree_path.to_str().unwrap());
+            instance.sandbox_info = Some(SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "alpine".to_string(),
+                container_name: "aoe-cruft-doesnotexist".to_string(),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
+            });
 
-        let git_wt = GitWorktree::new(main_repo.clone()).unwrap();
-        let result = remove_managed_worktree(
-            &git_wt,
-            &worktree_path,
-            &main_repo,
-            &instance,
-            false, // force = false; sandboxed escalation must kick in
-            true,  // allow_container_removal (not exercised here)
-        );
+            let git_wt = GitWorktree::new(main_repo.clone()).unwrap();
+            let result = remove_managed_worktree(
+                &git_wt,
+                &worktree_path,
+                &main_repo,
+                &instance,
+                WorktreeCleanupOptions {
+                    force: false,
+                    allow_container_removal: true,
+                    allow_root_cleanup,
+                },
+                &[&CleanupProtection::default()],
+            );
 
-        assert!(
-            result.is_ok(),
-            "sandboxed removal must clear mount-point cruft: {:?}",
-            result
-        );
-        assert!(
-            !worktree_path.exists(),
-            "worktree dir should be gone after sandboxed cleanup"
-        );
+            if allow_root_cleanup {
+                assert!(result.is_ok(), "sandbox cleanup failed: {result:?}");
+                assert!(!worktree_path.exists());
+            } else {
+                assert!(result.is_err());
+                assert!(worktree_path.join("target").is_dir());
+                assert!(worktree_path.join("node_modules").is_dir());
+                assert!(worktree_path.join(".venv").is_dir());
+            }
+        }
     }
 
     /// Counterpart: non-sandboxed sessions with a missing `.git` get
@@ -825,8 +844,18 @@ mod tests {
         let instance = Instance::new("Test", worktree_path.to_str().unwrap());
 
         let git_wt = GitWorktree::new(main_repo.clone()).unwrap();
-        let result =
-            remove_managed_worktree(&git_wt, &worktree_path, &main_repo, &instance, false, false);
+        let result = remove_managed_worktree(
+            &git_wt,
+            &worktree_path,
+            &main_repo,
+            &instance,
+            WorktreeCleanupOptions {
+                force: false,
+                allow_container_removal: false,
+                allow_root_cleanup: true,
+            },
+            &[&CleanupProtection::default()],
+        );
 
         assert!(
             result.is_err(),
@@ -836,20 +865,6 @@ mod tests {
             worktree_path.exists(),
             "worktree dir should still exist after strict failure"
         );
-    }
-
-    #[test]
-    fn test_try_sandbox_dir_cleanup_returns_false_for_non_sandboxed() {
-        use crate::session::Instance;
-        let instance = Instance::new("Test", "/tmp/aoe-cleanup-test-nonexistent");
-        // No sandbox_info set.
-        let worktree = std::path::PathBuf::from("/tmp/aoe-cleanup-test-nonexistent");
-        let main_repo = std::path::PathBuf::from("/tmp/aoe-cleanup-test-main-nonexistent");
-
-        // Even with allow_container_removal=true, a non-sandboxed
-        // instance must early-return.
-        let result = try_sandbox_dir_cleanup(&worktree, &main_repo, &instance, true);
-        assert!(!result);
     }
 
     #[test]
@@ -941,17 +956,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deinit_submodules_if_present_is_noop_without_gitmodules() {
-        // No `.gitmodules` → function returns without spawning git. We can't
-        // observe the no-spawn directly, but the call must not panic and the
-        // directory contents must be unchanged.
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("placeholder"), "x").unwrap();
-        deinit_submodules_if_present(dir.path());
-        assert!(dir.path().join("placeholder").exists());
-    }
-
-    #[test]
     fn test_is_dirty_worktree_error_matches_git_message() {
         assert!(is_dirty_worktree_error(
             "fatal: '/tmp/wt' contains modified or untracked files, use --force to delete it"
@@ -960,9 +964,131 @@ mod tests {
         assert!(!is_dirty_worktree_error("file not found"));
     }
 
+    #[test]
+    fn test_is_not_a_worktree_error_matches_git_message() {
+        assert!(is_not_a_worktree_error(
+            "fatal: '/tmp/wt/.aoe-trash/abc' is not a working tree"
+        ));
+        // The wrapped form callers actually see through GitError.
+        assert!(is_not_a_worktree_error(
+            "Git worktree command failed: fatal: '/tmp/wt' is not a working tree"
+        ));
+        assert!(!is_not_a_worktree_error("permission denied"));
+        assert!(!is_not_a_worktree_error(
+            "fatal: '/tmp/wt' contains modified or untracked files"
+        ));
+    }
+
+    /// A trashed worktree whose git admin entry went missing (pruned, or the
+    /// main repo re-cloned) keeps its checkout and a now-dangling `.git`
+    /// pointer on disk. `git worktree remove` refuses with "is not a working
+    /// tree", which is unfixable by retrying: before #3171 that error fell
+    /// through to the generic arm, so `remove_managed_worktree` failed and
+    /// the hourly trash auto-purge re-failed on the same session forever
+    /// (observed retrying every hour with no progress). The recovery is to
+    /// delete the leftover directory by hand and prune, the same as a
+    /// missing `.git`.
+    #[test]
+    fn test_remove_managed_worktree_recovers_from_missing_admin_entry() {
+        use crate::session::Instance;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main_repo = tmp.path().join("main");
+        let worktree_path = tmp.path().join("trashed");
+        std::fs::create_dir(&main_repo).unwrap();
+
+        let repo = git2::Repository::init(&main_repo).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let status = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feature/orphaned-admin-entry",
+                worktree_path.to_str().unwrap(),
+            ])
+            .current_dir(&main_repo)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        // Orphan the checkout: drop git's admin entry while leaving the
+        // worktree (and its `.git` pointer file) on disk. This is the exact
+        // state that makes both `worktree unlock` and `worktree remove`
+        // report "is not a working tree".
+        let admin = main_repo.join(".git/worktrees");
+        std::fs::remove_dir_all(&admin).unwrap();
+        assert!(
+            worktree_path.join(".git").exists(),
+            "test must exercise the has_dot_git branch"
+        );
+
+        let instance = Instance::new("Test", worktree_path.to_str().unwrap());
+        let git_wt = GitWorktree::new(main_repo.clone()).unwrap();
+
+        // force=true mirrors the auto-purge, which forces removal so a dirty
+        // tree can't pin an expired session in the trash forever.
+        let result = remove_managed_worktree(
+            &git_wt,
+            &worktree_path,
+            &main_repo,
+            &instance,
+            WorktreeCleanupOptions {
+                force: true,
+                allow_container_removal: false,
+                allow_root_cleanup: true,
+            },
+            &[&CleanupProtection::default()],
+        );
+
+        assert!(
+            result.is_ok(),
+            "orphaned admin entry must not fail removal: {:?}",
+            result
+        );
+        assert!(
+            !worktree_path.exists(),
+            "leftover worktree dir should be gone"
+        );
+
+        // Idempotent: the purge may re-run before its registry entry drains.
+        let again = remove_managed_worktree(
+            &git_wt,
+            &worktree_path,
+            &main_repo,
+            &instance,
+            WorktreeCleanupOptions {
+                force: true,
+                allow_container_removal: false,
+                allow_root_cleanup: true,
+            },
+            &[&CleanupProtection::default()],
+        );
+        assert!(again.is_ok(), "second removal must be a no-op: {:?}", again);
+    }
+
     fn init_repo_with_commit() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();
         let repo = git2::Repository::init(dir.path()).unwrap();
+        let excludes = dir.path().join(".git/empty-excludes");
+        std::fs::write(&excludes, "").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(dir.path().join(".git/config"))
+            .arg("core.excludesfile")
+            .arg(&excludes)
+            .status()
+            .unwrap()
+            .success());
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();
         let tree_id = {
             let mut index = repo.index().unwrap();
@@ -1103,7 +1229,7 @@ mod tests {
         std::fs::remove_dir(&worktree).unwrap();
         assert!(branch_dir.exists());
 
-        prune_empty_parent_dirs(&worktree, &main_repo);
+        prune_empty_parent_dirs(&worktree, &main_repo, &[&CleanupProtection::default()]);
 
         assert!(!branch_dir.exists(), "branch wrapper dir should be gone");
         assert!(!base.exists(), "worktrees base dir should be gone");
@@ -1128,7 +1254,7 @@ mod tests {
 
         std::fs::remove_dir_all(&worktree).unwrap();
 
-        prune_empty_parent_dirs(&worktree, &main_repo);
+        prune_empty_parent_dirs(&worktree, &main_repo, &[&CleanupProtection::default()]);
 
         assert!(
             branch_dir.exists(),
@@ -1153,10 +1279,30 @@ mod tests {
 
         std::fs::remove_dir(&deleted_wt).unwrap();
 
-        prune_empty_parent_dirs(&deleted_wt, &main_repo);
+        prune_empty_parent_dirs(&deleted_wt, &main_repo, &[&CleanupProtection::default()]);
 
         assert!(base.exists(), "shared base must survive other worktrees");
         assert!(other_wt.exists(), "other worktree must be untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_pruning_preserves_the_survivors_symlink_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let main_repo = root.path().join("main");
+        let real = root.path().join("real");
+        let alias = root.path().join("alias");
+        for path in [&main_repo, &real.join("empty"), &real.join("peer")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let owner = Instance::new("peer", alias.join("empty/../peer").to_str().unwrap());
+        let protection = CleanupProtection::new([&owner]).unwrap();
+        prune_empty_parent_dirs(&alias.join("empty/deleted"), &main_repo, &[&protection]);
+        assert!(
+            std::path::Path::new(&owner.project_path).is_dir(),
+            "pruning broke the surviving session cwd"
+        );
     }
 
     /// Bare-repo template `./{branch}` puts the worktree inside the main repo.
@@ -1170,7 +1316,7 @@ mod tests {
 
         std::fs::remove_dir(&worktree).unwrap();
 
-        prune_empty_parent_dirs(&worktree, &main_repo);
+        prune_empty_parent_dirs(&worktree, &main_repo, &[&CleanupProtection::default()]);
 
         assert!(main_repo.exists(), "main repo must be untouched");
     }
@@ -1191,7 +1337,7 @@ mod tests {
 
         std::fs::remove_dir(&worktree).unwrap();
 
-        prune_empty_parent_dirs(&worktree, &main_repo);
+        prune_empty_parent_dirs(&worktree, &main_repo, &[&CleanupProtection::default()]);
 
         assert!(wrapper.exists(), "wrapper with stray file must survive");
         assert!(stray.exists(), "stray file must not be touched");

@@ -1,77 +1,10 @@
-use serial_test::serial;
-use std::time::Duration;
+use serial_test::parallel;
+use std::time::{Duration, Instant};
 
-use crate::harness::{require_tmux, TuiTestHarness};
-
-#[test]
-#[serial]
-fn test_new_session_dialog_opens() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("new_dialog");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("n");
-    h.wait_for("Title");
-    h.assert_screen_contains("Path");
-}
+use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
 #[test]
-#[serial]
-fn test_new_session_dialog_escape_cancels() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("new_esc");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("n");
-    h.wait_for("Title");
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Title", Duration::from_secs(5));
-    // Back to home screen.
-    h.assert_screen_contains("No sessions yet");
-}
-
-#[test]
-#[serial]
-fn test_left_click_on_empty_sidebar_is_inert_outside_live_mode() {
-    // The empty-sidebar left-click intentionally does NOT open the
-    // new-session dialog; that entry point moved to the right-click
-    // empty-sidebar menu. Verifies the click is absorbed without
-    // popping a modal so a stray click while reading the sidebar
-    // doesn't summon an unexpected dialog.
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("empty_lclick");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    // Dismiss the first-run welcome dialog so the sidebar is the
-    // top-most surface receiving clicks.
-    h.send_keys("Enter");
-    h.wait_for("No sessions yet");
-
-    // Click well below the empty-state label in the sidebar column.
-    h.send_mouse_click(0, 10, 15);
-
-    // No dialog should have opened.
-    std::thread::sleep(Duration::from_millis(300));
-    let screen = h.capture_screen();
-    assert!(
-        !screen.contains(" New Session "),
-        "left-click on empty sidebar must not open new-session anymore\nscreen:\n{screen}"
-    );
-    assert!(
-        screen.contains("No sessions yet"),
-        "home view should still be showing the empty-state copy\nscreen:\n{screen}"
-    );
-}
-
-#[test]
-#[serial]
+#[parallel]
 fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     // Regression: the dir picker's render call used to receive a
     // local `area` shadowed by the per-field layout chunks, so the
@@ -89,7 +22,7 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     h.wait_for("No sessions yet");
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Path is the default focused field; Ctrl+P opens the dir picker.
+    // Path has focus; with no recent projects, Ctrl+P on it opens the dir picker.
     h.send_keys("C-p");
     h.wait_for("Browse:");
     let screen = h.capture_screen();
@@ -109,77 +42,17 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     );
 }
 
-#[test]
-#[serial]
-fn test_right_click_on_empty_sidebar_opens_context_menu() {
-    // The right-click menu on the empty area lists the three actions
-    // that used to be keyboard-only entry points: New Session, Change
-    // Sort, Change Grouping. Verifies the menu opens, lists the three
-    // items, and Escape dismisses without dispatching.
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("empty_rclick");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome
-    h.wait_for("No sessions yet");
-
-    // SGR button code 2 = right click.
-    h.send_mouse_click(2, 10, 15);
-
-    h.wait_for("New Session");
-    h.assert_screen_contains("Change Sort");
-    h.assert_screen_contains("Change Grouping");
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Change Sort", Duration::from_secs(5));
-    h.assert_screen_contains("No sessions yet");
+/// From the focused Path row, replace the Path with `path`.
+fn enter_path(h: &TuiTestHarness, path: &str) {
+    h.send_keys("C-u");
+    h.type_text(path);
 }
 
-#[test]
-#[serial]
-fn test_right_click_on_session_row_opens_rename_delete_menu() {
-    // Right-click on an existing session row opens the per-row
-    // Rename / Delete menu (a different menu variant than the empty
-    // area version). Verifies the menu copy and that Escape dismisses
-    // without opening either follow-up dialog. The session is created
-    // out-of-band via `aoe add` so the test doesn't have to drive the
-    // new-session dialog (which has its own coverage elsewhere).
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("session_rclick");
-    // Seed a session before launching the TUI.
-    let project = h.project_path();
-    let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "RClickRow"]);
-    assert!(
-        add.status.success(),
-        "aoe add failed: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-
-    h.spawn_tui();
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss welcome
-    h.wait_for("RClickRow");
-
-    // Right-click on the first session row. The row sits inside the
-    // bordered sidebar panel: top border is row 1, the first item is
-    // row 2. Column 5 lands on the row's label area.
-    h.send_mouse_click(2, 5, 2);
-
-    h.wait_for("Rename");
-    h.assert_screen_contains("Delete");
-    // The empty-sidebar menu items must NOT appear here; verifies
-    // that the row-aware menu opened, not the empty-area variant.
-    let screen = h.capture_screen();
-    assert!(
-        !screen.contains("Change Sort"),
-        "session menu should not show Change Sort\nscreen:\n{screen}"
-    );
-
-    h.send_keys("Escape");
-    h.wait_for_absent("Rename", Duration::from_secs(5));
+/// From the Path row, focus Title, the row above More options: Shift+Tab from Path wraps to More
+/// options, the last row while folded.
+fn focus_title_row(h: &TuiTestHarness) {
+    h.send_keys("BTab");
+    h.send_keys("BTab");
 }
 
 /// Submit the new session dialog, handling the "Path does not exist. Create?"
@@ -187,13 +60,12 @@ fn test_right_click_on_session_row_opens_rename_delete_menu() {
 ///
 /// macOS CI tmux occasionally drops the first Enter when sent right after a
 /// long literal-text burst, leaving the dialog stuck in the input state. We
-/// detect that by polling for the dialog to transition (close, switch to a
-/// loading overlay, or show the create-dir prompt) and re-send Enter if the
-/// dialog still shows its hint line after a grace period. Resending Enter is
-/// idempotent: by the time the dialog has closed it is already gone, so a
-/// late-arriving second Enter falls through to the home view, where Enter is
-/// a no-op when no session row is selected (the Creating stub is auto-selected
-/// only after the dialog closes).
+/// detect that by polling for the dialog to close (or for the create-dir
+/// prompt to appear) and re-send Enter if the dialog is still up after a grace
+/// period. Resending Enter is idempotent: by the time the dialog has closed it
+/// is already gone, so a late-arriving second Enter falls through to the home
+/// view, where Enter is a no-op when no session row is selected (the Creating
+/// stub is auto-selected only after the dialog closes).
 fn submit_new_session_dialog(h: &TuiTestHarness) {
     h.send_keys("Enter");
     let start = std::time::Instant::now();
@@ -204,12 +76,8 @@ fn submit_new_session_dialog(h: &TuiTestHarness) {
             h.send_keys("y");
             return;
         }
-        // Any of these means Enter was accepted by the dialog.
-        if !screen.contains(" New Session ")
-            || screen.contains("Running Hooks")
-            || screen.contains("Creating Session")
-            || screen.contains("Creating...")
-        {
+        // The dialog is gone: Enter was accepted.
+        if !screen.contains(" New Session ") {
             return;
         }
         if !resent && start.elapsed() > Duration::from_millis(800) {
@@ -225,8 +93,8 @@ fn submit_new_session_dialog(h: &TuiTestHarness) {
     }
 }
 
-/// Write a global config with on_create hooks so session creation goes through
-/// the background CreationPoller and shows a Creating stub in the session list.
+/// Write a global config with on_create hooks so the daemon runs them and a
+/// Creating stub shows in the session list.
 fn write_config_with_hooks(h: &TuiTestHarness, hook_cmd: &str) {
     let config_dir = crate::harness::app_dir_in(h.home_path());
     let config_content = format!(
@@ -236,11 +104,20 @@ on_create = ["{hook_cmd}"]
 [updates]
 update_check_mode = "off"
 
+[session]
+default_tool = "fake-agent"
+
+[acp]
+structured_view = "off"
+
 [app_state]
 has_seen_welcome = true
 has_responded_to_telemetry = true
 last_seen_version = "{version}"
 has_acknowledged_agent_hooks = true
+
+[systemd]
+enabled = false
 "#,
         hook_cmd = hook_cmd,
         version = env!("CARGO_PKG_VERSION"),
@@ -250,7 +127,7 @@ has_acknowledged_agent_hooks = true
 }
 
 #[test]
-#[serial]
+#[parallel]
 fn test_creating_stub_appears_during_hook_execution() {
     require_tmux!();
 
@@ -261,13 +138,12 @@ fn test_creating_stub_appears_during_hook_execution() {
     h.spawn_tui();
 
     h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
 
     // Open new session dialog and fill in the path.
     h.send_keys("n");
-    h.wait_for("Title");
-    // Tab from Title to Path field.
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     // The dialog should close and a Creating stub should appear in the list.
@@ -277,7 +153,7 @@ fn test_creating_stub_appears_during_hook_execution() {
 }
 
 #[test]
-#[serial]
+#[parallel]
 fn test_creating_stub_cancelled_with_ctrl_c() {
     require_tmux!();
 
@@ -287,12 +163,12 @@ fn test_creating_stub_cancelled_with_ctrl_c() {
     h.spawn_tui();
 
     h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
 
     // Create a session with a slow hook.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -306,7 +182,7 @@ fn test_creating_stub_cancelled_with_ctrl_c() {
 }
 
 #[test]
-#[serial]
+#[parallel]
 fn test_creating_blocks_second_session_creation() {
     require_tmux!();
 
@@ -316,12 +192,12 @@ fn test_creating_blocks_second_session_creation() {
     h.spawn_tui();
 
     h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
 
     // Start creating a session.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -340,7 +216,7 @@ fn test_creating_blocks_second_session_creation() {
 }
 
 #[test]
-#[serial]
+#[parallel]
 fn test_quit_during_creation_shows_confirm() {
     require_tmux!();
 
@@ -350,12 +226,12 @@ fn test_quit_during_creation_shows_confirm() {
     h.spawn_tui();
 
     h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
 
     // Start creating a session.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -384,157 +260,324 @@ fn test_quit_during_creation_shows_confirm() {
     h.wait_for_absent("Creating...", Duration::from_secs(5));
 }
 
-/// Write a global config that opts into `new_session_attach_mode = "live_send"`
-/// so creation routes into live-send mode instead of the historical tmux
-/// attach. No hooks; the sync create path applies (this is the path that
-/// originally bypassed the setting).
-fn write_config_attach_mode_live_send(h: &TuiTestHarness) {
-    let config_dir = crate::harness::app_dir_in(h.home_path());
-    let config_content = format!(
-        r#"[updates]
-update_check_mode = "off"
-
-[app_state]
-has_seen_welcome = true
-has_responded_to_telemetry = true
-last_seen_version = "{version}"
-has_acknowledged_agent_hooks = true
-
-[session]
-new_session_attach_mode = "live_send"
-"#,
-        version = env!("CARGO_PKG_VERSION"),
+#[tokio::test]
+#[parallel]
+async fn test_quit_creation_waits_for_cancellation_admission_before_exit() {
+    use agent_of_empires::daemon::{RuntimeConnection, RuntimeEvent};
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("quit_creation_ack");
+    h.stop_daemon_on_drop();
+    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
+    let bin = h.install_path_command("fake-agent");
+    let launched = h.home_path().join("agent-launched");
+    std::fs::write(bin.join("fake-agent"), format!(
+        "#!/bin/sh\ncase \"$1\" in --version|--help) echo '2.1.0'; exit 0;; esac\n: > '{}'\nexec sleep 120\n",
+        launched.display(),
+    )).unwrap();
+    let release = h.home_path().join("quit-hook-release");
+    struct Release(std::path::PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+    let _release_on_failure = Release(release.clone());
+    write_config_with_hooks(
+        &h,
+        &format!(
+            "echo quit-hook-entered; while [ ! -f '{}' ]; do sleep 0.01; done",
+            release.display(),
+        ),
     );
-    std::fs::write(config_dir.join("config.toml"), config_content)
-        .expect("write config with attach mode");
+    let project = h.project_path();
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    let endpoint = agent_of_empires::daemon::local_unix_endpoint(
+        app_dir_in(h.home_path()).join("daemon/api.sock"),
+        None,
+    );
+    let mut connection = RuntimeConnection::connect(&endpoint, None).await.unwrap();
+    h.send_keys("n");
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
+    submit_new_session_dialog(&h);
+    let id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let RuntimeEvent::Progress(progress) = connection.next_event().await.unwrap() {
+                if let Some(entry) = progress.iter().find(|entry| {
+                    entry
+                        .output
+                        .iter()
+                        .any(|line| line.contains("quit-hook-entered"))
+                }) {
+                    assert!(entry.request_key.is_some());
+                    break entry.session_id.clone();
+                }
+            }
+        }
+    })
+    .await
+    .expect("hook output must establish creation progress");
+    h.send_keys("q");
+    h.wait_for_timeout("Session Creating", Duration::from_secs(5));
+    h.send_keys("y");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let RuntimeEvent::Progress(progress) = connection.next_event().await.unwrap() {
+                if progress
+                    .iter()
+                    .any(|entry| entry.session_id == id && entry.cancelled)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("quit must admit cancellation while the hook is still held");
+    h.wait_for_exit(Duration::from_secs(5));
+    assert!(
+        !launched.exists(),
+        "quit cancellation must not launch an agent"
+    );
+    std::fs::write(&release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let RuntimeEvent::Snapshot(snapshot) = connection.next_event().await.unwrap() {
+                if snapshot.contents.sessions.iter().all(|row| row.id != id) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        let sessions = h.read_sessions();
+        let row = sessions.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(id.as_str()))
+        });
+        let log = std::fs::read_to_string(app_dir_in(h.home_path()).join("debug.log"))
+            .unwrap_or_else(|error| format!("<daemon log unreadable: {error}>"));
+        panic!(
+            "daemon must finish the cancelled creation rollback: {error:?}\n\
+             persisted target row: {row:#?}\n\
+             daemon log:\n{log}",
+        );
+    });
+    assert!(!launched.exists());
 }
 
-/// Regression guard for the original "new sessions still attach to tmux even
-/// though I picked live mode" bug. Both creation paths (sync and async) must
-/// route through `dispatch_new_session_attach` and honor the setting; the
-/// sync path was the one that bypassed it (the symptom that made this PR
-/// happen in the first place).
+/// Write a global config that keeps existing-session activation at its
+/// historical tmux default while opening newly-created sessions in live mode.
+/// No hooks; the sync create path applies.
+fn write_config_new_session_mode_live_send(h: &TuiTestHarness) {
+    std::fs::write(
+        app_dir_in(h.home_path()).join("state.toml"),
+        format!(
+            "has_seen_welcome = true\nhas_responded_to_telemetry = true\nlast_seen_version = \"{}\"\nhas_acknowledged_agent_hooks = true\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write state with harness flags and hook acknowledgment");
+    h.append_config("[session]\nnew_session_mode = \"live_send\"");
+}
+
+/// New-session mode must remain independent from the setting that controls
+/// Enter and double-click for existing sessions.
 #[test]
-#[serial]
+#[parallel]
 fn test_new_session_enters_live_mode_when_configured() {
     require_tmux!();
 
     let mut h = TuiTestHarness::new("attach_live_send");
-    write_config_attach_mode_live_send(&h);
+    write_config_new_session_mode_live_send(&h);
+    // The daemon starts the agent while creating, so the pane must outlive the
+    // attach this test is about: a stub agent that exits immediately would make
+    // the live-send preparation fail for a reason unrelated to the mode.
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(bin.join("fake-agent"), "#!/bin/sh\nexec sleep 120\n").unwrap();
     let project = h.project_path();
     h.spawn_tui();
 
     h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
 
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
-    // After creation, the home view stays mounted with the LIVE banner in
-    // the footer. A tmux-attach dispatch would replace the entire TUI
-    // screen with whatever the agent is rendering, so the banner is the
-    // load-bearing tell that the setting was respected.
+    // A tmux-attach dispatch would replace the whole screen, so the footer
+    // banner plus the home chrome is the tell that live mode was used.
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
     // Sanity: the home view's title chrome is still on screen, meaning
     // the dispatch didn't flip into the tmux attach view.
     h.assert_screen_contains(" aoe ");
 }
 
-// NOTE: a previous version of this file added
-// `test_live_send_repeated_entry_exit_remains_responsive`, which
-// drove the TUI through two Tab → C-q cycles to validate the
-// `ControlModeClient` spawn/drop lifecycle. The test was reliable on
-// macOS but flaked on ubuntu-latest because the pane process (a
-// short-lived shell, picked by the wizard when no agent is
-// installed) exited cleanly within ~2s of session creation: by the
-// time the second `Tab` fired, `ensure_pane_ready` saw a dead pane
-// and surfaced the "Live send failed" dialog instead of LIVE. The
-// e2e test conflated two concerns ("the client lifecycle is clean"
-// vs. "the pane survives across cycles"), so the lifecycle
-// assertion now lives in `tests/integration/tmux_control_mode.rs`
-// (`control_mode_spawn_drop_respawn_against_same_session`), which
-// spawns against a raw tmux session that doesn't go anywhere.
-
-/// Init a directory as a git repo so `aoe project add` accepts it.
-fn init_git_repo_for_project(path: &std::path::Path) {
-    use std::process::Command;
-    std::fs::create_dir_all(path).expect("create repo dir");
-    let run = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .expect("git invocation");
-        assert!(status.success(), "git {:?} failed", args);
-    };
-    run(&["init", "-q", "-b", "main"]);
-    run(&["config", "user.email", "test@example.com"]);
-    run(&["config", "user.name", "Test"]);
-    run(&["commit", "--allow-empty", "-q", "-m", "init"]);
+/// A `claude` stub whose `--help` lists `--name` and which records any other argv, one
+/// argument per line, so a title split by bad quoting fails here.
+fn install_named_claude_stub(h: &mut TuiTestHarness) -> std::path::PathBuf {
+    let bin = h.install_path_command("claude");
+    let record = h.home_path().join("claude.argv");
+    let record_str = record.to_string_lossy().to_string();
+    assert!(
+        !record_str.contains(['"', '$', '`', '\\']),
+        "record path has shell metacharacters: {record_str}"
+    );
+    std::fs::write(
+        bin.join("claude"),
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --help) printf '  -n, --name <name>  Set a display name\\n'; exit 0;; esac\n\
+             printf '%s\\n' \"$@\" > \"{record_str}\"\n\
+             exit 0\n"
+        ),
+    )
+    .expect("write claude stub");
+    record
 }
 
-#[test]
-#[serial]
-fn test_new_session_from_saved_project_prefills_path() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("new_from_project");
-    // Seed several projects so the picker's filter has something to narrow.
-    for name in ["frontend", "backend", "mobile"] {
-        let repo = h.home_path().join(name);
-        init_git_repo_for_project(&repo);
-        let add = h.run_cli(&["project", "add", repo.to_str().unwrap()]);
+/// The launch argv the stub recorded, once it carries `--session-id`.
+fn wait_for_launch_argv(record: &std::path::Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(record) {
+            if content.lines().any(|arg| arg == "--session-id") {
+                return content.lines().map(str::to_string).collect();
+            }
+        }
         assert!(
-            add.status.success(),
-            "project add {name} failed: {}",
-            String::from_utf8_lossy(&add.stderr)
+            Instant::now() < deadline,
+            "no launch argv recorded at {}",
+            record.display()
         );
+        std::thread::sleep(Duration::from_millis(100));
     }
-
-    h.spawn_tui();
-    h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss first-run welcome
-    h.wait_for("No sessions yet");
-
-    // `b` opens the saved-project picker, which lists every registered repo.
-    h.send_keys("b");
-    h.wait_for("New Session from Project");
-    h.assert_screen_contains("frontend");
-    h.assert_screen_contains("backend");
-    h.assert_screen_contains("mobile");
-
-    // Typing filters the list; "mob" narrows to the single "mobile" project.
-    // Send one char at a time: `type_text`'s literal (`-l`) mode arrives as a
-    // bracketed paste, which the picker's filter input doesn't capture.
-    h.send_keys("m");
-    h.send_keys("o");
-    h.send_keys("b");
-    h.wait_for_absent("frontend", std::time::Duration::from_secs(5));
-    h.assert_screen_not_contains("backend");
-    h.assert_screen_contains("mobile");
-
-    // Selecting the filtered match opens the new-session dialog pre-filled
-    // with that project's path.
-    h.send_keys("Enter");
-    h.wait_for("Title");
-    h.assert_screen_contains("Path");
-    h.assert_screen_contains("mobile");
 }
 
+/// With `session.name_agent_session` on, a title typed in the dialog reaches the agent as one
+/// `--name` argument through the real launch wrapper and login shell.
 #[test]
-#[serial]
-fn test_new_session_from_project_empty_state() {
+#[parallel]
+fn test_a_typed_title_names_the_agent_session() {
     require_tmux!();
-
-    let mut h = TuiTestHarness::new("new_from_project_empty");
+    let mut h = TuiTestHarness::new("name_agent_session");
+    let record = install_named_claude_stub(&mut h);
+    h.append_config("[session]\ndefault_tool = \"claude\"\nname_agent_session = true");
+    let project = h.project_path();
     h.spawn_tui();
     h.wait_for(" aoe ");
-    h.send_keys("Enter"); // dismiss first-run welcome
-    h.wait_for("No sessions yet");
+    h.wait_for_runtime_ready();
 
-    // With no saved projects, `b` surfaces the info dialog instead.
-    h.send_keys("b");
-    h.wait_for("No Projects");
+    let title = "O'Brien's plan";
+    h.send_keys("n");
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
+    focus_title_row(&h);
+    h.type_text(title);
+    h.wait_for(&format!("Title: {title}"));
+    submit_new_session_dialog(&h);
+
+    let argv = wait_for_launch_argv(&record);
+    let at = argv
+        .iter()
+        .position(|arg| arg == "--name")
+        .unwrap_or_else(|| panic!("no --name in the launch argv: {argv:?}"));
+    assert_eq!(
+        argv.get(at + 1).map(String::as_str),
+        Some(title),
+        "{argv:?}"
+    );
+}
+
+/// `N` opens the form from the row under the cursor: a group row gives its group, a session
+/// row its group and its agent too.
+#[test]
+#[parallel]
+fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("new_from_selection_agent");
+    h.install_path_command("codex");
+    let project = h.project_path();
+    h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "codex-source",
+        "--tool",
+        "codex",
+        "-g",
+        "work",
+    ]);
+    h.spawn_tui();
+    h.wait_for("codex-source");
+
+    let new_from_selection_shows = |row: &str, label: &str| {
+        h.send_keys("N");
+        h.wait_for(" New Session ");
+        let screen = h.capture_screen();
+        let tool_row = screen.lines().find_map(|line| {
+            let rest = &line[line.find("Agent: [")? + "Agent: [".len()..];
+            let (digit, rest) = rest.split_once("] ")?;
+            digit.parse::<u8>().ok()?;
+            Some(rest.to_lowercase())
+        });
+        // The row shows the agent display name, then dialog chrome.
+        assert!(
+            tool_row
+                .as_deref()
+                .is_some_and(|row| row.starts_with(label)),
+            "N on the {row} row should show {label} on the numbered tool row\nscreen:\n{screen}"
+        );
+        assert!(
+            screen.contains("group work"),
+            "N on the {row} row should name the work group under More options\nscreen:\n{screen}"
+        );
+        h.send_keys("Escape");
+        h.wait_for_absent(" New Session ", Duration::from_secs(5));
+    };
+
+    new_from_selection_shows("group", "fake agent");
+    h.send_keys("j");
+    new_from_selection_shows("session", "codex");
+}
+
+/// A failing on_create hook no longer costs the form: the TUI offers Retry, Create without
+/// setup and Cancel, and Create without setup lands the session tagged `[no setup]`.
+#[test]
+#[parallel]
+fn test_a_failing_on_create_hook_offers_create_without_setup() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("create_hook_failed");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        "#!/bin/sh\ncase \"$1\" in --help) exit 0;; esac\nexec sleep 300\n",
+    )
+    .expect("write fake-agent stub");
+    write_config_with_hooks(&h, "exit 3");
+    // Live mode keeps the home view, and so the new row, on screen after the create.
+    h.append_config("[session]\nnew_session_mode = \"live_send\"");
+    let project = h.project_path();
+    h.spawn_tui();
+    h.wait_for(" aoe ");
+    h.wait_for_runtime_ready();
+
+    let title = "setup-skipped";
+    h.send_keys("n");
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
+    focus_title_row(&h);
+    h.type_text(title);
+    h.wait_for(&format!("Title: {title}"));
+    submit_new_session_dialog(&h);
+
+    h.wait_for_timeout("Session setup failed", Duration::from_secs(20));
+    h.assert_screen_contains("on_create hook failed");
+    h.assert_screen_contains("[Create without setup (s)]");
+    h.send_keys("s");
+    h.wait_for_absent("Session setup failed", Duration::from_secs(5));
+    h.wait_for_timeout("[no setup]", Duration::from_secs(20));
+    h.assert_screen_contains(title);
 }

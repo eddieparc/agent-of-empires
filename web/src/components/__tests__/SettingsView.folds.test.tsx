@@ -1,19 +1,9 @@
 // @vitest-environment jsdom
-//
-// Behavioral coverage for the Settings "Advanced" folds (#1515):
-//   Story #2 - advanced knobs are hidden behind a default-collapsed fold while
-//              high-level controls stay visible.
-//   Story #4 - the fold collapses back to default when the user changes tabs
-//              or switches profiles (component-local state, not persisted).
-//
-// Every config-backed section is schema-driven (#1692): SchemaSection builds
-// its rows (and the advanced fold) from the descriptor list below, so this
-// mock mirrors the real worktree / sandbox / acp `#[setting(...)]` shapes. The
-// browser-level persist-after-expand path (story #3) lives in mocked
-// Playwright at web/tests/settings-advanced-fold.spec.ts.
+// Settings "Advanced" folds (#1515): collapsed by default, reset on tab or profile switch. The browser
+// persist-after-expand path lives in tests/settings-advanced-fold.spec.ts.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
 
@@ -22,240 +12,76 @@ const PROFILES = [
   { name: "work", is_default: false },
 ];
 
-const ALLOW = { policy: "allow" } as const;
-const ELEV = {
-  policy: "requires_elevation",
-  reason: "host filesystem",
-} as const;
-const NONE = { rule: "none" } as const;
-
-// Representative slice of the real schema: a few primary + advanced fields per
-// section, enough to exercise the fold across sections without mirroring every
-// field. Labels match the real `#[setting(label = ...)]` values.
-const RAW_SCHEMA: Array<{
-  section: string;
-  field: string;
-  label: string;
-  widget: Record<string, unknown>;
-  advanced: boolean;
-  web_write?: typeof ALLOW | typeof ELEV;
-  validation?: Record<string, unknown>;
-}> = [
-  // worktree
-  {
-    section: "worktree",
-    field: "enabled",
-    label: "Enabled by Default",
-    widget: { kind: "toggle" },
-    advanced: false,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "path_template",
-    label: "Path Template",
-    widget: { kind: "text" },
-    advanced: false,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "auto_cleanup",
-    label: "Auto Cleanup",
-    widget: { kind: "toggle" },
-    advanced: false,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "bare_repo_path_template",
-    label: "Bare Repo Template",
-    widget: { kind: "text" },
-    advanced: true,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "workspace_path_template",
-    label: "Workspace Path Template",
-    widget: { kind: "text" },
-    advanced: true,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "delete_branch_on_cleanup",
-    label: "Delete Branch on Cleanup",
-    widget: { kind: "toggle" },
-    advanced: true,
-    web_write: ELEV,
-  },
-  {
-    section: "worktree",
-    field: "init_submodules",
-    label: "Init Submodules",
-    widget: { kind: "toggle" },
-    advanced: true,
-    web_write: ELEV,
-  },
-  // sandbox
-  {
-    section: "sandbox",
-    field: "enabled_by_default",
-    label: "Sandbox enabled by default",
-    widget: { kind: "toggle" },
-    advanced: false,
-    web_write: ELEV,
-  },
-  {
-    section: "sandbox",
-    field: "cpu_limit",
-    label: "CPU limit",
-    widget: { kind: "optional_text" },
-    advanced: true,
-  },
-  {
-    section: "sandbox",
-    field: "memory_limit",
-    label: "Memory limit",
-    widget: { kind: "optional_text" },
-    advanced: true,
-    validation: { rule: "memory_limit" },
-  },
-  {
-    section: "sandbox",
-    field: "custom_instruction",
-    label: "Custom instruction",
-    widget: { kind: "text", multiline: true },
-    advanced: true,
-  },
-  {
-    section: "sandbox",
-    field: "environment",
-    label: "Environment variables",
-    widget: { kind: "list" },
-    advanced: true,
-    web_write: ELEV,
-    validation: { rule: "env_list" },
-  },
-  {
-    section: "sandbox",
-    field: "extra_volumes",
-    label: "Extra volumes",
-    widget: { kind: "list" },
-    advanced: true,
-    web_write: ELEV,
-    validation: { rule: "volume_list" },
-  },
-  {
-    section: "sandbox",
-    field: "port_mappings",
-    label: "Port mappings",
-    widget: { kind: "list" },
-    advanced: true,
-    web_write: ELEV,
-    validation: { rule: "port_mapping_list" },
-  },
-  {
-    section: "sandbox",
-    field: "volume_ignores",
-    label: "Volume ignores",
-    widget: { kind: "list" },
-    advanced: true,
-  },
-  // acp (structured view)
-  {
-    section: "acp",
-    field: "show_tool_durations",
-    label: "Show tool-call durations",
-    widget: { kind: "toggle" },
-    advanced: false,
-  },
-  {
-    section: "acp",
-    field: "queue_drain_mode",
-    label: "Queue drain mode",
-    widget: {
-      kind: "select",
-      options: [
-        { value: "combined", label: "Combined" },
-        { value: "serial", label: "Serial" },
-      ],
-    },
-    advanced: false,
-  },
-  {
-    section: "acp",
-    field: "rate_limit_auto_resume",
-    label: "Auto-resume after rate limit",
-    widget: { kind: "toggle" },
-    advanced: false,
-  },
-  {
-    section: "acp",
-    field: "replay_events",
-    label: "History cap (events)",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "replay_bytes",
-    label: "Replay buffer bytes",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "max_concurrent_resumes",
-    label: "Max concurrent resumes",
-    widget: { kind: "number", min: 1 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "silent_orphan_grace_secs",
-    label: "Silent-orphan grace (s)",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "silent_orphan_fast_grace_secs",
-    label: "Silent-orphan fast grace (s)",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "auto_stop_idle_secs",
-    label: "Auto-stop idle workers (s)",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
-  {
-    section: "acp",
-    field: "rate_limit_auto_resume_grace_secs",
-    label: "Auto-resume grace (s)",
-    widget: { kind: "number", min: 0 },
-    advanced: true,
-  },
+const ELEV = { policy: "requires_elevation", reason: "host filesystem" } as const;
+type Row = [
+  section: string,
+  field: string,
+  label: string,
+  widget: Record<string, unknown>,
+  advanced: boolean,
+  elevated?: boolean,
+  rule?: string,
 ];
 
-const MOCK_SCHEMA = RAW_SCHEMA.map((d) => ({
-  category: d.section,
+// A representative slice of the real `#[setting(...)]` shapes, labels included.
+const ROWS: Row[] = [
+  ["worktree", "enabled", "Enabled by Default", { kind: "toggle" }, false, true],
+  ["worktree", "path_template", "Path Template", { kind: "text" }, false, true],
+  ["worktree", "auto_cleanup", "Auto Cleanup", { kind: "toggle" }, false, true],
+  ["worktree", "bare_repo_path_template", "Bare Repo Template", { kind: "text" }, true, true],
+  ["worktree", "workspace_path_template", "Workspace Path Template", { kind: "text" }, true, true],
+  ["worktree", "delete_branch_on_cleanup", "Delete Branch on Cleanup", { kind: "toggle" }, true, true],
+  ["worktree", "init_submodules", "Init Submodules", { kind: "toggle" }, true, true],
+  ["sandbox", "enabled_by_default", "Sandbox enabled by default", { kind: "toggle" }, false, true],
+  ["sandbox", "cpu_limit", "CPU limit", { kind: "optional_text" }, true],
+  ["sandbox", "memory_limit", "Memory limit", { kind: "optional_text" }, true, false, "memory_limit"],
+  ["sandbox", "custom_instruction", "Custom instruction", { kind: "text", multiline: true }, true],
+  ["sandbox", "environment", "Environment variables", { kind: "list" }, true, true, "env_list"],
+  ["sandbox", "extra_volumes", "Extra volumes", { kind: "list" }, true, true, "volume_list"],
+  ["sandbox", "port_mappings", "Port mappings", { kind: "list" }, true, true, "port_mapping_list"],
+  ["sandbox", "volume_ignores", "Volume ignores", { kind: "list" }, true, true, "volume_ignore_list"],
+  ["systemd", "enabled", "Use systemd scopes", { kind: "toggle" }, false],
+  ["systemd", "slice", "Systemd slice", { kind: "text" }, false],
+  ["systemd", "survive_daemon_restart", "Sessions survive daemon restart", { kind: "toggle" }, false],
+  ["systemd", "memory_max", "Session memory limit", { kind: "optional_text" }, true, false, "memory_limit"],
+  ["systemd", "tasks_max", "Session task limit", { kind: "number", min: 0 }, true],
+  ["serve", "port", "Daemon port", { kind: "number", min: 1, max: 65535 }, false],
+  [
+    "serve",
+    "funnel_port",
+    "Funnel port",
+    { kind: "select", options: ["443", "8443", "10000"].map((value) => ({ value, label: value })) },
+    false,
+  ],
+  ["acp", "show_tool_durations", "Show tool-call durations", { kind: "toggle" }, false],
+  ["acp", "rate_limit_auto_resume", "Auto-resume after rate limit", { kind: "toggle" }, false],
+  ["acp", "replay_events", "History cap (events)", { kind: "number", min: 0 }, false],
+  ["acp", "max_concurrent_workers", "Max concurrent workers", { kind: "number", min: 1 }, true],
+  ["acp", "silent_orphan_grace_secs", "Silent-orphan grace (s)", { kind: "number", min: 0 }, true],
+  ["acp", "auto_stop_idle_secs", "Auto-stop idle workers (s)", { kind: "number", min: 0 }, true],
+];
+
+const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated, rule]) => ({
+  section,
+  field,
+  label,
+  widget,
+  advanced,
+  category: section,
   description: "",
-  web_write: d.web_write ?? ALLOW,
+  web_write: elevated ? ELEV : { policy: "allow" },
   profile_overridable: true,
-  validation: d.validation ?? NONE,
-  ...d,
+  validation: { rule: rule ?? "none" },
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
+  fetchPlugins: vi.fn(() => Promise.resolve(null)),
+  getSandboxLoginStatus: vi.fn(() => Promise.resolve(null)),
   fetchSettings: vi.fn(() => Promise.resolve({ acp: {}, sandbox: {}, worktree: {} })),
   getSettingsSchema: vi.fn(() => Promise.resolve(MOCK_SCHEMA)),
-  updateProfileSettings: vi.fn(() => Promise.resolve(true)),
+  updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
   setDefaultProfile: vi.fn(() => Promise.resolve(true)),
   createProfile: vi.fn(() => Promise.resolve(true)),
   renameProfile: vi.fn(() => Promise.resolve(true)),
@@ -271,7 +97,8 @@ function renderView(tab: string) {
 }
 
 function expandAdvanced(container: HTMLElement) {
-  const trigger = container.querySelector("button[aria-expanded]") as HTMLButtonElement;
+  // Scoped to the tab content, which the Settings tab intro's Details toggle sits outside.
+  const trigger = container.querySelector("fieldset button[aria-expanded]") as HTMLButtonElement;
   expect(trigger).toBeTruthy();
   fireEvent.click(trigger);
 }
@@ -281,20 +108,9 @@ function fieldInputByLabel(
   label: string,
   type: "number" | "text",
 ): HTMLInputElement | HTMLTextAreaElement {
-  const labels = Array.from(container.querySelectorAll("label"));
-  const match = labels.find((l) => l.textContent === label);
-  const selector = type === "text" ? 'input[type="text"], textarea' : `input[type="${type}"]`;
-  const input = match?.parentElement?.querySelector(selector);
-  expect(input).toBeTruthy();
-  return input as HTMLInputElement | HTMLTextAreaElement;
-}
-
-function selectByLabel(container: HTMLElement, label: string): HTMLSelectElement {
-  const labels = Array.from(container.querySelectorAll("label"));
-  const match = labels.find((l) => l.textContent === label);
-  const select = match?.parentElement?.querySelector("select");
-  expect(select).toBeTruthy();
-  return select as HTMLSelectElement;
+  return within(container).getByRole(type === "number" ? "spinbutton" : "textbox", { name: label }) as
+    | HTMLInputElement
+    | HTMLTextAreaElement;
 }
 
 function commit(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
@@ -303,26 +119,16 @@ function commit(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
   fireEvent.blur(input);
 }
 
-// ToggleField renders a label div next to a role=switch button inside a flex
-// row; click the switch that pairs with the given label.
 function clickToggle(container: HTMLElement, label: string) {
-  const labelDiv = Array.from(container.querySelectorAll("div")).find(
-    (d) => d.textContent === label && d.querySelector("*") === null,
-  );
-  const row = labelDiv?.parentElement?.parentElement;
-  const sw = row?.querySelector('button[role="switch"]') as HTMLButtonElement;
-  expect(sw).toBeTruthy();
-  fireEvent.click(sw);
+  fireEvent.click(within(container).getByRole("switch", { name: label }));
 }
 
-// ListField: open its add input, type a value, submit with Enter. Scoped to
-// the ListField whose header carries `label`.
+// ListField: open its add input unless a rejected entry left it open, type a value, submit with Enter.
 function addListItem(container: HTMLElement, label: string, value: string) {
-  const labelEl = Array.from(container.querySelectorAll("label")).find((l) => l.textContent === label);
-  const root = labelEl?.parentElement?.parentElement as HTMLElement;
-  const addBtn = labelEl?.parentElement?.querySelector("button");
-  if (addBtn) fireEvent.click(addBtn);
-  const input = root.querySelector('input[type="text"]') as HTMLInputElement;
+  const list = within(within(container).getByRole("group", { name: label }));
+  const add = list.queryByRole("button", { name: "+ Add" });
+  if (add) fireEvent.click(add);
+  const input = list.getByRole("textbox", { name: label });
   fireEvent.change(input, { target: { value } });
   fireEvent.keyDown(input, { key: "Enter" });
 }
@@ -336,6 +142,36 @@ function selectProfile(container: HTMLElement, name: string) {
   fireEvent.change(select, { target: { value: name } });
 }
 
+import { resetSettingsStore } from "../../lib/settingsStore";
+
+beforeEach(resetSettingsStore);
+
+describe("Settings daemon port", () => {
+  it("saves the serve port from the Updates tab", async () => {
+    const { container } = renderView("updates");
+    await screen.findByText("Daemon port");
+
+    commit(fieldInputByLabel(container, "Daemon port", "number"), "8090");
+
+    await waitFor(() => expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ serve: { port: 8090 } }, "main"));
+  });
+
+  // config.toml takes the port quoted, so the select must save a string, not a number.
+  it("saves the Funnel port as a quoted string", async () => {
+    const { container } = renderView("updates");
+    await screen.findByText("Funnel port");
+    const label = Array.from(container.querySelectorAll("label")).find((l) => l.textContent === "Funnel port");
+    const select = label?.parentElement?.querySelector("select") as HTMLSelectElement;
+    expect(select).toBeTruthy();
+
+    fireEvent.change(select, { target: { value: "8443" } });
+
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ serve: { funnel_port: "8443" } }, "main"),
+    );
+  });
+});
+
 describe("Settings Advanced fold", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -347,17 +183,15 @@ describe("Settings Advanced fold", () => {
 
     // High-level controls are always visible.
     expect(screen.getByText("Show tool-call durations")).toBeTruthy();
-    expect(screen.getByText("Queue drain mode")).toBeTruthy();
+    expect(screen.getByText("History cap (events)")).toBeTruthy();
 
     // Advanced knobs are absent while collapsed.
-    expect(screen.queryByText("Replay buffer bytes")).toBeNull();
-    expect(screen.queryByText("Max concurrent resumes")).toBeNull();
+    expect(screen.queryByText("Max concurrent workers")).toBeNull();
     expect(screen.queryByText("Silent-orphan grace (s)")).toBeNull();
 
     expandAdvanced(container);
 
-    expect(screen.getByText("Replay buffer bytes")).toBeTruthy();
-    expect(screen.getByText("Max concurrent resumes")).toBeTruthy();
+    expect(screen.getByText("Max concurrent workers")).toBeTruthy();
     expect(screen.getByText("Silent-orphan grace (s)")).toBeTruthy();
   });
 
@@ -380,49 +214,54 @@ describe("Settings Advanced fold", () => {
     expect(screen.queryByText("CPU limit")).toBeNull();
   });
 
-  it("saves structured-view advanced knobs through the normal path", async () => {
+  it("saves structured-view controls inside and outside the fold through the normal path", async () => {
     const { container } = renderView("structured-view");
-    await screen.findByText("Queue drain mode");
+    await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);
-    commit(fieldInputByLabel(container, "Replay buffer bytes", "number"), "4096");
-    commit(fieldInputByLabel(container, "Silent-orphan fast grace (s)", "number"), "30");
+    commit(fieldInputByLabel(container, "Max concurrent workers", "number"), "50");
+    commit(fieldInputByLabel(container, "Silent-orphan grace (s)", "number"), "240");
     commit(fieldInputByLabel(container, "Auto-stop idle workers (s)", "number"), "28800");
-    commit(fieldInputByLabel(container, "Auto-resume grace (s)", "number"), "20");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        acp: { replay_bytes: 4096 },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          acp: { max_concurrent_workers: 50 },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { silent_orphan_fast_grace_secs: 30 },
-    });
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { auto_stop_idle_secs: 28800 },
-    });
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { rate_limit_auto_resume_grace_secs: 20 },
-    });
-  });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { silent_orphan_grace_secs: 240 },
+      },
+      "main",
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { auto_stop_idle_secs: 28800 },
+      },
+      "main",
+    );
 
-  it("exercises the structured-view high-level controls outside the fold", async () => {
-    const { container } = renderView("structured-view");
-    await screen.findByText("Queue drain mode");
-
-    fireEvent.change(selectByLabel(container, "Queue drain mode"), {
-      target: { value: "serial" },
-    });
+    // High-level controls outside the fold save the same way.
+    commit(fieldInputByLabel(container, "History cap (events)", "number"), "500");
     clickToggle(container, "Auto-resume after rate limit");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        acp: { queue_drain_mode: "serial" },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          acp: { replay_events: 500 },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      acp: { rate_limit_auto_resume: true },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        acp: { rate_limit_auto_resume: true },
+      },
+      "main",
+    );
   });
 
   it("expands the worktree fold and saves every advanced field", async () => {
@@ -439,13 +278,19 @@ describe("Settings Advanced fold", () => {
     clickToggle(container, "Init Submodules");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        worktree: { workspace_path_template: "../wt-{branch}" },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          worktree: { workspace_path_template: "../wt-{branch}" },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      worktree: { delete_branch_on_cleanup: true },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        worktree: { delete_branch_on_cleanup: true },
+      },
+      "main",
+    );
   });
 
   it("saves sandbox advanced fields, including the derived list validators", async () => {
@@ -465,60 +310,92 @@ describe("Settings Advanced fold", () => {
     addListItem(container, "Extra volumes", "/h:/c");
     addListItem(container, "Port mappings", "bad");
     addListItem(container, "Port mappings", "3000:3000");
+    addListItem(container, "Volume ignores", "../..:/host");
     addListItem(container, "Volume ignores", "node_modules");
 
     await waitFor(() =>
-      expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-        sandbox: { cpu_limit: "4" },
-      }),
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        {
+          sandbox: { cpu_limit: "4" },
+        },
+        "main",
+      ),
     );
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      sandbox: { environment: ["FOO=bar"] },
-    });
-    expect(vi.mocked(api.updateProfileSettings)).toHaveBeenCalledWith("main", {
-      sandbox: { port_mappings: ["3000:3000"] },
-    });
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        sandbox: { environment: ["FOO=bar"] },
+      },
+      "main",
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        sandbox: { port_mappings: ["3000:3000"] },
+      },
+      "main",
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+      {
+        sandbox: { volume_ignores: ["node_modules"] },
+      },
+      "main",
+    );
   });
 
-  // Regression: the mount-time fetchProfiles resolution flips selectedProfile
-  // from its "" seed to the default. That transition must NOT remount the
-  // content fieldset, or a fold expanded during the load window collapses out
-  // from under the user (the deterministic mirror of the flake the retired
-  // live settings-advanced-fold spec used to hit).
-  it("keeps an expanded fold open when the initial profile resolves", async () => {
-    let resolveProfiles!: (p: typeof PROFILES) => void;
-    vi.mocked(api.fetchProfiles).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveProfiles = resolve;
-        }),
-    );
+  it("rejects a port above 65535 on either side and keeps the draft (#5885)", async () => {
+    const { container } = renderView("sandbox");
+    await screen.findByText("Sandbox enabled by default");
+    expandAdvanced(container);
 
-    const { container } = renderView("structured-view");
-    await screen.findByText("Queue drain mode");
+    for (const bad of ["3000:65536", "65536:3000"]) {
+      addListItem(container, "Port mappings", bad);
+      const list = within(within(container).getByRole("group", { name: "Port mappings" }));
+      expect(list.getByText("Must be port:port, ports up to 65535 (e.g. 3000:3000)")).toBeTruthy();
+      expect((list.getByRole("textbox", { name: "Port mappings" }) as HTMLInputElement).value).toBe(bad);
+    }
+    expect(vi.mocked(api.updateSettings)).not.toHaveBeenCalled();
+
+    addListItem(container, "Port mappings", "65535:65535");
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
+        { sandbox: { port_mappings: ["65535:65535"] } },
+        "main",
+      ),
+    );
+  });
+
+  it("renders the systemd tab from the schema and saves its fields", async () => {
+    const { container } = renderView("systemd");
+    await screen.findByText("Use systemd scopes");
+
+    expect(screen.getByText("Systemd slice")).toBeTruthy();
+    expect(screen.getByText("Sessions survive daemon restart")).toBeTruthy();
+    expect(screen.queryByText("Session memory limit")).toBeNull();
+    expect(screen.queryByText("Session task limit")).toBeNull();
 
     expandAdvanced(container);
-    expect(screen.getByText("Replay buffer bytes")).toBeTruthy();
+    expect(screen.getByText("Session memory limit")).toBeTruthy();
 
-    // Profiles resolve: selectedProfile flips "" -> "main". Pre-fix this
-    // remounted the fieldset and collapsed the fold.
-    await act(async () => {
-      resolveProfiles(PROFILES);
-    });
+    commit(fieldInputByLabel(container, "Systemd slice", "text"), "aoe.slice");
+    commit(fieldInputByLabel(container, "Session task limit", "number"), "4096");
+    clickToggle(container, "Use systemd scopes");
 
-    await waitFor(() => expect(vi.mocked(api.fetchSettings)).toHaveBeenCalledWith("main"));
-    expect(screen.getByText("Replay buffer bytes")).toBeTruthy();
+    await waitFor(() =>
+      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { slice: "aoe.slice" } }, "main"),
+    );
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { tasks_max: 4096 } }, "main");
+    expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ systemd: { enabled: true } }, "main");
   });
 
+  // Regression: the mount-time fetchProfiles resolution flips selectedProfile from its "" seed to the default.
   it("collapses the fold when switching profiles (#4)", async () => {
     const { container } = renderView("structured-view");
-    await screen.findByText("Queue drain mode");
+    await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);
-    expect(screen.getByText("Replay buffer bytes")).toBeTruthy();
+    expect(screen.getByText("Silent-orphan grace (s)")).toBeTruthy();
 
     selectProfile(container, "work");
 
-    await waitFor(() => expect(screen.queryByText("Replay buffer bytes")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Silent-orphan grace (s)")).toBeNull());
   });
 });

@@ -1,12 +1,4 @@
-/**
- * Tracks whether the backend server is reachable. When the connection is known
- * to be down, the fetch interceptor suppresses per-request "network error"
- * toasts so the user sees one clear disconnect banner instead of a toast flood.
- *
- * The session poller (`useSessions`) is the source of truth: it hits
- * `/api/sessions` every 3s and calls `setServerDown(true/false)` based on
- * whether that request succeeds.
- */
+// Whether the backend is reachable, driven by the `/api/sessions` poller; lets the fetch interceptor suppress toast floods.
 
 import { useEffect, useState } from "react";
 
@@ -17,6 +9,20 @@ export function setServerDown(down: boolean): void {
   if (serverDown === down) return;
   serverDown = down;
   for (const fn of listeners) fn(down);
+  if (!down) noteDaemonChanged();
+}
+
+const changeListeners = new Set<() => void>();
+
+/** The Daemon may have changed under the page: it reconnected, or a read reached a new Daemon epoch. A restart
+ *  between two polls shows only as the epoch, so callers that re-read server settings listen here. */
+export function onDaemonChanged(fn: () => void): () => void {
+  changeListeners.add(fn);
+  return () => changeListeners.delete(fn);
+}
+
+export function noteDaemonChanged(): void {
+  for (const fn of changeListeners) fn();
 }
 
 export function isServerDown(): boolean {
@@ -28,37 +34,11 @@ export function onServerDownChange(fn: (down: boolean) => void): () => void {
   return () => listeners.delete(fn);
 }
 
-/**
- * React hook: returns whether the backend is currently unreachable.
- * Subscribe to changes so any component can disable controls that
- * depend on the API (new session, settings toggles, wizards, etc.)
- * without prop-drilling an `isOffline` flag from App.tsx.
- */
+/** Lets controls that need the API disable themselves without prop drilling. */
 export function useServerDown(): boolean {
   const [down, setDown] = useState<boolean>(serverDown);
   useEffect(() => onServerDownChange(setDown), []);
   return down;
 }
 
-/** Tooltip text to surface on a control disabled because the server is down. */
 export const OFFLINE_TITLE = "Disconnected — reconnect to use";
-
-/**
- * Convenience: returns the props an interactive control needs to
- * surface the offline state — `disabled` plus a swapped tooltip.
- * Used by buttons (`<button {...offline} title={offline.title ?? "..."} />`)
- * and tooltipped wrappers so each call site doesn't re-implement the
- * "is offline ? swap title : default title" pattern.
- */
-export function useOfflineDisabled(activeTitle?: string): {
-  offline: boolean;
-  disabled: boolean;
-  title: string | undefined;
-} {
-  const offline = useServerDown();
-  return {
-    offline,
-    disabled: offline,
-    title: offline ? OFFLINE_TITLE : activeTitle,
-  };
-}

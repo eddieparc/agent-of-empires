@@ -1,72 +1,78 @@
 //! Group tree management
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use crate::time::Timestamp;
+pub use aoe_daemon_client::Group;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use super::config::SortOrder;
 use super::Instance;
 
-/// Sentinel path used by the synthetic "Archived" sidebar section. Not a
-/// real GroupTree entry; lives only in the flattened `Item` list to give
-/// archived sessions a stable bottom-of-sidebar home across every sort
-/// mode. Code that walks `flat_items` and dispatches on `Item::Group.path`
-/// must skip this path before invoking GroupTree-mutating ops (rename,
-/// delete, archive, etc.) since no matching group exists.
+/// Sentinel path used by the synthetic "Archived" sidebar section.
 pub const ARCHIVED_SECTION_PATH: &str = "__aoe_archived_section__";
 pub const ARCHIVED_SECTION_NAME: &str = "Archived";
+
+/// Synthetic group path for the Trash shelf, sibling of the Archived section.
+pub const TRASH_SECTION_PATH: &str = "__aoe_trash_section__";
+pub const TRASH_SECTION_NAME: &str = "Trash";
+
+/// Synthetic group identity for the scratch bucket in project mode.
+pub const SCRATCH_GROUP_PATH: &str = "__aoe_scratch_group__";
+/// Capitalized so the bucket reads as a system group rather than a repo basename, matching the web
+/// sidebar's `Scratch` label.
+pub const SCRATCH_GROUP_NAME: &str = "Scratch";
 
 #[inline]
 pub fn is_archived_section_path(path: &str) -> bool {
     path == ARCHIVED_SECTION_PATH
 }
 
-/// True for both the top-level Archived section sentinel and any synthetic
-/// child header pushed under it (e.g. project sub-folders nested inside
-/// Archived in Project grouping mode). Use this in places that disarm
-/// keybinds or skip palette entries for anything that lives inside the
-/// shelf; reserve `is_archived_section_path` for the exact-match cases
-/// (collapse-toggle routing, count assertions in tests).
+#[inline]
+pub fn is_trash_section_path(path: &str) -> bool {
+    path == TRASH_SECTION_PATH
+}
+
+/// Exact match for the synthetic scratch bucket's sentinel identity path.
+#[inline]
+fn is_scratch_group_path(path: &str) -> bool {
+    path == SCRATCH_GROUP_PATH
+}
+
+/// True for the Trash section sentinel or anything nested under it. Mirrors
+/// [`is_within_archived_section`] for the trash shelf.
+#[inline]
+pub fn is_within_trash_section(path: &str) -> bool {
+    path == TRASH_SECTION_PATH || path.starts_with(&format!("{}/", TRASH_SECTION_PATH))
+}
+
+/// True for both the top-level Archived section sentinel and any synthetic child header pushed
+/// under it (e.g. project sub-folders nested inside Archived in Project grouping mode).
 #[inline]
 pub fn is_within_archived_section(path: &str) -> bool {
     path == ARCHIVED_SECTION_PATH || path.starts_with(&format!("{}/", ARCHIVED_SECTION_PATH))
 }
 
-/// Build the synthetic sub-path for a per-project header rendered inside
-/// the Archived section. Kept in one place so the path format stays in
-/// sync between the appender (groups.rs) and the collapse-state map
-/// (HomeView::project_group_collapsed).
+/// Build the synthetic sub-path for a per-project header rendered inside the Archived section.
 #[inline]
 pub fn archived_project_sub_path(project_name: &str) -> String {
     format!("{}/{}", ARCHIVED_SECTION_PATH, project_name)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Group {
-    pub name: String,
-    pub path: String,
-    #[serde(default)]
-    pub collapsed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived_at: Option<DateTime<Utc>>,
-    #[serde(skip)]
-    pub children: Vec<Group>,
+/// True for any project-mode header that is synthetic rather than a real, pinnable repo: the
+/// Archived/Trash shelves (and anything nested under them) and the scratch bucket.
+#[inline]
+pub fn is_synthetic_project_header(path: &str) -> bool {
+    is_within_archived_section(path) || is_within_trash_section(path) || is_scratch_group_path(path)
 }
 
-impl Group {
-    pub fn new(name: &str, path: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            path: path.to_string(),
-            collapsed: false,
-            archived_at: None,
-            children: Vec::new(),
-        }
-    }
-
-    pub fn is_archived(&self) -> bool {
-        self.archived_at.is_some()
+/// Map a project-mode group identity key to its human display label, for the sites that render a
+/// raw `group_path` to the user.
+#[inline]
+pub fn project_group_display_name(key: &str) -> &str {
+    if is_scratch_group_path(key) {
+        SCRATCH_GROUP_NAME
+    } else {
+        key
     }
 }
 
@@ -80,6 +86,18 @@ pub struct GroupTree {
 
 impl GroupTree {
     pub fn new_with_groups(instances: &[Instance], existing_groups: &[Group]) -> Self {
+        Self::new_with_group_paths(
+            instances
+                .iter()
+                .map(|instance| instance.group_path.as_str()),
+            existing_groups,
+        )
+    }
+
+    pub(crate) fn new_with_group_paths<'a>(
+        paths: impl IntoIterator<Item = &'a str>,
+        existing_groups: &[Group],
+    ) -> Self {
         let mut tree = Self {
             roots: Vec::new(),
             groups_by_path: HashMap::new(),
@@ -93,10 +111,9 @@ impl GroupTree {
             tree.insertion_order.push(group.path.clone());
         }
 
-        // Ensure all instance groups exist
-        for inst in instances {
-            if !inst.group_path.is_empty() {
-                tree.ensure_group_exists(&inst.group_path);
+        for path in paths {
+            if !path.is_empty() {
+                tree.ensure_group_exists(path);
             }
         }
 
@@ -179,6 +196,18 @@ impl GroupTree {
         parent.children = children;
     }
 
+    /// Add `groups` after every existing one, keeping their display names; existing paths are skipped.
+    pub fn append_groups(&mut self, groups: impl IntoIterator<Item = Group>) {
+        for group in groups {
+            if self.groups_by_path.contains_key(&group.path) {
+                continue;
+            }
+            self.insertion_order.push(group.path.clone());
+            self.groups_by_path.insert(group.path.clone(), group);
+        }
+        self.rebuild_tree();
+    }
+
     pub fn create_group(&mut self, path: &str) {
         self.ensure_group_exists(path);
         self.rebuild_tree();
@@ -204,6 +233,66 @@ impl GroupTree {
 
     pub fn group_exists(&self, path: &str) -> bool {
         self.groups_by_path.contains_key(path)
+    }
+
+    /// Move `path` one slot toward the start (`delta < 0`) or end (`delta > 0`) among the
+    /// groups sharing its parent, which is the order `get_all_groups` and therefore
+    /// `groups.json` preserve. With `shown`, only the siblings it names count, so hidden
+    /// ones keep their slots. Returns false when it is already at that end, or unknown.
+    pub fn move_group(&mut self, path: &str, delta: isize, shown: Option<&[String]>) -> bool {
+        let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string());
+        let Some(anchor_parent) = self.groups_by_path.get(path).map(|_| parent(path)) else {
+            return false;
+        };
+        let siblings: Vec<usize> = self
+            .insertion_order
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                parent(p) == anchor_parent
+                    && (*p == path || shown.is_none_or(|shown| shown.contains(p)))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(at) = siblings
+            .iter()
+            .position(|idx| self.insertion_order[*idx] == path)
+        else {
+            return false;
+        };
+        let Some(target) = at.checked_add_signed(delta).filter(|t| *t < siblings.len()) else {
+            return false;
+        };
+        self.insertion_order.swap(siblings[at], siblings[target]);
+        self.rebuild_tree();
+        true
+    }
+
+    /// Put `path` and its siblings named in `shown` in that order, each in one of the
+    /// slots they held. Entries that are not siblings are ignored.
+    pub fn arrange_siblings(&mut self, path: &str, shown: &[String]) {
+        let parent = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string());
+        let anchor_parent = parent(path);
+        let mut wanted: Vec<&String> = Vec::new();
+        for entry in shown {
+            if self.groups_by_path.contains_key(entry)
+                && parent(entry) == anchor_parent
+                && !wanted.contains(&entry)
+            {
+                wanted.push(entry);
+            }
+        }
+        let slots: Vec<usize> = self
+            .insertion_order
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| wanted.contains(p))
+            .map(|(idx, _)| idx)
+            .collect();
+        for (slot, entry) in slots.into_iter().zip(wanted) {
+            self.insertion_order[slot] = entry.clone();
+        }
+        self.rebuild_tree();
     }
 
     pub fn get_all_groups(&self) -> Vec<Group> {
@@ -234,11 +323,7 @@ impl GroupTree {
         }
     }
 
-    /// Toggle the archived state on the group itself. Returns the new
-    /// archived state (true = now archived, false = now unarchived), or
-    /// None if the group does not exist. Note: this does NOT cascade to
-    /// child instances; cascading is the caller's responsibility (see
-    /// HomeView::toggle_archive_at_cursor in operations.rs).
+    /// Toggle the archived state on the group itself.
     pub fn toggle_archived(&mut self, path: &str) -> Option<bool> {
         let new_state = {
             let group = self.groups_by_path.get_mut(path)?;
@@ -246,7 +331,7 @@ impl GroupTree {
                 group.archived_at = None;
                 false
             } else {
-                group.archived_at = Some(Utc::now());
+                group.archived_at = Some(Timestamp::now());
                 true
             }
         };
@@ -262,7 +347,11 @@ impl GroupTree {
             match (group.archived_at, archived) {
                 (Some(_), true) | (None, false) => {}
                 _ => {
-                    group.archived_at = if archived { Some(Utc::now()) } else { None };
+                    group.archived_at = if archived {
+                        Some(Timestamp::now())
+                    } else {
+                        None
+                    };
                     changed = true;
                 }
             }
@@ -272,7 +361,7 @@ impl GroupTree {
         }
     }
 
-    pub fn group_archived_at(&self, path: &str) -> Option<DateTime<Utc>> {
+    pub fn group_archived_at(&self, path: &str) -> Option<Timestamp> {
         self.groups_by_path.get(path).and_then(|g| g.archived_at)
     }
 
@@ -341,14 +430,18 @@ pub enum Item {
         session_count: usize,
         /// Which profile this group belongs to (set in all-profiles mode)
         profile: Option<String>,
-        /// When the group was archived (None = active). Used by the row
-        /// renderer to apply italic+dim styling. Sort behavior is handled
-        /// upstream in `attention_group_key` based on member archive state.
-        archived_at: Option<DateTime<Utc>>,
+        /// When the group was archived (None = active).
+        archived_at: Option<Timestamp>,
     },
     Session {
         id: String,
         depth: usize,
+    },
+    /// The Suggested row, just above Archived and Trash: `total` listed suggestions, and
+    /// whether a provider failed to refresh. Its list shows in the preview pane.
+    Suggested {
+        total: usize,
+        failed: bool,
     },
 }
 
@@ -357,341 +450,105 @@ impl Item {
         match self {
             Item::Group { depth, .. } => *depth,
             Item::Session { depth, .. } => *depth,
+            Item::Suggested { .. } => 0,
         }
     }
 }
 
-fn sort_by_name<T, F>(items: &mut [T], sort_order: SortOrder, key: F)
-where
-    F: Fn(&T) -> &str,
-{
-    match sort_order {
-        SortOrder::AZ => items.sort_by_key(|a| key(a).to_lowercase()),
-        SortOrder::ZA => items.sort_by_key(|b| std::cmp::Reverse(key(b).to_lowercase())),
-        SortOrder::Newest | SortOrder::Oldest | SortOrder::LastActivity | SortOrder::Attention => {}
-    }
+/// How the rows under each header are ordered: by `sort`, then with the `pinned`
+/// workspaces lifted. A workspace spans headers, so `pinned` comes from every listed row.
+#[derive(Clone, Copy)]
+struct RowOrder<'a> {
+    sort: SortOrder,
+    pinned: &'a std::collections::HashSet<String>,
 }
 
-/// Sort a slice of session references by `sort_order`.
-fn sort_sessions(sessions: &mut [&Instance], sort_order: SortOrder) {
-    match sort_order {
-        SortOrder::Oldest => sessions.sort_by_key(|i| i.created_at),
+/// Sort a slice of session references by `order.sort`, then lift every row of a pinned
+/// workspace with a stable pass, as the dashboard's `workspaceTriageTier` lifts its
+/// workspace rows. Lifted rows keep the sort's order among themselves.
+fn sort_sessions(sessions: &mut [&Instance], RowOrder { sort, pinned }: RowOrder) {
+    match sort {
+        // Rows never moved sit on top, newest first.
+        SortOrder::Custom => sessions.sort_by_key(|i| i.custom_order_key()),
         SortOrder::Newest => sessions.sort_by_key(|i| Reverse(i.created_at)),
-        SortOrder::LastActivity => sessions.sort_by_key(|i| last_activity_session_key(i)),
-        SortOrder::Attention => sessions.sort_by_key(|i| attention_session_key(i)),
-        SortOrder::AZ | SortOrder::ZA => sort_by_name(sessions, sort_order, |i| &i.title),
+        SortOrder::Name => sessions.sort_by_key(|i| i.title.to_lowercase()),
+    }
+    if !pinned.is_empty() {
+        sessions.sort_by_cached_key(|i| !pinned.contains(&i.workspace_id()));
     }
 }
 
-/// Sort a slice of group references by `sort_order`, using `instances` for
-/// timestamp-based orderings. The `archived` closure returns the group's
-/// own `archived_at` (only consulted by the Attention sort for empty
-/// archived groups).
-fn sort_groups<T, N, P, A>(
+/// The workspaces among `sessions` that the list lifts: those holding a live pin.
+pub(crate) fn pinned_workspaces<'a>(
+    sessions: impl IntoIterator<Item = &'a Instance>,
+) -> std::collections::HashSet<String> {
+    sessions
+        .into_iter()
+        .filter(|i| is_live_pin(i))
+        .map(Instance::workspace_id)
+        .collect()
+}
+
+/// Sort group references by `sort_order`. Under Custom they keep the order they arrive in.
+/// A pinned row does not lift its header.
+fn sort_groups<T>(
     items: &mut [T],
     sort_order: SortOrder,
-    instances: &[Instance],
-    name: N,
-    path: P,
-    archived: A,
-) where
-    N: Fn(&T) -> &str,
-    P: Fn(&T) -> &str,
-    A: Fn(&T) -> Option<DateTime<Utc>>,
-{
+    name: impl Fn(&T) -> &str,
+    newest: impl Fn(&T) -> Option<Timestamp>,
+) {
     match sort_order {
-        SortOrder::Oldest => {
-            items.sort_by_key(|g| min_created_at_in_group(path(g), instances));
-        }
-        SortOrder::Newest => {
-            items.sort_by_key(|g| Reverse(max_created_at_in_group(path(g), instances)));
-        }
-        SortOrder::LastActivity => {
-            items.sort_by_key(|g| last_activity_group_key(path(g), instances));
-        }
-        SortOrder::Attention => {
-            items.sort_by_key(|g| attention_group_key(path(g), archived(g), instances));
-        }
-        SortOrder::AZ | SortOrder::ZA => sort_by_name(items, sort_order, name),
+        SortOrder::Custom => {}
+        SortOrder::Newest => items.sort_by_key(|g| Reverse(newest(g))),
+        SortOrder::Name => items.sort_by_key(|g| name(g).to_lowercase()),
     }
 }
 
-/// Get the most recent created_at among all sessions (direct and nested) in a group.
-/// Returns DateTime::MIN_UTC if the group has no sessions.
-fn max_created_at_in_group(path: &str, instances: &[Instance]) -> DateTime<Utc> {
+/// Sessions (direct and nested) that belong to `path` and are not archived.
+fn group_members<'a>(
+    path: &'a str,
+    instances: &'a [Instance],
+) -> impl Iterator<Item = &'a Instance> + 'a {
     let prefix = format!("{}/", path);
-    instances
-        .iter()
-        .filter(|i| (i.group_path == path || i.group_path.starts_with(&prefix)) && !i.is_archived())
-        .map(|i| i.created_at)
-        .max()
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    instances.iter().filter(move |i| {
+        (i.group_path == path || i.group_path.starts_with(&prefix))
+            && !i.is_archived()
+            && !i.is_trashed()
+    })
 }
 
-/// Get the oldest created_at among all sessions (direct and nested) in a group.
-/// Returns DateTime::MAX_UTC if the group has no sessions (so empty groups sink to the bottom).
-fn min_created_at_in_group(path: &str, instances: &[Instance]) -> DateTime<Utc> {
-    let prefix = format!("{}/", path);
-    instances
-        .iter()
-        .filter(|i| (i.group_path == path || i.group_path.starts_with(&prefix)) && !i.is_archived())
-        .map(|i| i.created_at)
-        .min()
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+/// Creation time of the newest session under `path`; an empty group sorts last.
+fn newest_member(path: &str, instances: &[Instance]) -> Option<Timestamp> {
+    group_members(path, instances).map(|i| i.created_at).max()
 }
 
-/// Get the most recent last_accessed_at among all sessions (direct and nested) in a group.
-/// Groups with no sessions (or whose sessions have never reported activity) sort to the bottom
-/// for descending order.
-fn max_last_accessed_in_group(path: &str, instances: &[Instance]) -> Option<DateTime<Utc>> {
-    let prefix = format!("{}/", path);
-    instances
-        .iter()
-        .filter(|i| (i.group_path == path || i.group_path.starts_with(&prefix)) && !i.is_archived())
-        .filter_map(|i| i.last_accessed_at)
-        .max()
+/// A pinned row the list lifts: pinned and in the live list, not archived or trashed.
+pub(crate) fn is_live_pin(inst: &Instance) -> bool {
+    inst.is_pinned() && !inst.is_archived() && !inst.is_trashed()
 }
 
-/// Key used to sort sessions by LastActivity in descending order, pushing
-/// sessions with no recorded activity to the bottom.
-///
-/// Rust's default ordering on `Option` places `None` BEFORE `Some(..)`; we
-/// invert by wrapping in `Reverse` AND bucketing `None` into the "has no
-/// activity" tier via the leading bool.
-fn last_activity_session_key(inst: &Instance) -> (bool, Reverse<Option<DateTime<Utc>>>) {
-    (
-        inst.last_accessed_at.is_none(),
-        Reverse(inst.last_accessed_at),
-    )
-}
-
-/// Key used to sort groups by LastActivity in descending order. Groups with no
-/// activity sort to the bottom.
-fn last_activity_group_key(
-    path: &str,
-    instances: &[Instance],
-) -> (bool, Reverse<Option<DateTime<Utc>>>) {
-    let ts = max_last_accessed_in_group(path, instances);
-    (ts.is_none(), Reverse(ts))
-}
-
-/// Priority tier for the Attention sort. Lower = higher priority = closer to
-/// the top of the list. See `docs/plans/2026-04-21-aoe-attention-sort.md` for
-/// the full rationale on tier choices.
-///
-/// Archived sessions short-circuit to tier 99 so they always sink to the
-/// bottom regardless of their current status. They remain visible (rendered
-/// in italic+dim by the row formatter); only the sort order is suppressed.
-fn attention_tier(inst: &Instance) -> u8 {
-    use crate::session::Status::*;
-    if inst.is_archived() || inst.is_snoozed() || inst.pane_dead_observed {
-        // Tier 99 sinks: archived and snoozed (snoozed = temporary archive,
-        // wakes automatically when timer expires). Both read as "do not
-        // bother me with this row" so they share the bottom tier.
-        return 99;
-    }
-    match inst.status {
-        Waiting => 0,                        // agent paused, needs human input, TOP priority
-        Error => 1,                          // broken, needs attention
-        Idle => 2,                           // turn complete, ready for next prompt
-        Unknown => 3,                        // status undetermined, glance warranted
-        Running => 4,                        // actively working, leave alone
-        Stopped => 5, // dormant, sinks below running so the TUI shows live sessions first
-        Starting | Creating | Deleting => 6, // transient, sink to bottom
-    }
-}
-
-/// Key used to sort sessions by Attention. Primary = urgent-bias (the agent
-/// has flagged the session via `attention-urgent`); secondary = priority tier
-/// ascending; tertiary = favorite within tier; rest = "longest aging first":
-/// within a tier, the session that has been ignored the longest bubbles to
-/// the top. A Waiting session that has been sitting untouched for 2 days
-/// should rank above one that was just bumped a minute ago, because the
-/// stale one is the one most likely to have been forgotten.
-///
-/// Sessions with no `last_accessed_at` (never polled / just created) bucket
-/// into the "no activity" slot AFTER the dated ones, so fresh-but-untouched
-/// rows don't falsely claim the top.
-///
-/// Within tier 99 (archived), preserve the reverse convention; most-recently
-/// archived first, since the archive block is a recency view, not an
-/// attention view. Urgent is suppressed for tier 99 so a sunk row can't
-/// claw back to the top.
-#[allow(clippy::type_complexity)]
-fn attention_session_key(
-    inst: &Instance,
-) -> (
-    bool,
-    u8,
-    bool,
-    bool,
-    std::cmp::Reverse<Option<DateTime<Utc>>>,
-    Option<DateTime<Utc>>,
-) {
-    let tier = attention_tier(inst);
-    // Urgent is the cross-tier promoter: an agent that has flagged itself
-    // urgent rises above all non-urgent rows regardless of status tier.
-    // Encoded `!urgent_bias` since `false` sorts before `true`. Tier 99
-    // suppresses urgent (is_urgent() already short-circuits on archived/
-    // snoozed; the redundant guard here mirrors favorite's pattern).
-    let urgent_bias = tier != 99 && inst.is_urgent();
-    // Favorite pins to the top of its category; tier stays primary so a
-    // fav'd Running never leaps above a plain Waiting. Within a tier,
-    // favorited rows bubble first (encoded `!favorite_bias` since `false`
-    // sorts before `true`). Tier 99 (archive/snooze) opts out: archive()
-    // clears favorited_at via mutex, and a snoozed favorite stays sunk per
-    // design; within the sunk block, recency ordering is the intent.
-    let favorite_bias = tier != 99 && inst.is_favorited();
-    if tier == 99 {
-        // Tier 99 unifies archived, snoozed, pane_dead, and Error rows.
-        // Secondary sort timestamp falls through: archived_at first, then
-        // snoozed_until, then last_accessed_at (the only signal Error /
-        // pane_dead rows have, since they were never explicitly archived).
-        // Reverse() makes most-recent sink-time bubble to the top of the
-        // sunk block, matching "recency view" intent across all four
-        // sub-categories.
-        let ts = inst
-            .archived_at
-            .or(inst.snoozed_until)
-            .or(inst.last_accessed_at);
-        return (
-            !urgent_bias,
-            tier,
-            !favorite_bias,
-            ts.is_none(),
-            Reverse(ts),
-            None,
-        );
-    }
-    // Non-archived: "longest aging" = oldest last_accessed_at first (ASC).
-    // The `Reverse` slot is forced to `Reverse(None)` (= sorts after all
-    // Some() in the Reverse ordering) so it doesn't contribute; the real
-    // tiebreak is the trailing ASC field.
-    (
-        !urgent_bias,
-        tier,
-        !favorite_bias,
-        inst.last_accessed_at.is_none(),
-        Reverse(None),
-        inst.last_accessed_at,
-    )
-}
-
-/// Key used to sort groups by Attention. Uses the highest-priority (lowest
-/// tier) among the group's direct and nested sessions. Empty groups sink.
-///
-/// Within a tier, the group's aging signal = max(member.last_accessed_at),
-/// the MOST RECENT activity across any member. The group whose most-recent
-/// activity is itself oldest = the group nobody has touched in the longest
-/// time = the one most likely forgotten. So this sorts ASC (oldest-first),
-/// mirroring the within-tier rule in `attention_session_key`. Groups with
-/// no timestamped members sink after dated ones.
-///
-/// Archive handling: members already short-circuit to tier 99 if archived
-/// (see `attention_tier`). When all members are archived (or the group is
-/// empty AND the group itself is marked archived), the group sorts at
-/// tier 99 with the latest archived_at timestamp (group's own timestamp
-/// is the fallback for empty groups). The archived block stays a recency
-/// view via `Reverse(ts)`; intentional asymmetry with the non-archived
-/// aging rule, same as the session-level key.
-#[allow(clippy::type_complexity)]
-fn attention_group_key(
-    path: &str,
-    group_archived_at: Option<DateTime<Utc>>,
-    instances: &[Instance],
-) -> (
-    bool,
-    u8,
-    bool,
-    bool,
-    Reverse<Option<DateTime<Utc>>>,
-    Option<DateTime<Utc>>,
-) {
-    let prefix = format!("{}/", path);
-    let members: Vec<&Instance> = instances
-        .iter()
-        .filter(|i| i.group_path == path || i.group_path.starts_with(&prefix))
-        .collect();
-
-    if members.is_empty() {
-        // Empty group: if marked archived, sink to tier 99 with the group's
-        // own archived_at; otherwise leave at u8::MAX (existing behavior).
-        if let Some(ts) = group_archived_at {
-            return (true, 99, true, false, Reverse(Some(ts)), None);
-        }
-        return (true, u8::MAX, true, true, Reverse(None), None);
-    }
-
-    let min_tier = members
-        .iter()
-        .map(|i| attention_tier(i))
-        .min()
-        .unwrap_or(u8::MAX);
-
-    // Group-level urgent bias: any non-sunk member with the urgent flag
-    // promotes the entire group above non-urgent peers across all tiers.
-    // Mirrors the session-level cross-tier behavior so a buried group
-    // containing a live device-code prompt floats up.
-    let urgent_bias = min_tier != 99 && members.iter().any(|i| i.is_urgent());
-
-    // Group-level favorite bias: within its min_tier bucket, a group with
-    // any live favorited member pins above peers. Mirrors the session key's
-    // tier-primary shape so favorite never promotes a group across tiers.
-    let favorite_bias = min_tier != 99
-        && members
-            .iter()
-            .any(|i| !i.is_archived() && !i.is_snoozed() && i.is_favorited());
-
-    if min_tier == 99 {
-        // All members archived: sort archived block by latest archived_at.
-        // Falls back to the group's own archived_at if no member has one
-        // (shouldn't happen given is_archived, but defensive).
-        let max_arch = members.iter().filter_map(|i| i.archived_at).max();
-        let ts = max_arch.or(group_archived_at);
-        return (
-            !urgent_bias,
-            99,
-            !favorite_bias,
-            ts.is_none(),
-            Reverse(ts),
-            None,
-        );
-    }
-
-    // Non-archived: "longest aging" = oldest max(last_accessed_at) first.
-    // The `Reverse` slot is forced to `Reverse(None)` so it doesn't
-    // contribute; the real tiebreak is the trailing ASC field. Shape
-    // mirrors `attention_session_key` so the intent is uniform.
-    let max_last = members.iter().filter_map(|i| i.last_accessed_at).max();
-    (
-        !urgent_bias,
-        min_tier,
-        !favorite_bias,
-        max_last.is_none(),
-        Reverse(None),
-        max_last,
-    )
-}
-
-/// Flatten instances from multiple profiles into a single flat list.
-/// Merges all profiles' sessions and groups at depth 0 (no profile headers).
-/// Uses per-profile GroupTrees so collapsed state is isolated per profile.
+/// Every profile's rows from `instances`, with headers ranked by `ranked`'s members, so a
+/// filter that hides rows leaves the headers in place.
 pub fn flatten_tree_all_profiles(
     instances: &[Instance],
+    ranked: &[Instance],
     group_trees: &std::collections::HashMap<String, GroupTree>,
     sort_order: SortOrder,
 ) -> Vec<Item> {
     let mut items = Vec::new();
 
-    // Archived sessions are excluded from the natural flow. The caller
-    // appends them under the synthetic "Archived" section via
-    // `append_archived_section`.
+    // Archived sessions are excluded from the natural flow.
     let mut ungrouped: Vec<&Instance> = instances
         .iter()
-        .filter(|i| i.group_path.is_empty() && !i.is_archived())
+        .filter(|i| i.group_path.is_empty() && !i.is_archived() && !i.is_trashed())
         .collect();
 
-    sort_sessions(&mut ungrouped, sort_order);
+    let pinned = pinned_workspaces(instances);
+    let order = RowOrder {
+        sort: sort_order,
+        pinned: &pinned,
+    };
+    sort_sessions(&mut ungrouped, order);
 
     for inst in ungrouped {
         items.push(Item::Session {
@@ -701,47 +558,39 @@ pub fn flatten_tree_all_profiles(
     }
 
     // Collect and flatten groups from all profiles at depth 0
-    let mut all_roots: Vec<(&str, &Group, Vec<Instance>)> = Vec::new();
-    for (profile_name, tree) in group_trees {
-        let profile_instances: Vec<Instance> = instances
-            .iter()
-            .filter(|i| i.source_profile == *profile_name)
-            .cloned()
-            .collect();
+    let mut all_roots: Vec<(&str, &Group, Vec<Instance>, Vec<Instance>)> = Vec::new();
+    // Iterating the map directly would order the profile blocks differently on every rebuild
+    // under Custom, which keeps whatever order it is handed.
+    let mut profiles: Vec<(&String, &GroupTree)> = group_trees.iter().collect();
+    profiles.sort_by(|a, b| a.0.cmp(b.0));
+    for (profile_name, tree) in profiles {
+        let of_profile = |pool: &[Instance]| -> Vec<Instance> {
+            pool.iter()
+                .filter(|i| i.source_profile == *profile_name)
+                .cloned()
+                .collect()
+        };
+        let (listed, ranked) = (of_profile(instances), of_profile(ranked));
         for root in tree.get_roots() {
-            all_roots.push((profile_name, root, profile_instances.clone()));
+            all_roots.push((profile_name, root, listed.clone(), ranked.clone()));
         }
     }
 
-    // Sort using the per-profile instances stored in each tuple (element 2),
-    // not the global instances slice, so groups from different profiles with
-    // the same name get sort keys scoped to their own profile's sessions.
-    match sort_order {
-        SortOrder::Oldest => {
-            all_roots.sort_by_key(|(_, g, insts)| min_created_at_in_group(&g.path, insts));
-        }
-        SortOrder::Newest => {
-            all_roots.sort_by_key(|(_, g, insts)| Reverse(max_created_at_in_group(&g.path, insts)));
-        }
-        SortOrder::LastActivity => {
-            all_roots.sort_by_key(|(_, g, insts)| last_activity_group_key(&g.path, insts));
-        }
-        SortOrder::Attention => {
-            all_roots
-                .sort_by_key(|(_, g, insts)| attention_group_key(&g.path, g.archived_at, insts));
-        }
-        SortOrder::AZ | SortOrder::ZA => {
-            sort_by_name(&mut all_roots, sort_order, |(_, g, _)| &*g.name)
-        }
-    }
+    sort_groups(
+        &mut all_roots,
+        sort_order,
+        |(_, g, _, _)| &g.name,
+        |(_, g, _, ranked)| newest_member(&g.path, ranked),
+    );
 
-    for (profile_name, root, profile_instances) in &all_roots {
+    for (profile_name, root, listed, ranked) in &all_roots {
         flatten_group(
             root,
-            profile_instances,
+            listed,
+            ranked,
             &mut items,
             0,
-            sort_order,
+            order,
             Some(profile_name),
         );
     }
@@ -749,44 +598,28 @@ pub fn flatten_tree_all_profiles(
     items
 }
 
-/// Flat session list for the Attention sort: skip group hierarchy entirely.
-/// Attention is a cross-cutting priority view, not a folder tree, so a
-/// Waiting session in group A should sort next to a Waiting session in
-/// group B without a header row breaking the tier ordering. Pre-filter
-/// `instances` by profile/storage at the call site; this function honors
-/// whatever slice it receives.
-pub fn flatten_sessions_by_attention(instances: &[Instance]) -> Vec<Item> {
-    // Archived rows are excluded from the natural attention flow; the
-    // caller appends them under the synthetic "Archived" section via
-    // `append_archived_section`. Snoozed and pane-dead rows still sink to
-    // tier 99 inline because they are transient attention sinks, not
-    // lifecycle terminals.
-    let mut refs: Vec<&Instance> = instances.iter().filter(|i| !i.is_archived()).collect();
-    refs.sort_by_key(|i| attention_session_key(i));
-    refs.into_iter()
-        .map(|inst| Item::Session {
-            id: inst.id.clone(),
-            depth: 0,
-        })
-        .collect()
-}
-
+/// The rows from `instances`, with headers ranked by `ranked`'s members, so a filter that
+/// hides rows leaves the headers in place.
 pub fn flatten_tree(
     group_tree: &GroupTree,
     instances: &[Instance],
+    ranked: &[Instance],
     sort_order: SortOrder,
 ) -> Vec<Item> {
     let mut items = Vec::new();
 
-    // Archived sessions are excluded from the natural flow. The caller
-    // appends them under the synthetic "Archived" section via
-    // `append_archived_section`.
+    // Archived sessions are excluded from the natural flow.
     let mut ungrouped: Vec<&Instance> = instances
         .iter()
-        .filter(|i| i.group_path.is_empty() && !i.is_archived())
+        .filter(|i| i.group_path.is_empty() && !i.is_archived() && !i.is_trashed())
         .collect();
 
-    sort_sessions(&mut ungrouped, sort_order);
+    let pinned = pinned_workspaces(instances);
+    let order = RowOrder {
+        sort: sort_order,
+        pinned: &pinned,
+    };
+    sort_sessions(&mut ungrouped, order);
 
     for inst in ungrouped {
         items.push(Item::Session {
@@ -801,14 +634,12 @@ pub fn flatten_tree(
     sort_groups(
         &mut roots_to_iterate,
         sort_order,
-        instances,
         |g| &g.name,
-        |g| &g.path,
-        |g| g.archived_at,
+        |g| newest_member(&g.path, ranked),
     );
 
     for root in roots_to_iterate {
-        flatten_group(root, instances, &mut items, 0, sort_order, None);
+        flatten_group(root, instances, ranked, &mut items, 0, order, None);
     }
 
     items
@@ -817,9 +648,10 @@ pub fn flatten_tree(
 fn flatten_group(
     group: &Group,
     instances: &[Instance],
+    ranked: &[Instance],
     items: &mut Vec<Item>,
     depth: usize,
-    sort_order: SortOrder,
+    order: RowOrder,
     profile: Option<&str>,
 ) {
     let session_count = count_sessions_in_group(&group.path, instances);
@@ -838,15 +670,13 @@ fn flatten_group(
         return;
     }
 
-    // Archived sessions are pulled out of the natural flow regardless of
-    // their group_path. They reappear under the synthetic "Archived"
-    // section appended by the caller.
+    // Archived sessions are pulled out of the natural flow regardless of their group_path.
     let mut group_sessions: Vec<&Instance> = instances
         .iter()
-        .filter(|i| i.group_path == group.path && !i.is_archived())
+        .filter(|i| i.group_path == group.path && !i.is_archived() && !i.is_trashed())
         .collect();
 
-    sort_sessions(&mut group_sessions, sort_order);
+    sort_sessions(&mut group_sessions, order);
 
     for inst in group_sessions {
         items.push(Item::Session {
@@ -859,95 +689,92 @@ fn flatten_group(
     let mut children_to_iterate: Vec<&Group> = group.children.iter().collect();
     sort_groups(
         &mut children_to_iterate,
-        sort_order,
-        instances,
+        order.sort,
         |g| &g.name,
-        |g| &g.path,
-        |g| g.archived_at,
+        |g| newest_member(&g.path, ranked),
     );
 
     for child in children_to_iterate {
-        flatten_group(child, instances, items, depth + 1, sort_order, profile);
+        flatten_group(child, instances, ranked, items, depth + 1, order, profile);
     }
 }
 
+/// Count of the sessions that render under a group header.
 fn count_sessions_in_group(path: &str, instances: &[Instance]) -> usize {
-    let prefix = format!("{}/", path);
-    instances
-        .iter()
-        .filter(|i| (i.group_path == path || i.group_path.starts_with(&prefix)) && !i.is_archived())
-        .count()
+    group_members(path, instances).count()
 }
 
-/// Append the synthetic "Archived" section to `items`, pinned to the
-/// bottom of the sidebar across every sort mode. The section contains
-/// every session with `is_archived() == true`, ordered by most-recently
-/// archived first (the row a user just shelved is the one they're most
-/// likely to look for). When `collapsed` is true, only the header is
-/// pushed; the header still shows the total count.
-///
-/// No-op when there are no archived sessions, so users who never archive
-/// anything don't see a phantom "Archived (0)" header.
-pub fn append_archived_section(items: &mut Vec<Item>, instances: &[Instance], collapsed: bool) {
-    let mut archived: Vec<&Instance> = instances.iter().filter(|i| i.is_archived()).collect();
-    if archived.is_empty() {
+/// Append the synthetic "Archived" section to `items`, pinned to the bottom of the sidebar across
+/// every sort mode.
+/// Append one flat, reverse-chronological section: its header, then its sessions
+/// unless the header is collapsed.
+fn append_section(
+    items: &mut Vec<Item>,
+    mut members: Vec<&Instance>,
+    path: &str,
+    name: &str,
+    collapsed: bool,
+    stamp: impl Fn(&Instance) -> Option<Timestamp>,
+) {
+    if members.is_empty() {
         return;
     }
-    archived.sort_by_key(|i| Reverse(i.archived_at));
-
+    members.sort_by(|a, b| stamp(b).cmp(&stamp(a)).then_with(|| a.id.cmp(&b.id)));
     items.push(Item::Group {
-        path: ARCHIVED_SECTION_PATH.to_string(),
-        name: ARCHIVED_SECTION_NAME.to_string(),
+        path: path.to_string(),
+        name: name.to_string(),
         depth: 0,
         collapsed,
-        session_count: archived.len(),
+        session_count: members.len(),
         profile: None,
         archived_at: None,
     });
-
     if collapsed {
         return;
     }
-
-    for inst in archived {
-        items.push(Item::Session {
-            id: inst.id.clone(),
-            depth: 1,
-        });
-    }
+    items.extend(members.into_iter().map(|inst| Item::Session {
+        id: inst.id.clone(),
+        depth: 1,
+    }));
 }
 
-/// Project-grouping variant of `append_archived_section`: nests archived
-/// sessions under a sub-header per project. Caller must have already
-/// rewritten `inst.group_path` to the project name (see
-/// `HomeView::build_flat_items_by_project`) so we can read it back here
-/// to bucket each archived row.
-///
-/// Layout:
-/// - Archived (depth 0)
-///   - <project name> (depth 1)
-///     - session row (depth 2)
-///
-/// `section_collapsed` hides everything below the top header; per-project
-/// `sub_collapsed` (read from `project_collapsed` keyed by the synthetic
-/// `archived_project_sub_path`) hides only that sub-folder's session rows.
-/// Sub-headers honor the user's `sort_order`, mirroring how
-/// `flatten_tree` orders active project headers; within a sub-folder,
-/// sessions still surface most-recently-archived first regardless of
-/// sort_order (archived rows are a "park this" affordance and the
-/// archive timestamp is the natural recency signal once the row is sunk).
-///
-/// Returns without pushing anything when no archived sessions exist, so
-/// users who never archive don't see a phantom "Archived" header in the
-/// project-mode view either.
+pub fn append_archived_section(items: &mut Vec<Item>, instances: &[Instance], collapsed: bool) {
+    let archived: Vec<&Instance> = instances
+        .iter()
+        .filter(|i| i.is_archived() && !i.is_trashed())
+        .collect();
+    append_section(
+        items,
+        archived,
+        ARCHIVED_SECTION_PATH,
+        ARCHIVED_SECTION_NAME,
+        collapsed,
+        |i| i.archived_at,
+    );
+}
+
+pub fn append_trash_section(items: &mut Vec<Item>, instances: &[Instance], collapsed: bool) {
+    let trashed: Vec<&Instance> = instances.iter().filter(|i| i.is_trashed()).collect();
+    append_section(
+        items,
+        trashed,
+        TRASH_SECTION_PATH,
+        TRASH_SECTION_NAME,
+        collapsed,
+        |i| i.trashed_at,
+    );
+}
+
 pub fn append_archived_section_by_project(
     items: &mut Vec<Item>,
     instances: &[Instance],
     section_collapsed: bool,
     project_collapsed: &HashMap<String, bool>,
-    sort_order: SortOrder,
 ) {
-    let archived: Vec<&Instance> = instances.iter().filter(|i| i.is_archived()).collect();
+    let archived: Vec<&Instance> = instances
+        .iter()
+        .filter(|i| i.is_archived() && !i.is_trashed())
+        .collect();
     if archived.is_empty() {
         return;
     }
@@ -975,15 +802,19 @@ pub fn append_archived_section_by_project(
     }
 
     let mut buckets: Vec<(String, Vec<&Instance>)> = by_project.into_iter().collect();
-    sort_archived_project_buckets(&mut buckets, sort_order);
+    sort_archived_project_buckets(&mut buckets);
 
     for (project_name, mut sessions) in buckets {
-        sessions.sort_by_key(|i| Reverse(i.archived_at));
+        sessions.sort_by(|a, b| {
+            b.archived_at
+                .cmp(&a.archived_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let sub_path = archived_project_sub_path(&project_name);
         let sub_collapsed = project_collapsed.get(&sub_path).copied().unwrap_or(false);
         items.push(Item::Group {
             path: sub_path,
-            name: project_name,
+            name: project_group_display_name(&project_name).to_string(),
             depth: 1,
             collapsed: sub_collapsed,
             session_count: sessions.len(),
@@ -1002,1237 +833,442 @@ pub fn append_archived_section_by_project(
     }
 }
 
-/// Ordering helper for archived project sub-folders. Mirrors the spirit
-/// of `sort_groups` but operates on a `(project_name, sessions)` pair
-/// since the archive sub-folders are synthetic and not in any
-/// `GroupTree`. AZ/ZA sort by project name; recency sorts (Newest,
-/// LastActivity) use the max `archived_at` within the group; Oldest
-/// uses the min `archived_at` ascending. Attention falls back to
-/// most-recently-archived because archived rows are all tier 99 in the
-/// attention bucket and the tier offers no discriminator inside the shelf.
-fn sort_archived_project_buckets(buckets: &mut [(String, Vec<&Instance>)], sort_order: SortOrder) {
-    match sort_order {
-        SortOrder::AZ => buckets.sort_by_key(|b| b.0.to_lowercase()),
-        SortOrder::ZA => buckets.sort_by_key(|b| Reverse(b.0.to_lowercase())),
-        SortOrder::Oldest => {
-            buckets.sort_by_key(|(_, sessions)| {
-                sessions
-                    .iter()
-                    .filter_map(|i| i.archived_at)
-                    .min()
-                    .unwrap_or(DateTime::<Utc>::MAX_UTC)
-            });
-        }
-        SortOrder::Newest | SortOrder::Attention => {
-            buckets.sort_by_key(|(_, sessions)| {
-                Reverse(
-                    sessions
-                        .iter()
-                        .filter_map(|i| i.archived_at)
-                        .max()
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC),
-                )
-            });
-        }
-        SortOrder::LastActivity => {
-            buckets.sort_by_key(|(_, sessions)| {
-                Reverse(
-                    sessions
-                        .iter()
-                        .filter_map(|i| i.last_accessed_at)
-                        .max()
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC),
-                )
-            });
-        }
-    }
+/// Archived project sub-folders, most recently archived first under every sort. Ties fall
+/// back to the name, since the buckets arrive in `HashMap` order.
+fn sort_archived_project_buckets(buckets: &mut [(String, Vec<&Instance>)]) {
+    buckets.sort_by_cached_key(|(name, sessions)| {
+        let newest = sessions
+            .iter()
+            .filter_map(|i| i.archived_at)
+            .max()
+            .unwrap_or(Timestamp::MIN);
+        (Reverse(newest), name.clone())
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::Duration;
+
+    fn inst(title: &str, group: &str) -> Instance {
+        let mut inst = Instance::new(title, &format!("/tmp/{title}"));
+        inst.group_path = group.to_string();
+        inst
+    }
+
+    fn group_names(items: &[Item]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Group { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn session_titles<'a>(items: &[Item], instances: &'a [Instance]) -> Vec<&'a str> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Session { id, .. } => instances
+                    .iter()
+                    .find(|inst| &inst.id == id)
+                    .map(|inst| inst.title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn group_item<'a>(items: &'a [Item], wanted: &str) -> &'a Item {
+        items
+            .iter()
+            .find(|i| matches!(i, Item::Group { path, .. } if path == wanted))
+            .unwrap_or_else(|| panic!("group {wanted} missing"))
+    }
+
+    fn titles<'a>(sessions: &[&'a Instance]) -> Vec<&'a str> {
+        sessions.iter().map(|i| i.title.as_str()).collect()
+    }
 
     #[test]
-    fn test_group_tree_creation() {
-        let mut inst1 = Instance::new("test1", "/tmp/1");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("test2", "/tmp/2");
-        inst2.group_path = "work/frontend".to_string();
-        let mut inst3 = Instance::new("test3", "/tmp/3");
-        inst3.group_path = "personal".to_string();
+    fn archived_buckets_and_rows_with_one_stamp_keep_a_fixed_order() {
+        let stamp = Timestamp::now();
+        let archived = |title: &str, repo: &str| {
+            let mut i = inst(title, repo);
+            i.archived_at = Some(stamp);
+            i
+        };
+        let mut instances = vec![
+            archived("c1", "gamma"),
+            archived("a1", "alpha"),
+            archived("b1", "beta"),
+            archived("b2", "beta"),
+        ];
+        let mut want = None;
+        for _ in 0..2 {
+            let mut items = Vec::new();
+            append_archived_section_by_project(&mut items, &instances, false, &HashMap::new());
+            assert_eq!(group_names(&items)[1..], ["alpha", "beta", "gamma"]);
+            let rows = session_titles(&items, &instances)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            assert_eq!(*want.get_or_insert_with(|| rows.clone()), rows);
+            instances.reverse();
+        }
+    }
 
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
+    /// Under `SortOrder::Custom` a session's stored `sort_index` is the order, and sessions never
+    /// moved sit above every placed one, newest first.
+    #[test]
+    fn custom_sort_puts_unplaced_first_then_sort_index() {
+        let now = Timestamp::now();
+        let mut placed_second = inst("b", "work");
+        placed_second.sort_index = Some(1);
+        let mut placed_first = inst("a", "work");
+        placed_first.sort_index = Some(0);
+        placed_first.created_at = now;
+        let mut unplaced_old = inst("old", "work");
+        unplaced_old.created_at = now - Duration::days(2);
+        let mut unplaced_new = inst("new", "work");
+        unplaced_new.created_at = now - Duration::days(1);
+        let instances = [placed_second, unplaced_old, placed_first, unplaced_new];
 
-        assert!(tree.group_exists("work"));
-        assert!(tree.group_exists("work/frontend"));
-        assert!(tree.group_exists("personal"));
+        let mut refs: Vec<&Instance> = instances.iter().collect();
+        sort_sessions(
+            &mut refs,
+            RowOrder {
+                sort: SortOrder::Custom,
+                pinned: &Default::default(),
+            },
+        );
+
+        assert_eq!(titles(&refs), ["new", "old", "a", "b"]);
+    }
+
+    /// Moving a group swaps it with the sibling on that side and leaves every other group
+    /// where it was; a group already at the end it is moving toward does not move at all.
+    #[test]
+    fn move_group_permutes_siblings_only() {
+        let instances = vec![
+            inst("s1", "alpha"),
+            inst("s2", "beta"),
+            inst("s3", "gamma"),
+            inst("s4", "beta/nested"),
+        ];
+        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        let paths = |t: &GroupTree| -> Vec<String> {
+            t.get_all_groups().into_iter().map(|g| g.path).collect()
+        };
+        assert_eq!(paths(&tree), ["alpha", "beta", "gamma", "beta/nested"]);
+
+        assert!(tree.move_group("gamma", -1, None));
+        assert_eq!(paths(&tree), ["alpha", "gamma", "beta", "beta/nested"]);
+
+        assert!(
+            !tree.move_group("alpha", -1, None),
+            "already first among its siblings"
+        );
+        assert!(
+            !tree.move_group("beta/nested", 1, None),
+            "only child of its parent"
+        );
+        assert!(!tree.move_group("missing", 1, None));
+        assert_eq!(paths(&tree), ["alpha", "gamma", "beta", "beta/nested"]);
+
+        // Only the shown siblings count: alpha passes beta, and the hidden gamma stays.
+        let shown = ["alpha".to_string(), "beta".to_string()];
+        assert!(tree.move_group("alpha", 1, Some(&shown)));
+        assert_eq!(paths(&tree), ["beta", "gamma", "alpha", "beta/nested"]);
+    }
+
+    #[test]
+    fn tree_creation_mutation_and_insertion_order() {
+        let instances = vec![
+            inst("test1", "work"),
+            inst("test2", "work/frontend"),
+            inst("test3", "personal"),
+        ];
+        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        for path in ["work", "work/frontend", "personal"] {
+            assert!(tree.group_exists(path), "{path}");
+        }
         assert!(!tree.group_exists("nonexistent"));
-    }
-
-    #[test]
-    fn test_flatten_tree() {
-        let ungrouped = Instance::new("ungrouped", "/tmp/u");
-        let mut inst1 = Instance::new("test1", "/tmp/1");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("test2", "/tmp/2");
-        inst2.group_path = "work".to_string();
-
-        let instances = vec![ungrouped, inst1, inst2];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-
-        assert!(!items.is_empty());
-
-        // First item should be ungrouped session
-        assert!(matches!(items[0], Item::Session { .. }));
-    }
-
-    #[test]
-    fn test_toggle_collapsed() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let group = tree.groups_by_path.get("work").unwrap();
-        assert!(!group.collapsed);
-
-        tree.toggle_collapsed("work");
-
-        let group = tree.groups_by_path.get("work").unwrap();
-        assert!(group.collapsed);
-
-        tree.toggle_collapsed("work");
-
-        let group = tree.groups_by_path.get("work").unwrap();
-        assert!(!group.collapsed);
-    }
-
-    #[test]
-    fn test_toggle_collapsed_nonexistent_group() {
-        let instances: Vec<Instance> = vec![];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-        tree.toggle_collapsed("nonexistent");
-    }
-
-    #[test]
-    fn test_collapsed_group_hides_sessions_in_flatten() {
-        let mut inst1 = Instance::new("work-session", "/tmp/w");
-        inst1.group_path = "work".to_string();
-        let instances = vec![inst1];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items_expanded = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let session_count_expanded = items_expanded
-            .iter()
-            .filter(|i| matches!(i, Item::Session { .. }))
-            .count();
-        assert_eq!(session_count_expanded, 1);
-
-        tree.toggle_collapsed("work");
-        let items_collapsed = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let session_count_collapsed = items_collapsed
-            .iter()
-            .filter(|i| matches!(i, Item::Session { .. }))
-            .count();
-        assert_eq!(session_count_collapsed, 0);
-    }
-
-    #[test]
-    fn test_collapsed_group_still_shows_in_flatten() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.toggle_collapsed("work");
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-
-        let group_items: Vec<_> = items
-            .iter()
-            .filter(|i| matches!(i, Item::Group { .. }))
-            .collect();
-        assert_eq!(group_items.len(), 1);
-    }
-
-    #[test]
-    fn test_collapsed_state_in_flattened_item() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        if let Some(Item::Group { collapsed, .. }) = items
-            .iter()
-            .find(|i| matches!(i, Item::Group { path, .. } if path == "work"))
-        {
-            assert!(!collapsed);
-        }
-
-        tree.toggle_collapsed("work");
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        if let Some(Item::Group { collapsed, .. }) = items
-            .iter()
-            .find(|i| matches!(i, Item::Group { path, .. } if path == "work"))
-        {
-            assert!(*collapsed);
-        }
-    }
-
-    #[test]
-    fn test_nested_group_collapse_hides_children() {
-        let mut inst1 = Instance::new("parent-session", "/tmp/p");
-        inst1.group_path = "parent".to_string();
-        let mut inst2 = Instance::new("child-session", "/tmp/c");
-        inst2.group_path = "parent/child".to_string();
-        let instances = vec![inst1, inst2];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let group_count = items
-            .iter()
-            .filter(|i| matches!(i, Item::Group { .. }))
-            .count();
-        assert_eq!(group_count, 2);
-
-        tree.toggle_collapsed("parent");
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let group_count_collapsed = items
-            .iter()
-            .filter(|i| matches!(i, Item::Group { .. }))
-            .count();
-        assert_eq!(group_count_collapsed, 1);
-    }
-
-    #[test]
-    fn test_session_count_includes_nested() {
-        let mut inst1 = Instance::new("parent-session", "/tmp/p");
-        inst1.group_path = "parent".to_string();
-        let mut inst2 = Instance::new("child-session", "/tmp/c");
-        inst2.group_path = "parent/child".to_string();
-        let instances = vec![inst1, inst2];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        if let Some(Item::Group { session_count, .. }) = items
-            .iter()
-            .find(|i| matches!(i, Item::Group { path, .. } if path == "parent"))
-        {
-            assert_eq!(*session_count, 2);
-        }
-    }
-
-    #[test]
-    fn test_delete_group() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        assert!(tree.group_exists("work"));
-        tree.delete_group("work");
-        assert!(!tree.group_exists("work"));
-    }
-
-    #[test]
-    fn test_delete_group_removes_children() {
-        let mut inst1 = Instance::new("parent-session", "/tmp/p");
-        inst1.group_path = "parent".to_string();
-        let mut inst2 = Instance::new("child-session", "/tmp/c");
-        inst2.group_path = "parent/child".to_string();
-        let instances = vec![inst1, inst2];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        assert!(tree.group_exists("parent"));
-        assert!(tree.group_exists("parent/child"));
-
-        tree.delete_group("parent");
-
-        assert!(!tree.group_exists("parent"));
-        assert!(!tree.group_exists("parent/child"));
-    }
-
-    #[test]
-    fn test_create_group() {
-        let instances: Vec<Instance> = vec![];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        assert!(!tree.group_exists("new-group"));
-        tree.create_group("new-group");
-        assert!(tree.group_exists("new-group"));
-    }
-
-    #[test]
-    fn test_create_nested_group_creates_parents() {
-        let instances: Vec<Instance> = vec![];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        let roots: Vec<_> = tree.get_roots().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(roots, ["work", "personal"]);
 
         tree.create_group("a/b/c");
-        assert!(tree.group_exists("a"));
-        assert!(tree.group_exists("a/b"));
-        assert!(tree.group_exists("a/b/c"));
+        assert!(tree.group_exists("a") && tree.group_exists("a/b") && tree.group_exists("a/b/c"));
+        tree.delete_group("work");
+        assert!(!tree.group_exists("work") && !tree.group_exists("work/frontend"));
+        tree.toggle_collapsed("nonexistent");
+
+        let names = |tree: &GroupTree| -> Vec<String> {
+            tree.get_all_groups().into_iter().map(|g| g.name).collect()
+        };
+        let instances = vec![inst("a", "alpha"), inst("b", "beta"), inst("g", "gamma")];
+        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        tree.delete_group("beta");
+        tree.create_group("zeta");
+        assert_eq!(names(&tree), ["alpha", "gamma", "zeta"]);
+
+        let existing = [Group::new("gamma", "gamma"), Group::new("alpha", "alpha")];
+        assert_eq!(
+            names(&GroupTree::new_with_groups(&[], &existing)),
+            ["gamma", "alpha"]
+        );
     }
 
     #[test]
-    fn test_item_depth() {
-        let ungrouped = Instance::new("ungrouped", "/tmp/u");
-        let mut inst1 = Instance::new("root-level", "/tmp/r");
-        inst1.group_path = "root".to_string();
-        let mut inst2 = Instance::new("nested", "/tmp/n");
-        inst2.group_path = "root/child".to_string();
-        let instances = vec![ungrouped, inst1, inst2];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
+    fn collapse_hides_descendants_but_not_the_group() {
+        let instances = vec![
+            inst("parent-session", "parent"),
+            inst("child-session", "parent/child"),
+        ];
+        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        let count_sessions = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|i| matches!(i, Item::Session { .. }))
+                .count()
+        };
 
-        for item in &items {
-            match item {
-                Item::Session { id, depth } if !id.is_empty() => {
-                    if *depth == 0 {
-                        continue;
-                    }
-                    assert!(*depth >= 1);
-                }
-                Item::Group { path, depth, .. } => {
-                    if path == "root" {
-                        assert_eq!(*depth, 0);
-                    } else if path == "root/child" {
-                        assert_eq!(*depth, 1);
-                    }
-                }
-                _ => {}
+        let items = flatten_tree(&tree, &instances, &instances, SortOrder::Custom);
+        assert_eq!(group_names(&items), ["parent", "child"]);
+        assert_eq!(count_sessions(&items), 2);
+        let Item::Group {
+            collapsed,
+            session_count,
+            depth,
+            ..
+        } = group_item(&items, "parent")
+        else {
+            unreachable!()
+        };
+        assert_eq!((*collapsed, *session_count, *depth), (false, 2, 0));
+        assert!(matches!(
+            group_item(&items, "parent/child"),
+            Item::Group { depth: 1, .. }
+        ));
+
+        tree.toggle_collapsed("parent");
+        let items = flatten_tree(&tree, &instances, &instances, SortOrder::Custom);
+        assert_eq!(group_names(&items), ["parent"]);
+        assert_eq!(count_sessions(&items), 0);
+        assert!(matches!(
+            group_item(&items, "parent"),
+            Item::Group {
+                collapsed: true,
+                ..
             }
+        ));
+
+        tree.toggle_collapsed("parent");
+        assert!(!tree.groups_by_path["parent"].collapsed);
+    }
+
+    #[test]
+    fn session_count_excludes_trashed_and_restores_on_untrash() {
+        let mut instances = vec![inst("a", "work"), inst("b", "work")];
+        let group_count = |instances: &[Instance]| {
+            let tree = GroupTree::new_with_groups(instances, &[]);
+            let items = flatten_tree(&tree, instances, instances, SortOrder::Custom);
+            match group_item(&items, "work") {
+                Item::Group { session_count, .. } => *session_count,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(group_count(&instances), 2);
+        instances[0].trash();
+        assert_eq!(group_count(&instances), 1);
+        instances[0].untrash();
+        assert_eq!(group_count(&instances), 2);
+    }
+
+    #[test]
+    fn rename_group() {
+        let instances = vec![
+            inst("test1", "work"),
+            inst("test2", "work/frontend"),
+            inst("test3", "existing"),
+        ];
+        let mut tree = GroupTree::new_with_groups(&instances, &[]);
+        tree.rename_group("work", "work");
+        tree.rename_group("work", "");
+        assert!(tree.group_exists("work"), "same or empty target is a no-op");
+
+        tree.rename_group("work", "projects");
+        assert!(!tree.group_exists("work") && !tree.group_exists("work/frontend"));
+        assert!(tree.group_exists("projects/frontend"));
+        assert_eq!(tree.groups_by_path["projects"].name, "projects");
+
+        tree.rename_group("projects", "existing");
+        assert!(!tree.group_exists("projects") && tree.group_exists("existing"));
+    }
+
+    #[test]
+    fn name_sorts_apply_to_groups_and_sessions() {
+        // Each row is a day newer than the one before it.
+        let aged = |rows: &[(&str, &str)]| -> Vec<Instance> {
+            let count = rows.len() as i64;
+            rows.iter()
+                .enumerate()
+                .map(|(at, (title, group))| {
+                    let mut row = inst(title, group);
+                    row.created_at = Timestamp::now() - Duration::days(count - at as i64);
+                    row
+                })
+                .collect()
+        };
+        let groups = aged(&[("z", "zebra"), ("a", "apple"), ("m", "Mango")]);
+        let tree = GroupTree::new_with_groups(&groups, &[]);
+        let nested = aged(&[("p", "parent"), ("z", "parent/zeta"), ("a", "parent/alpha")]);
+        let nested_tree = GroupTree::new_with_groups(&nested, &[]);
+        for (order, want_groups, want_children) in [
+            (
+                SortOrder::Custom,
+                ["zebra", "apple", "Mango"],
+                ["zeta", "alpha"],
+            ),
+            (
+                SortOrder::Name,
+                ["apple", "Mango", "zebra"],
+                ["alpha", "zeta"],
+            ),
+            (
+                SortOrder::Newest,
+                ["Mango", "apple", "zebra"],
+                ["alpha", "zeta"],
+            ),
+        ] {
+            let items = flatten_tree(&tree, &groups, &groups, order);
+            assert_eq!(group_names(&items), want_groups, "{order:?}");
+            let items = flatten_tree(&nested_tree, &nested, &nested, order);
+            assert_eq!(group_names(&items)[1..], want_children, "{order:?}");
+        }
+
+        for group in ["", "work"] {
+            let sessions = vec![
+                inst("Mango", group),
+                inst("Apple", group),
+                inst("Zebra", group),
+            ];
+            let tree = GroupTree::new_with_groups(&sessions, &[]);
+            let items = flatten_tree(&tree, &sessions, &sessions, SortOrder::Name);
+            assert_eq!(
+                session_titles(&items, &sessions),
+                ["Apple", "Mango", "Zebra"],
+                "{group:?}"
+            );
         }
     }
 
+    /// Pinned rows sit at the top of their header under every sort and keep that sort's order
+    /// among themselves; a pin lifts its whole workspace, under every header it spans, and
+    /// headers holding a pinned row are not lifted.
     #[test]
-    fn test_get_roots_returns_only_top_level() {
-        let mut inst1 = Instance::new("test1", "/tmp/1");
-        inst1.group_path = "alpha".to_string();
-        let mut inst2 = Instance::new("test2", "/tmp/2");
-        inst2.group_path = "alpha/nested".to_string();
-        let mut inst3 = Instance::new("test3", "/tmp/3");
-        inst3.group_path = "beta".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let roots = tree.get_roots();
-        assert_eq!(roots.len(), 2);
-
-        let root_names: Vec<_> = roots.iter().map(|g| &g.name).collect();
-        assert!(root_names.contains(&&"alpha".to_string()));
-        assert!(root_names.contains(&&"beta".to_string()));
-    }
-
-    #[test]
-    fn test_delete_group_removes_from_insertion_order() {
-        let mut inst1 = Instance::new("alpha-session", "/tmp/a");
-        inst1.group_path = "alpha".to_string();
-        let mut inst2 = Instance::new("beta-session", "/tmp/b");
-        inst2.group_path = "beta".to_string();
-        let mut inst3 = Instance::new("gamma-session", "/tmp/g");
-        inst3.group_path = "gamma".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let initial_groups_vec = tree.get_all_groups();
-        let initial_groups: Vec<_> = initial_groups_vec.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(initial_groups, vec!["alpha", "beta", "gamma"]);
-
-        tree.delete_group("beta");
-
-        let after_delete_vec = tree.get_all_groups();
-        let after_delete: Vec<_> = after_delete_vec.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(after_delete, vec!["alpha", "gamma"]);
-
-        tree.create_group("zeta");
-
-        let after_create_vec = tree.get_all_groups();
-        let after_create: Vec<_> = after_create_vec.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(after_create, vec!["alpha", "gamma", "zeta"]);
-    }
-
-    #[test]
-    fn test_group_sort_order_in_flatten_tree() {
-        // Groups are created in order: zebra, apple, mango (by instance order)
-        let mut inst1 = Instance::new("z-session", "/tmp/z");
-        inst1.group_path = "zebra".to_string();
-        let mut inst2 = Instance::new("a-session", "/tmp/a");
-        inst2.group_path = "apple".to_string();
-        let mut inst3 = Instance::new("m-session", "/tmp/m");
-        inst3.group_path = "mango".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        // SortOrder::Oldest: groups sorted by oldest session (zebra, apple, mango)
-        let items_oldest = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let group_names_none: Vec<_> = items_oldest
-            .iter()
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(group_names_none, vec!["zebra", "apple", "mango"]);
-
-        // SortOrder::AZ: groups appear alphabetically
-        let items_az = flatten_tree(&tree, &instances, SortOrder::AZ);
-        let group_names_az: Vec<_> = items_az
-            .iter()
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(group_names_az, vec!["apple", "mango", "zebra"]);
-
-        // SortOrder::ZA: groups appear reverse alphabetically
-        let items_za = flatten_tree(&tree, &instances, SortOrder::ZA);
-        let group_names_za: Vec<_> = items_za
-            .iter()
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(group_names_za, vec!["zebra", "mango", "apple"]);
-    }
-
-    #[test]
-    fn test_sort_order_cycle() {
-        assert_eq!(SortOrder::Newest.cycle(), SortOrder::Attention);
-        assert_eq!(SortOrder::Attention.cycle(), SortOrder::LastActivity);
-        assert_eq!(SortOrder::LastActivity.cycle(), SortOrder::Oldest);
-        assert_eq!(SortOrder::Oldest.cycle(), SortOrder::AZ);
-        assert_eq!(SortOrder::AZ.cycle(), SortOrder::ZA);
-        assert_eq!(SortOrder::ZA.cycle(), SortOrder::Newest);
-    }
-
-    #[test]
-    fn test_sort_order_cycle_reverse() {
-        assert_eq!(SortOrder::Newest.cycle_reverse(), SortOrder::ZA);
-        assert_eq!(SortOrder::ZA.cycle_reverse(), SortOrder::AZ);
-        assert_eq!(SortOrder::AZ.cycle_reverse(), SortOrder::Oldest);
-        assert_eq!(SortOrder::Oldest.cycle_reverse(), SortOrder::LastActivity);
-        assert_eq!(
-            SortOrder::LastActivity.cycle_reverse(),
-            SortOrder::Attention
-        );
-        assert_eq!(SortOrder::Attention.cycle_reverse(), SortOrder::Newest);
-    }
-
-    #[test]
-    fn test_sort_last_activity_descending_with_none_last() {
-        use chrono::Duration;
-        let now = Utc::now();
-        let mut inst_recent = Instance::new("recent", "/tmp/r");
-        inst_recent.last_accessed_at = Some(now);
-        let mut inst_older = Instance::new("older", "/tmp/o");
-        inst_older.last_accessed_at = Some(now - Duration::hours(1));
-        let inst_never = Instance::new("never", "/tmp/n");
-        let instances = vec![inst_never, inst_older, inst_recent];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::LastActivity);
-        let titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(titles, vec!["recent", "older", "never"]);
-    }
-
-    #[test]
-    fn test_ungrouped_session_sort_oldest_preserves_insertion_order() {
-        let inst1 = Instance::new("Mango", "/tmp/m");
-        let inst2 = Instance::new("Apple", "/tmp/a");
-        let inst3 = Instance::new("Zebra", "/tmp/z");
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Mango", "Apple", "Zebra"]);
-    }
-
-    #[test]
-    fn test_ungrouped_session_sort_az() {
-        let inst1 = Instance::new("Mango", "/tmp/m");
-        let inst2 = Instance::new("Apple", "/tmp/a");
-        let inst3 = Instance::new("Zebra", "/tmp/z");
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::AZ);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Apple", "Mango", "Zebra"]);
-    }
-
-    #[test]
-    fn test_ungrouped_session_sort_za() {
-        let inst1 = Instance::new("Mango", "/tmp/m");
-        let inst2 = Instance::new("Apple", "/tmp/a");
-        let inst3 = Instance::new("Zebra", "/tmp/z");
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::ZA);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Zebra", "Mango", "Apple"]);
-    }
-
-    #[test]
-    fn test_session_sort_oldest_within_group_preserves_insertion_order() {
-        let mut inst1 = Instance::new("Mango", "/tmp/m");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("Apple", "/tmp/a");
-        inst2.group_path = "work".to_string();
-        let mut inst3 = Instance::new("Zebra", "/tmp/z");
-        inst3.group_path = "work".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Mango", "Apple", "Zebra"]);
-    }
-
-    #[test]
-    fn test_session_sort_az_within_group() {
-        let mut inst1 = Instance::new("Mango", "/tmp/m");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("Apple", "/tmp/a");
-        inst2.group_path = "work".to_string();
-        let mut inst3 = Instance::new("Zebra", "/tmp/z");
-        inst3.group_path = "work".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::AZ);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Apple", "Mango", "Zebra"]);
-    }
-
-    #[test]
-    fn test_session_sort_za_within_group() {
-        let mut inst1 = Instance::new("Mango", "/tmp/m");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("Apple", "/tmp/a");
-        inst2.group_path = "work".to_string();
-        let mut inst3 = Instance::new("Zebra", "/tmp/z");
-        inst3.group_path = "work".to_string();
-        let instances = vec![inst1, inst2, inst3];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::ZA);
-        let session_titles: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Session { id, .. } => instances
-                    .iter()
-                    .find(|inst| &inst.id == id)
-                    .map(|inst| inst.title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(session_titles, vec!["Zebra", "Mango", "Apple"]);
-    }
-
-    #[test]
-    fn test_nested_child_groups_sort_order() {
-        let mut inst_parent = Instance::new("parent-session", "/tmp/parent");
-        inst_parent.group_path = "parent".to_string();
-        let mut inst_zeta = Instance::new("zeta-session", "/tmp/zeta");
-        inst_zeta.group_path = "parent/zeta".to_string();
-        let mut inst_alpha = Instance::new("alpha-session", "/tmp/alpha");
-        inst_alpha.group_path = "parent/alpha".to_string();
-        let instances = vec![inst_parent, inst_zeta, inst_alpha];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items_oldest = flatten_tree(&tree, &instances, SortOrder::Oldest);
-        let child_names_oldest: Vec<_> = items_oldest
-            .iter()
-            .skip(1)
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(child_names_oldest, vec!["zeta", "alpha"]);
-
-        let items_az = flatten_tree(&tree, &instances, SortOrder::AZ);
-        let child_names_az: Vec<_> = items_az
-            .iter()
-            .skip(1)
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(child_names_az, vec!["alpha", "zeta"]);
-
-        let items_za = flatten_tree(&tree, &instances, SortOrder::ZA);
-        let child_names_za: Vec<_> = items_za
-            .iter()
-            .skip(1)
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(child_names_za, vec!["zeta", "alpha"]);
-    }
-
-    #[test]
-    fn test_sort_az_is_case_insensitive() {
-        let mut inst1 = Instance::new("z-session", "/tmp/z");
-        inst1.group_path = "Zebra".to_string();
-        let mut inst2 = Instance::new("a-session", "/tmp/a");
-        inst2.group_path = "apple".to_string();
-        let instances = vec![inst1, inst2];
-        let tree = GroupTree::new_with_groups(&instances, &[]);
-
-        let items = flatten_tree(&tree, &instances, SortOrder::AZ);
-        let group_names: Vec<_> = items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Group { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(group_names, vec!["apple", "Zebra"]);
-    }
-
-    #[test]
-    fn test_existing_groups_vec_order_preserved_on_load() {
-        let gamma_group = Group::new("gamma", "gamma");
-        let alpha_group = Group::new("alpha", "alpha");
-        let existing_groups = vec![gamma_group, alpha_group];
-
-        let instances: Vec<Instance> = vec![];
-        let tree = GroupTree::new_with_groups(&instances, &existing_groups);
-
-        let roots = tree.get_roots();
-        let root_names: Vec<_> = roots.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(root_names, vec!["gamma", "alpha"]);
-
-        let all_groups: Vec<_> = tree
-            .get_all_groups()
-            .into_iter()
-            .map(|g| g.name.as_str().to_string())
-            .collect();
-        assert_eq!(all_groups, vec!["gamma".to_string(), "alpha".to_string()]);
-    }
-
-    #[test]
-    fn test_rename_group_simple() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.rename_group("work", "projects");
-
-        assert!(!tree.group_exists("work"));
-        assert!(tree.group_exists("projects"));
-        assert_eq!(
-            tree.groups_by_path.get("projects").unwrap().name,
-            "projects"
-        );
-    }
-
-    #[test]
-    fn test_rename_group_with_children() {
-        let mut inst1 = Instance::new("test1", "/tmp/1");
-        inst1.group_path = "work".to_string();
-        let mut inst2 = Instance::new("test2", "/tmp/2");
-        inst2.group_path = "work/frontend".to_string();
-        let instances = vec![inst1, inst2];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.rename_group("work", "projects");
-
-        assert!(!tree.group_exists("work"));
-        assert!(!tree.group_exists("work/frontend"));
-        assert!(tree.group_exists("projects"));
-        assert!(tree.group_exists("projects/frontend"));
-    }
-
-    #[test]
-    fn test_rename_group_merge_into_existing() {
-        let mut inst1 = Instance::new("test1", "/tmp/1");
-        inst1.group_path = "old".to_string();
-        let mut inst2 = Instance::new("test2", "/tmp/2");
-        inst2.group_path = "existing".to_string();
-        let instances = vec![inst1, inst2];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.rename_group("old", "existing");
-
-        assert!(!tree.group_exists("old"));
-        assert!(tree.group_exists("existing"));
-    }
-
-    #[test]
-    fn test_rename_group_noop_same_path() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.rename_group("work", "work");
-
-        assert!(tree.group_exists("work"));
-    }
-
-    #[test]
-    fn test_rename_group_noop_empty_target() {
-        let mut inst = Instance::new("test", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        tree.rename_group("work", "");
-
-        assert!(tree.group_exists("work"));
-    }
-
-    // ─── Archive feature tests ───────────────────────────────────────────
-
-    #[test]
-    fn test_attention_tier_archived_returns_99() {
-        let mut waiting = Instance::new("w", "/tmp/w");
-        waiting.status = crate::session::Status::Waiting;
-        assert_eq!(attention_tier(&waiting), 0);
-
-        // Archive a Waiting session; must short-circuit to 99
-        waiting.archive();
-        assert_eq!(attention_tier(&waiting), 99);
-
-        // Same for Error
-        let mut errored = Instance::new("e", "/tmp/e");
-        errored.status = crate::session::Status::Error;
-        assert_eq!(attention_tier(&errored), 1);
-        errored.archive();
-        assert_eq!(attention_tier(&errored), 99);
-
-        // Unarchive restores the original tier
-        errored.unarchive();
-        assert_eq!(attention_tier(&errored), 1);
-    }
-
-    #[test]
-    fn test_attention_sort_within_tier_aging_ascending() {
-        // Longest-aging-first rule: within a single priority tier, the session
-        // whose last_accessed_at is oldest bubbles to the top (the one most
-        // likely to have been forgotten). Untouched (None) rows bucket after
-        // dated ones so a brand-new session doesn't falsely claim top.
-        use chrono::Duration;
-        let now = chrono::Utc::now();
-
-        let mut fresh = Instance::new("fresh", "/tmp/fresh");
-        fresh.status = crate::session::Status::Idle;
-        fresh.last_accessed_at = Some(now - Duration::minutes(5));
-
-        let mut stale = Instance::new("stale", "/tmp/stale");
-        stale.status = crate::session::Status::Idle;
-        stale.last_accessed_at = Some(now - Duration::hours(11));
-
-        let mut middle = Instance::new("middle", "/tmp/middle");
-        middle.status = crate::session::Status::Idle;
-        middle.last_accessed_at = Some(now - Duration::minutes(40));
-
-        let mut untouched = Instance::new("untouched", "/tmp/untouched");
-        untouched.status = crate::session::Status::Idle;
-        untouched.last_accessed_at = None;
-
-        let mut sessions: Vec<&Instance> = vec![&fresh, &middle, &stale, &untouched];
-        sort_sessions(&mut sessions, SortOrder::Attention);
-
-        let titles: Vec<&str> = sessions.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(
-            titles,
-            vec!["stale", "middle", "fresh", "untouched"],
-            "oldest last_accessed_at should sort first within a tier; None last"
-        );
-    }
-
-    #[test]
-    fn test_attention_group_key_within_tier_aging_ascending() {
-        // Same rule at group level: the group whose most-recent member
-        // activity is oldest ranks first. Mirrors the session-level aging
-        // tiebreak so tree view and flat view stay consistent.
-        use chrono::Duration;
-        let now = chrono::Utc::now();
-
-        let mut fresh_member = Instance::new("f", "/tmp/f");
-        fresh_member.group_path = "fresh".to_string();
-        fresh_member.status = crate::session::Status::Idle;
-        fresh_member.last_accessed_at = Some(now - Duration::minutes(5));
-
-        let mut stale_member = Instance::new("s", "/tmp/s");
-        stale_member.group_path = "stale".to_string();
-        stale_member.status = crate::session::Status::Idle;
-        stale_member.last_accessed_at = Some(now - Duration::hours(11));
-
-        let instances = vec![fresh_member, stale_member];
-        let fresh_key = attention_group_key("fresh", None, &instances);
-        let stale_key = attention_group_key("stale", None, &instances);
-
-        assert!(
-            stale_key < fresh_key,
-            "stale group (11h) should sort before fresh group (5m); got stale={:?} fresh={:?}",
-            stale_key,
-            fresh_key
-        );
-    }
-
-    #[test]
-    fn test_attention_sort_archived_sinks_to_bottom() {
-        // Build: 1 Waiting, 1 Error, 1 archived (was Waiting), 1 Idle
-        let mut waiting = Instance::new("w", "/tmp/w");
-        waiting.status = crate::session::Status::Waiting;
-        let mut errored = Instance::new("e", "/tmp/e");
-        errored.status = crate::session::Status::Error;
-        let mut archived_waiting = Instance::new("aw", "/tmp/aw");
-        archived_waiting.status = crate::session::Status::Waiting;
-        archived_waiting.archive();
-        let mut idle = Instance::new("i", "/tmp/i");
-        idle.status = crate::session::Status::Idle;
-
-        let mut sessions: Vec<&Instance> = vec![&waiting, &errored, &archived_waiting, &idle];
-        sort_sessions(&mut sessions, SortOrder::Attention);
-
-        // Order should be: Waiting(0), Error(1), Idle(2), Archived(99)
-        let titles: Vec<&str> = sessions.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, vec!["w", "e", "i", "aw"]);
-    }
-
-    #[test]
-    fn test_group_toggle_archived() {
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.group_path = "work".to_string();
-        let instances = vec![inst];
-        let mut tree = GroupTree::new_with_groups(&instances, &[]);
-
-        // Initial: not archived
-        assert!(tree.group_archived_at("work").is_none());
-
-        // Toggle on
-        let result = tree.toggle_archived("work");
-        assert_eq!(result, Some(true));
-        assert!(tree.group_archived_at("work").is_some());
-
-        // Toggle off
-        let result = tree.toggle_archived("work");
-        assert_eq!(result, Some(false));
-        assert!(tree.group_archived_at("work").is_none());
-
-        // Nonexistent group returns None
-        assert_eq!(tree.toggle_archived("nope"), None);
-    }
-
-    #[test]
-    fn test_attention_group_key_all_members_archived() {
-        let mut a = Instance::new("a", "/tmp/a");
-        a.group_path = "work".to_string();
-        a.status = crate::session::Status::Waiting; // would be tier 0 if not archived
-        a.archive();
-        let mut b = Instance::new("b", "/tmp/b");
-        b.group_path = "work".to_string();
-        b.status = crate::session::Status::Idle;
-        b.archive();
-
-        let instances = vec![a, b];
-        let key = attention_group_key("work", None, &instances);
-        assert_eq!(key.1, 99, "all-archived group should sort to tier 99");
-    }
-
-    #[test]
-    fn test_attention_group_key_one_active_pulls_group_up() {
-        // Mixed group: 1 archived Waiting, 1 active Idle. Group should sort
-        // at tier 2 (Idle); the active member pulls it out of the archive
-        // tier. This is the auto-unarchive contract for cascade.
-        let mut archived_waiting = Instance::new("aw", "/tmp/aw");
-        archived_waiting.group_path = "work".to_string();
-        archived_waiting.status = crate::session::Status::Waiting;
-        archived_waiting.archive();
-        let mut active_idle = Instance::new("ai", "/tmp/ai");
-        active_idle.group_path = "work".to_string();
-        active_idle.status = crate::session::Status::Idle;
-
-        let instances = vec![archived_waiting, active_idle];
-        let key = attention_group_key("work", None, &instances);
-        assert_eq!(
-            key.1, 2,
-            "group with one active Idle session should sort at tier 2"
-        );
-    }
-
-    #[test]
-    fn test_attention_group_key_empty_archived_group() {
-        let now = chrono::Utc::now();
-        let key = attention_group_key("empty", Some(now), &[]);
-        assert_eq!(key.1, 99, "empty archived group sinks to tier 99");
-
-        let key_unarchived = attention_group_key("empty", None, &[]);
-        assert_eq!(
-            key_unarchived.1,
-            u8::MAX,
-            "empty unarchived group keeps prior u8::MAX behavior"
-        );
-    }
-
-    #[test]
-    fn test_favorite_pins_waiting_above_non_favorited_waiting() {
-        // Two Waiting sessions. The favorited one must sort above the
-        // non-favorited one despite having no aging difference.
-        let mut fav = Instance::new("fav", "/tmp/fav");
-        fav.status = crate::session::Status::Waiting;
-        fav.favorite();
-        let plain = {
-            let mut p = Instance::new("plain", "/tmp/plain");
-            p.status = crate::session::Status::Waiting;
-            p
+    fn pinned_rows_lead_their_header_under_every_sort() {
+        let now = Timestamp::now();
+        let row = |title: &str, group: &str, sort_index: Option<u32>, pinned: bool| {
+            let mut i = inst(title, group);
+            i.sort_index = sort_index;
+            i.created_at = now;
+            if pinned {
+                i.pin();
+            }
+            i
         };
-        let fav_key = attention_session_key(&fav);
-        let plain_key = attention_session_key(&plain);
-        assert!(
-            fav_key < plain_key,
-            "favorited+Waiting should sort before non-favorited+Waiting: fav={fav_key:?} plain={plain_key:?}"
-        );
+        let branch_row = |title: &str, group: &str, branch: &str, sort_index, pinned| {
+            let mut i = row(title, group, sort_index, pinned);
+            i.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: branch.into(),
+                main_repo_path: "/tmp/repo".into(),
+                managed_by_aoe: true,
+                created_at: now,
+                base_branch: None,
+            });
+            i
+        };
+        let instances = vec![
+            row("delta", "", Some(0), false),
+            row("charlie", "", Some(1), true),
+            row("bravo", "", Some(2), false),
+            row("alpha", "", Some(3), true),
+            row("zulu", "b-group", Some(0), false),
+            row("yankee", "b-group", Some(1), true),
+            branch_row("xenon", "b-group", "x", Some(5), true),
+            row("plain", "a-group", None, false),
+            branch_row("xray", "a-group", "x", Some(0), false),
+            branch_row("whiskey", "w-group", "feat", Some(0), false),
+            row("victor", "w-group", Some(1), false),
+            branch_row("uniform", "w-group", "feat", Some(2), true),
+        ];
+        let tree = GroupTree::new_with_groups(&instances, &[]);
+        for (order, ungrouped, a_group, b_group, w_group, groups) in [
+            (
+                SortOrder::Custom,
+                ["charlie", "alpha", "delta", "bravo"],
+                ["xray", "plain"],
+                ["yankee", "xenon", "zulu"],
+                ["whiskey", "uniform", "victor"],
+                ["b-group", "a-group", "w-group"],
+            ),
+            (
+                SortOrder::Name,
+                ["alpha", "charlie", "bravo", "delta"],
+                ["xray", "plain"],
+                ["xenon", "yankee", "zulu"],
+                ["uniform", "whiskey", "victor"],
+                ["a-group", "b-group", "w-group"],
+            ),
+        ] {
+            let items = flatten_tree(&tree, &instances, &instances, order);
+            let titles = session_titles(&items, &instances);
+            assert_eq!(titles[..4], ungrouped, "{order:?}");
+            let only = |group: &[&str]| -> Vec<&str> {
+                titles
+                    .iter()
+                    .copied()
+                    .filter(|t| group.contains(t))
+                    .collect()
+            };
+            assert_eq!(only(&a_group), a_group, "{order:?}");
+            assert_eq!(only(&b_group), b_group, "{order:?}");
+            assert_eq!(only(&w_group), w_group, "{order:?}");
+            assert_eq!(group_names(&items), groups, "{order:?}");
+        }
+
+        // A trashed pin is out of the list and an archived row cannot hold one.
+        let mut trashed = row("trashed", "", None, true);
+        trashed.trash();
+        assert!(trashed.is_pinned() && !is_live_pin(&trashed));
+        let mut archived = row("archived", "", None, true);
+        archived.archive();
+        assert!(!is_live_pin(&archived));
     }
 
     #[test]
-    fn test_favorite_does_not_cross_tiers() {
-        // Revised spec (2026-04-23): "favorites should be top of their
-        // respective category." Tier stays primary; a favorited lower-
-        // priority row never leaps above a non-favorited higher-priority
-        // peer. Fav+Idle (tier 2) must sink below plain+Waiting (tier 0).
-        let mut fav_idle = Instance::new("fav_idle", "/tmp/fi");
-        fav_idle.status = crate::session::Status::Idle;
-        fav_idle.favorite();
-        let mut plain_waiting = Instance::new("plain_waiting", "/tmp/pw");
-        plain_waiting.status = crate::session::Status::Waiting;
-        let fav_key = attention_session_key(&fav_idle);
-        let plain_key = attention_session_key(&plain_waiting);
-        assert!(
-            plain_key < fav_key,
-            "plain+Waiting (tier 0) must sort above fav+Idle (tier 2): plain={plain_key:?} fav={fav_key:?}"
-        );
-    }
-
-    #[test]
-    fn test_favorite_pins_within_running_tier() {
-        // User rule: "favorites should be top of their respective category."
-        // Running sessions (tier 4, the "processing" bucket) now pin fav
-        // above non-fav peers; previously fav was a no-op for Running.
-        let mut fav_running = Instance::new("fav_r", "/tmp/fr");
-        fav_running.status = crate::session::Status::Running;
-        fav_running.favorite();
-        let mut plain_running = Instance::new("plain_r", "/tmp/pr");
-        plain_running.status = crate::session::Status::Running;
-        let fav_key = attention_session_key(&fav_running);
-        let plain_key = attention_session_key(&plain_running);
-        assert!(
-            fav_key < plain_key,
-            "favorited Running pins above plain Running: fav={fav_key:?} plain={plain_key:?}"
-        );
-    }
-
-    #[test]
-    fn test_favorite_pins_within_stopped_tier() {
-        // Same rule applied to Stopped (tier 5). "Respective category"
-        // means every non-sunk tier; favorite is a universal within-tier
-        // pin, not a needs-help-only pin.
-        let mut fav_stopped = Instance::new("fav_s", "/tmp/fs");
-        fav_stopped.status = crate::session::Status::Stopped;
-        fav_stopped.favorite();
-        let mut plain_stopped = Instance::new("plain_s", "/tmp/ps");
-        plain_stopped.status = crate::session::Status::Stopped;
-        let fav_key = attention_session_key(&fav_stopped);
-        let plain_key = attention_session_key(&plain_stopped);
-        assert!(
-            fav_key < plain_key,
-            "favorited Stopped pins above plain Stopped: fav={fav_key:?} plain={plain_key:?}"
-        );
-    }
-
-    #[test]
-    fn test_archive_clears_favorite() {
-        // Mutual exclusion: archive() explicitly clears favorited_at. The
-        // user's rule is "archived removes fav"; pinning a sunk row is
-        // incoherent, so archive hard-wins. Previous behavior (both flags
-        // coexisting with archive-beats-favorite at sort time) produced
-        // confusing "favorite icon on an archived row" JSON output.
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.status = crate::session::Status::Waiting;
-        inst.favorite();
-        assert!(inst.is_favorited(), "pre-condition: fav is set");
+    fn pin_archive_snooze_interactions() {
+        let mut inst = inst("t", "");
         inst.archive();
-        assert!(inst.is_archived(), "archive set");
-        assert!(!inst.is_favorited(), "archive cleared favorite");
-        let key = attention_session_key(&inst);
-        assert_eq!(key.1, 99, "tier 99 (archived)");
-        assert!(key.2, "no favorite bias (bias bool is 'true' = !pinned)");
-    }
-
-    #[test]
-    fn test_favorite_clears_archive() {
-        // User's rule: "marking as favorite unarchives." favorite()
-        // explicitly clears archived_at so pressing `f` on an archived
-        // row actually surfaces it. Without this, tier 99 suppresses the
-        // favorite bias and the row stays buried.
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.archive();
-        assert!(inst.is_archived(), "pre-condition: archived");
-        inst.favorite();
-        assert!(inst.is_favorited(), "fav set");
-        assert!(!inst.is_archived(), "fav cleared archive");
-    }
-
-    #[test]
-    fn test_favorite_clears_snooze() {
-        // Snooze shares tier 99 with archive, so a snoozed session is
-        // equally buried and equally defeats the favorite bias. Favorite's
-        // clear-everything-that-hides-me rule extends to snooze.
-        let mut inst = Instance::new("t", "/tmp/t");
+        inst.pin();
+        assert!(
+            inst.is_pinned() && !inst.is_archived(),
+            "pin clears archive"
+        );
         inst.snooze(30);
-        assert!(inst.is_snoozed(), "pre-condition: snoozed");
-        inst.favorite();
-        assert!(inst.is_favorited(), "fav set");
-        assert!(!inst.is_snoozed(), "fav cleared snooze");
-    }
+        assert!(!inst.is_pinned(), "snooze clears pin");
+        inst.pin();
+        assert!(!inst.is_snoozed(), "pin clears snooze");
 
-    #[test]
-    fn test_user_interaction_wakes_archive_and_snooze() {
-        // `touch_last_accessed` is called on every user-initiated
-        // interaction (send message, attach). User rule: "messaging should
-        // unarchive." A user talking to a session is explicit evidence they
-        // care about it; leaving it sunk at tier 99 is incoherent.
-        // Favorite stays (orthogonal signal).
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.favorite();
-        inst.archive();
-        // archive cleared fav per mutex; resurrect fav for this test
-        inst.favorite();
         inst.snooze(30);
-        // snooze preserves fav; archive was cleared by fav above. Re-archive
-        // to cover both flags simultaneously (even though the mutex prevents
-        // the CLI paths from producing this state, the test exercises the
-        // wake logic directly).
-        inst.archived_at = Some(chrono::Utc::now());
-        assert!(
-            inst.is_archived() && inst.is_snoozed() && inst.is_favorited(),
-            "pre-condition: all three set"
-        );
+        inst.archived_at = Some(Timestamp::now());
         inst.touch_last_accessed();
-        assert!(!inst.is_archived(), "user interaction cleared archive");
-        assert!(!inst.is_snoozed(), "user interaction cleared snooze");
-        assert!(inst.is_favorited(), "user interaction preserved favorite");
-        assert!(inst.last_accessed_at.is_some(), "timestamp stamped");
-    }
-
-    #[test]
-    fn test_favorited_session_serde_roundtrip() {
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.favorite();
-        let json = serde_json::to_string(&inst).unwrap();
         assert!(
-            json.contains("favorited_at"),
-            "favorited_at must serialize when set"
+            !inst.is_archived() && !inst.is_snoozed(),
+            "interaction wakes the session"
         );
-        let parsed: Instance = serde_json::from_str(&json).unwrap();
-        assert!(
-            parsed.is_favorited(),
-            "favorited_at round-trips through JSON"
-        );
-    }
-
-    #[test]
-    fn test_archived_session_serde_roundtrip() {
-        let mut inst = Instance::new("t", "/tmp/t");
-        inst.archive();
-        let json = serde_json::to_string(&inst).unwrap();
-        assert!(json.contains("archived_at"));
-
-        let parsed: Instance = serde_json::from_str(&json).unwrap();
-        assert!(parsed.is_archived());
-    }
-
-    #[test]
-    fn test_unarchived_session_skips_field_in_json() {
-        // skip_serializing_if = "Option::is_none" means archived_at is
-        // omitted entirely when None. Backward-compatible for existing
-        // sessions.json files.
-        let inst = Instance::new("t", "/tmp/t");
-        let json = serde_json::to_string(&inst).unwrap();
-        assert!(
-            !json.contains("archived_at"),
-            "archived_at should be omitted when None: {}",
-            json
-        );
-    }
-
-    #[test]
-    fn test_snoozed_session_is_snoozed_while_future() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.snooze(30);
-        assert!(inst.is_snoozed(), "fresh 30m snooze is active");
-        assert!(inst.snooze_remaining().is_some());
-    }
-
-    #[test]
-    fn test_expired_snooze_reports_not_snoozed() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        // Stale past timestamp; the lazy predicate should reject it so
-        // the row rejoins the active Attention sort on next render.
-        inst.snoozed_until = Some(Utc::now() - chrono::Duration::minutes(5));
-        assert!(
-            !inst.is_snoozed(),
-            "past snoozed_until must read as NOT snoozed"
-        );
-        assert!(inst.snooze_remaining().is_none());
-    }
-
-    #[test]
-    fn test_unsnooze_clears_timestamp() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.snooze(30);
-        inst.unsnooze();
-        assert!(!inst.is_snoozed());
-        assert!(inst.snoozed_until.is_none());
-    }
-
-    #[test]
-    fn test_snooze_pushes_to_tier_99() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.status = crate::session::Status::Waiting;
-        assert_eq!(attention_tier(&inst), 0, "baseline: waiting is tier 0");
-        inst.snooze(30);
-        assert_eq!(
-            attention_tier(&inst),
-            99,
-            "snoozed waiting sinks to archive tier"
-        );
-    }
-
-    #[test]
-    fn test_expired_snooze_does_not_hold_tier_99() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.status = crate::session::Status::Waiting;
-        inst.snoozed_until = Some(Utc::now() - chrono::Duration::seconds(1));
-        assert_eq!(
-            attention_tier(&inst),
-            0,
-            "once the timer elapses, tier returns to the natural status bucket"
-        );
-    }
-
-    #[test]
-    fn test_snoozed_session_serde_roundtrip() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.snooze(30);
-        let json = serde_json::to_string(&inst).unwrap();
-        assert!(
-            json.contains("snoozed_until"),
-            "snoozed_until must serialize when set"
-        );
-        let parsed: Instance = serde_json::from_str(&json).unwrap();
-        assert!(
-            parsed.is_snoozed(),
-            "snoozed_until round-trips through JSON"
-        );
-    }
-
-    #[test]
-    fn test_non_snoozed_session_skips_field_in_json() {
-        let inst = Instance::new("s", "/tmp/s");
-        let json = serde_json::to_string(&inst).unwrap();
-        assert!(
-            !json.contains("snoozed_until"),
-            "snoozed_until should be omitted when None: {}",
-            json
-        );
-    }
-
-    #[test]
-    fn test_archive_beats_snooze_on_prefix() {
-        // Precedence rule: archive wins over snooze. Both flags set
-        // together should still honor archive (tier 99 is shared; the
-        // prefix rule is tested in render, but here we just verify the
-        // predicates disagree cleanly).
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.archive();
-        inst.snooze(30);
-        assert!(inst.is_archived());
-        assert!(inst.is_snoozed());
-        assert_eq!(attention_tier(&inst), 99);
-    }
-
-    #[test]
-    fn test_legacy_json_without_archived_at_deserializes() {
-        // Existing sessions.json files predate this field. Verify they load
-        // cleanly with archived_at defaulting to None.
-        let legacy = r#"{
-            "id": "abc",
-            "title": "old",
-            "project_path": "/tmp/old",
-            "created_at": "2026-01-01T00:00:00Z"
-        }"#;
-        let inst: Instance = serde_json::from_str(legacy).unwrap();
-        assert!(!inst.is_archived());
-        assert!(inst.archived_at.is_none());
+        assert!(inst.last_accessed_at.is_some());
     }
 }

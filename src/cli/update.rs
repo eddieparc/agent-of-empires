@@ -3,12 +3,14 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use std::io::{self, IsTerminal, Write};
-#[cfg(feature = "serve")]
 use std::path::Path;
 
-use crate::update::check_for_update;
 use crate::update::install::{
     detect_install_method, format_prompt_block, parent_is_writable, perform_update, InstallMethod,
+};
+use crate::update::{
+    check_for_update_with_nightly, needs_migration_warning, resolve_target, Channel, Target,
+    UpdateInfo,
 };
 
 #[derive(Args)]
@@ -24,16 +26,70 @@ pub struct UpdateArgs {
     /// Detect install method and print what would happen, no download
     #[arg(long)]
     dry_run: bool,
+
+    /// Switch to the newest release of a channel (tarball installs only)
+    #[arg(long, value_enum, conflicts_with = "version")]
+    channel: Option<Channel>,
+
+    /// Install one exact release, e.g. v1.25.0 or nightly-20261125 (tarball installs only)
+    #[arg(long, value_name = "TAG")]
+    version: Option<String>,
 }
+
+const MIGRATION_WARNING: &str = "WARNING: moving to a nightly or an older release may migrate \
+your data so that a stable build cannot read it until the next stable release.";
+
+const NOT_TARBALL: &str = "--channel and --version need an install-script (tarball) install. \
+Reinstall with:\n\n    curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash -s -- --channel nightly\n\n\
+Use --version TAG for one exact release; see docs/installation.md.";
 
 #[tracing::instrument(target = "cli.session", skip_all)]
 pub async fn run(args: UpdateArgs) -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION");
 
-    // Force-fresh check; the user explicitly asked.
-    let info = check_for_update(current_version, true)
-        .await
-        .context("checking for updates")?;
+    let explicit = match (args.channel, args.version.clone()) {
+        (Some(channel), _) => Some(Target::Channel(channel)),
+        (None, Some(tag)) => Some(Target::Tag(tag)),
+        (None, None) => None,
+    };
+
+    // Refuse before any network call: a Homebrew or Nix user needs no release lookup to be told.
+    let early_method = if explicit.is_some() && !args.check {
+        let method = detect_install_method()?;
+        if !matches!(&method, InstallMethod::Tarball { .. }) {
+            bail!(NOT_TARBALL);
+        }
+        Some(method)
+    } else {
+        None
+    };
+
+    let info = match &explicit {
+        Some(target) => {
+            let latest_version = resolve_target(target)
+                .await
+                .context("resolving the requested release")?;
+            UpdateInfo {
+                available: latest_version != current_version,
+                current_version: current_version.to_string(),
+                latest_version,
+            }
+        }
+        None => {
+            let (info, nightly) = check_for_update_with_nightly(current_version)
+                .await
+                .context("checking for updates")?;
+            // Only a tarball install can act on the hint: `--channel` refuses the rest.
+            let tarball = matches!(detect_install_method(), Ok(InstallMethod::Tarball { .. }));
+            if let Some(nightly) = nightly.filter(|_| tarball) {
+                eprintln!(
+                    "A newer nightly is available (v{nightly}, less tested than a stable \
+                     release): aoe update --channel nightly"
+                );
+            }
+            info
+        }
+    };
 
     if args.check {
         println!("current: {}", info.current_version);
@@ -43,17 +99,16 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
     }
 
     if !info.available {
-        println!(
-            "You're on v{} (latest). Nothing to do.",
-            info.current_version
-        );
+        let note = if explicit.is_some() { "" } else { " (latest)" };
+        println!("You're on v{}{note}. Nothing to do.", info.current_version);
         return Ok(());
     }
 
-    let method = detect_install_method()?;
+    let method = match early_method {
+        Some(method) => method,
+        None => detect_install_method()?,
+    };
 
-    // For non-auto-updatable install methods, just print the upgrade
-    // instructions and exit. No prompt, since there's nothing to confirm.
     if matches!(
         &method,
         InstallMethod::Nix | InstallMethod::Cargo | InstallMethod::Unknown { .. }
@@ -71,6 +126,9 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
         needs_sudo,
     );
     println!("{prompt}\n");
+    if needs_migration_warning(&info.current_version, &info.latest_version) {
+        println!("{MIGRATION_WARNING}\n");
+    }
 
     if args.dry_run {
         println!("(dry run; not downloading)");
@@ -110,89 +168,64 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
             "✓ Updated to v{}. Restart `aoe` to use the new version.",
             info.latest_version
         );
-        #[cfg(feature = "serve")]
         handle_daemon_restart_after_update(binary_path, args.yes)?;
-        #[cfg(not(feature = "serve"))]
-        {
-            let _ = binary_path;
-            println!("{}", daemon_restart_hint());
-        }
         println!("{}", completion_refresh_hint());
-    } else if matches!(&method, InstallMethod::Homebrew) {
+    } else if matches!(&method, InstallMethod::Homebrew { .. }) {
         println!("✓ brew upgrade complete.");
-        // Homebrew swaps a Cellar/bin binary whose path we cannot reliably
-        // resolve from this process, so we never auto-restart; point the
-        // user at the manual step when a daemon is up.
-        #[cfg(feature = "serve")]
-        if crate::cli::serve::daemon_pid().is_some() {
-            println!("{}", daemon_restart_hint());
+        if !matches!(
+            crate::cli::serve::daemon_status(),
+            crate::cli::serve::DaemonStatus::Absent
+        ) {
+            println!("{}", manual_update_restart_hint());
         }
     }
     Ok(())
 }
 
-/// What to do with a running daemon after a successful in-place update.
-#[cfg(feature = "serve")]
 #[derive(Debug, PartialEq, Eq)]
 enum RestartDecision {
-    /// Nothing to restart automatically: no self-managed daemon is up, or
-    /// the context (non-interactive, no `-y`) cannot drive a restart.
     NotApplicable,
-    /// Interactive terminal: ask before restarting.
+    ManualSelfManaged,
+    ManualExternal,
+    ManualUnverified,
     Prompt,
-    /// Restart without asking (`-y`).
     Auto,
 }
 
-/// Decide whether to restart the daemon after an update. A daemon is only
-/// restartable when it is both running AND left a `serve.launch` behind
-/// (i.e. it was started by `aoe serve --daemon`, not run in the
-/// foreground or under a service supervisor). Pure so the matrix is unit
-/// testable.
-#[cfg(feature = "serve")]
-fn restart_decision(
-    running: bool,
-    launch_present: bool,
-    is_tty: bool,
-    yes: bool,
-) -> RestartDecision {
-    if !running || !launch_present {
-        return RestartDecision::NotApplicable;
-    }
-    if yes {
-        RestartDecision::Auto
-    } else if is_tty {
-        RestartDecision::Prompt
-    } else {
-        // Non-TTY without -y: cannot prompt, so fall back to the hint.
-        RestartDecision::NotApplicable
+#[derive(Clone, Copy, Debug)]
+enum UpdateDaemonState {
+    Absent,
+    SelfManaged,
+    External,
+    Unverified,
+}
+
+fn restart_decision(daemon: UpdateDaemonState, is_tty: bool, yes: bool) -> RestartDecision {
+    match daemon {
+        UpdateDaemonState::Absent => RestartDecision::NotApplicable,
+        UpdateDaemonState::External => RestartDecision::ManualExternal,
+        UpdateDaemonState::Unverified => RestartDecision::ManualUnverified,
+        UpdateDaemonState::SelfManaged if yes => RestartDecision::Auto,
+        UpdateDaemonState::SelfManaged if is_tty => RestartDecision::Prompt,
+        UpdateDaemonState::SelfManaged => RestartDecision::ManualSelfManaged,
     }
 }
 
-/// After an in-place tarball update, offer to restart a self-managed
-/// `aoe serve` daemon so it runs the new binary. The restart re-execs the
-/// freshly installed binary as `aoe serve --restart` so the new code, not
-/// this old in-memory image (whose `current_exe()` may now point at the
-/// replaced/unlinked inode), spawns the replacement daemon.
-#[cfg(feature = "serve")]
 fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<()> {
     use crate::cli::serve;
-    let running = serve::daemon_pid().is_some();
-    let launch_present = serve::serve_launch_exists();
-    match restart_decision(running, launch_present, io::stdin().is_terminal(), yes) {
-        RestartDecision::NotApplicable => {
-            // Nothing running means no hint is needed. Otherwise point at
-            // the right manual step: a self-managed daemon we just cannot
-            // drive right now (non-interactive, no -y) restarts with
-            // `aoe serve --restart`, but a foreground or supervised daemon
-            // (no launch state) must be bounced by its own manager, for
-            // which --restart would correctly refuse.
-            if running && launch_present {
-                println!("{}", daemon_restart_hint());
-            } else if running {
-                println!("{}", external_restart_hint());
-            }
+    let daemon = match serve::daemon_status() {
+        serve::DaemonStatus::Absent => UpdateDaemonState::Absent,
+        serve::DaemonStatus::Unverified => UpdateDaemonState::Unverified,
+        serve::DaemonStatus::Verified(pid) if serve::serve_launch_matches(pid) => {
+            UpdateDaemonState::SelfManaged
         }
+        serve::DaemonStatus::Verified(_) => UpdateDaemonState::External,
+    };
+    match restart_decision(daemon, io::stdin().is_terminal(), yes) {
+        RestartDecision::NotApplicable => {}
+        RestartDecision::ManualSelfManaged => println!("{}", daemon_restart_hint()),
+        RestartDecision::ManualExternal => println!("{}", external_restart_hint()),
+        RestartDecision::ManualUnverified => println!("{}", unverified_restart_hint()),
         RestartDecision::Prompt => {
             print!("Restart the running aoe serve daemon now? [Y/n] ");
             io::stdout().flush()?;
@@ -210,21 +243,27 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
     Ok(())
 }
 
-/// Hint for a running daemon that aoe did not start itself (foreground,
-/// or under systemd/launchd): `aoe serve --restart` would refuse it, so
-/// point the user at the supervisor that owns the process instead.
-#[cfg(feature = "serve")]
 fn external_restart_hint() -> &'static str {
-    "  An `aoe serve` daemon is running but was not started by\n  \
-     `aoe serve --daemon`; restart it through whatever launched it (your\n  \
+    "  WARNING: an `aoe serve` daemon is running but has no launch record aoe\n  \
+     can replay; restart it through whatever launched it (your\n  \
      service manager, or the terminal it runs in) so it picks up the new\n  \
      binary."
 }
 
-/// Spawn the freshly installed binary as `aoe serve --restart`. Best
-/// effort: on any failure we fall back to the manual hint rather than
-/// failing the whole update, which already succeeded.
-#[cfg(feature = "serve")]
+fn unverified_restart_hint() -> &'static str {
+    "  WARNING: aoe found daemon state but could not verify the running process.\n  \
+     Existing `aoe serve` processes keep running the old build until restarted.\n  \
+     This usually means the daemon belongs to another user (a root service unit,\n  \
+     or `sudo aoe serve`), and `aoe serve --restart` refuses what it cannot\n  \
+     verify: restart it as its owner, or through its terminal or service manager."
+}
+
+fn manual_update_restart_hint() -> &'static str {
+    "  WARNING: existing `aoe serve` processes keep running the old build until\n  \
+     restarted. If it runs in the background, run `aoe serve --restart`;\n  \
+     otherwise restart it through its terminal or service manager."
+}
+
 fn restart_via_new_binary(binary_path: &Path) {
     println!("Restarting daemon…");
     match std::process::Command::new(binary_path)
@@ -243,26 +282,12 @@ fn restart_via_new_binary(binary_path: &Path) {
     }
 }
 
-/// Reminder printed after a successful in-place update: a running
-/// `aoe serve` daemon keeps executing the old code it already loaded
-/// until it is restarted, and its structured view workers survive that restart by
-/// design (see #1037). The new binary therefore does not take effect
-/// anywhere until the daemon restarts; once it does, a worker left on the
-/// old build finishes any in-flight turn and then respawns on the new
-/// build automatically (see #1754). Surfacing this avoids the silent
-/// mixed-version trap where a freshly-shipped fix appears not to work.
 fn daemon_restart_hint() -> &'static str {
-    "  If `aoe serve` is running, restart it (`aoe serve --restart`) so the daemon\n  \
+    "  WARNING: if `aoe serve` is running, restart it (`aoe serve --restart`) so the daemon\n  \
      picks up the new binary. Acp workers from the old build finish their\n  \
      current turn, then respawn on the new build."
 }
 
-/// Reminder printed after a successful in-place update. A static completion
-/// file does not refresh itself, so it goes stale once the new binary adds or
-/// renames commands. We deliberately do not rewrite the file: aoe does not
-/// track which paths the user installed completions to, and overwriting files
-/// it does not own (dotfile-managed symlinks, system paths) is unsafe. The
-/// eval-on-startup setup avoids the problem entirely.
 fn completion_refresh_hint() -> &'static str {
     "  If you use static shell completions, regenerate them so they pick up new\n  \
      commands, e.g. `aoe completion zsh > ~/.zfunc/_aoe`. Eval-on-startup setups\n  \
@@ -274,51 +299,75 @@ mod tests {
     use super::{completion_refresh_hint, daemon_restart_hint};
 
     #[test]
-    fn hint_points_at_regen_and_eval_alternative() {
+    fn hints_name_their_recovery_commands() {
         let hint = completion_refresh_hint();
         assert!(hint.contains("aoe completion"));
         assert!(hint.contains("guides/shell-completions"));
-        // Mentions the always-fresh alternative so users can avoid manual refresh.
         assert!(hint.to_lowercase().contains("eval"));
-    }
 
-    #[test]
-    fn daemon_hint_mentions_restart_and_respawn() {
         let hint = daemon_restart_hint();
-        // Points the user at the restart that actually applies the binary.
+        assert!(hint.contains("WARNING:"));
         assert!(hint.contains("aoe serve --restart"));
-        // Sets the expectation that workers converge to the new build.
         assert!(hint.to_lowercase().contains("respawn"));
+
+        let fallback = super::unverified_restart_hint();
+        assert!(fallback.contains("belongs to another user"));
+        assert!(fallback.contains("terminal or service manager"));
+
+        let external = super::external_restart_hint();
+        assert!(external.contains("WARNING:"));
+        assert!(!external.contains("aoe serve --restart"));
+        assert!(external.contains("service manager"));
+
+        let manual = super::manual_update_restart_hint();
+        assert!(manual.contains("WARNING:"));
+        assert!(manual.contains("aoe serve --restart"));
+        assert!(manual.contains("terminal or service manager"));
     }
 
-    #[cfg(feature = "serve")]
     #[test]
     fn restart_decision_matrix() {
-        use super::{restart_decision, RestartDecision};
-        // Nothing running: never restart.
-        assert_eq!(
-            restart_decision(false, false, true, true),
-            RestartDecision::NotApplicable
-        );
-        // Running but no launch state (foreground / supervised): hands off.
-        assert_eq!(
-            restart_decision(true, false, true, true),
-            RestartDecision::NotApplicable
-        );
-        // Self-managed daemon + -y: restart without asking.
-        assert_eq!(
-            restart_decision(true, true, false, true),
-            RestartDecision::Auto
-        );
-        // Self-managed daemon on a TTY without -y: prompt.
-        assert_eq!(
-            restart_decision(true, true, true, false),
-            RestartDecision::Prompt
-        );
-        // Self-managed daemon, non-TTY, no -y: cannot prompt, fall back.
-        assert_eq!(
-            restart_decision(true, true, false, false),
-            RestartDecision::NotApplicable
-        );
+        use super::{restart_decision, RestartDecision, UpdateDaemonState};
+        let cases = [
+            (
+                UpdateDaemonState::Absent,
+                true,
+                true,
+                RestartDecision::NotApplicable,
+            ),
+            (
+                UpdateDaemonState::Unverified,
+                false,
+                true,
+                RestartDecision::ManualUnverified,
+            ),
+            (
+                UpdateDaemonState::External,
+                true,
+                true,
+                RestartDecision::ManualExternal,
+            ),
+            (
+                UpdateDaemonState::SelfManaged,
+                false,
+                true,
+                RestartDecision::Auto,
+            ),
+            (
+                UpdateDaemonState::SelfManaged,
+                true,
+                false,
+                RestartDecision::Prompt,
+            ),
+            (
+                UpdateDaemonState::SelfManaged,
+                false,
+                false,
+                RestartDecision::ManualSelfManaged,
+            ),
+        ];
+        for (daemon, is_tty, yes, expected) in cases {
+            assert_eq!(restart_decision(daemon, is_tty, yes), expected);
+        }
     }
 }

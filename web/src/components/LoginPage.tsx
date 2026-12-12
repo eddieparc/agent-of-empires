@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
-import { login } from "../lib/api";
+import { login, loginStatus, loginWithPasskey, passkeysSupported } from "../lib/api";
+import { StrokeIcon } from "./icons";
 
 interface Props {
   onSuccess: () => void;
@@ -10,11 +11,34 @@ export function LoginPage({ onSuccess }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [showPassphrase, setShowPassphrase] = useState(false);
+  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (!passkeysSupported()) return;
+    let live = true;
+    void loginStatus().then((s) => live && setPasskeyAvailable(s.passkey_available === true));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const handlePasskey = async () => {
+    if (loading) return;
+    setLoading(true);
+    setError(null);
+    const result = await loginWithPasskey();
+    if (result.ok) {
+      onSuccess();
+      return;
+    }
+    setLoading(false);
+    if (!result.cancelled) setError(result.error ?? "Passkey sign-in failed");
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -35,7 +59,7 @@ export function LoginPage({ onSuccess }: Props) {
   };
 
   return (
-    <div className="h-dvh flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
+    <div className="h-(--app-height) flex items-center justify-center bg-surface-900 p-4 safe-area-inset">
       <div className="w-full max-w-sm animate-slide-up">
         <form onSubmit={handleSubmit} className="bg-surface-800 border border-surface-700/40 rounded-xl p-8">
           {/* Logo */}
@@ -46,7 +70,7 @@ export function LoginPage({ onSuccess }: Props) {
 
           {/* Passphrase input */}
           <div className="mb-4">
-            <label htmlFor="passphrase" className="block text-xs text-text-muted mb-2 font-medium">
+            <label htmlFor="passphrase" className="block text-xs md:text-meta text-text-muted mb-2 font-medium">
               Passphrase
             </label>
             <div className="relative">
@@ -69,42 +93,24 @@ export function LoginPage({ onSuccess }: Props) {
                 aria-label={showPassphrase ? "Hide passphrase" : "Show passphrase"}
               >
                 {showPassphrase ? (
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
+                  <StrokeIcon size={16} strokeWidth="1.5">
                     <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
                     <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
                     <line x1="1" y1="1" x2="23" y2="23" />
                     <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
-                  </svg>
+                  </StrokeIcon>
                 ) : (
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
+                  <StrokeIcon size={16} strokeWidth="1.5">
                     <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
                     <circle cx="12" cy="12" r="3" />
-                  </svg>
+                  </StrokeIcon>
                 )}
               </button>
             </div>
           </div>
 
           {/* Error message */}
-          {error && <p className="text-status-error text-xs mb-4">{error}</p>}
+          {error && <p className="text-status-error text-xs md:text-meta mb-4">{error}</p>}
 
           {/* Submit button */}
           <button
@@ -128,6 +134,17 @@ export function LoginPage({ onSuccess }: Props) {
               "Sign in"
             )}
           </button>
+
+          {passkeyAvailable && (
+            <button
+              type="button"
+              onClick={handlePasskey}
+              disabled={loading}
+              className="mt-3 w-full py-2.5 border border-surface-700/60 hover:bg-surface-700/30 text-text-primary text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Sign in with passkey
+            </button>
+          )}
         </form>
       </div>
     </div>

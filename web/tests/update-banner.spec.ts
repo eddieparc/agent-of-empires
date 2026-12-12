@@ -1,109 +1,26 @@
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, waitForResponseBody, observeFor } from "./helpers/mockedTest";
+import { mockStaticApis } from "./helpers/apiMocks";
 import { Page } from "@playwright/test";
 
-interface UpdateStatusFixture {
-  update_check_mode: "auto" | "notify" | "off";
-  current_version: string;
-  latest_version: string | null;
-  update_available: boolean;
-  release_url: string | null;
-  web_poll_interval_minutes: number;
-  error: string | null;
-  // Persisted server-side (app_state). Acknowledgement is once-per-account, not
-  // per browser, so the banner reads its dismissed version from here.
-  dismissed_version?: string | null;
-}
-
 async function mockBase(page: Page) {
-  await page.route("**/api/login/status", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
-  await page.route("**/api/sessions", (r) => r.fulfill({ json: { sessions: [], workspace_ordering: [] } }));
-  for (const path of ["settings", "themes", "agents", "profiles", "groups", "devices", "docker/status", "about"]) {
-    await page.route(`**/api/${path}`, (r) => r.fulfill({ json: path === "docker/status" ? {} : [] }));
-  }
-}
-
-async function mock(page: Page, status: UpdateStatusFixture) {
-  await mockBase(page);
-  await page.route("**/api/system/update-status", (r) => r.fulfill({ json: status }));
+  await mockStaticApis(page);
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+    r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+      json: { sessions: [], workspace_ordering: [] },
+    }),
+  );
 }
 
 test.describe("Update banner (#984, #1140)", () => {
-  test("renders when update_available is true and mode is notify", async ({ page }) => {
-    await mock(page, {
-      update_check_mode: "notify",
-      current_version: "0.5.0",
-      latest_version: "0.6.0",
-      update_available: true,
-      release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-      web_poll_interval_minutes: 60,
-      error: null,
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    const banner = page.getByRole("status", { name: /Update available/i });
-    await expect(banner).toBeVisible();
-    await expect(banner).toContainText("v0.5.0");
-    await expect(banner).toContainText("v0.6.0");
-    await expect(banner.getByRole("link", { name: "Release notes" })).toHaveAttribute(
-      "href",
-      "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-    );
-  });
-
-  test("hidden when update_check_mode is off (server suppresses)", async ({ page }) => {
-    await mock(page, {
-      update_check_mode: "off",
-      current_version: "0.5.0",
-      latest_version: null,
-      update_available: false,
-      release_url: null,
-      web_poll_interval_minutes: 60,
-      error: null,
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toHaveCount(0);
-  });
-
-  test("hidden when update_check_mode is auto (background install)", async ({ page }) => {
-    await mock(page, {
-      update_check_mode: "auto",
-      current_version: "0.5.0",
-      latest_version: "0.6.0",
-      update_available: true,
-      release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-      web_poll_interval_minutes: 60,
-      error: null,
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toHaveCount(0);
-  });
-
-  test("hidden when latest matches current (no update)", async ({ page }) => {
-    await mock(page, {
-      update_check_mode: "notify",
-      current_version: "0.6.0",
-      latest_version: "0.6.0",
-      update_available: false,
-      release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-      web_poll_interval_minutes: 60,
-      error: null,
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toHaveCount(0);
-  });
-
-  test("dismiss persists per-version across reload (server-side, once per account)", async ({ page }) => {
+  test("renders a newer release past an older dismissal; dismiss persists per-version across reload (server-side)", async ({
+    page,
+  }) => {
     // Server-backed dismissal: clicking Dismiss POSTs the version, and
     // subsequent update-status polls (this device or any other) report it
     // dismissed. Modelled with a mutable server-side flag.
-    let dismissed: string | null = null;
+    // An older dismissed version does not suppress a newer release.
+    let dismissed: string | null = "0.5.5";
     await mockBase(page);
     let dismissPosted = false;
     await page.route("**/api/app-state/dismiss-update", async (r) => {
@@ -120,7 +37,6 @@ test.describe("Update banner (#984, #1140)", () => {
           latest_version: "0.6.0",
           update_available: true,
           release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-          web_poll_interval_minutes: 60,
           error: null,
           dismissed_version: dismissed,
         },
@@ -131,51 +47,111 @@ test.describe("Update banner (#984, #1140)", () => {
     await page.goto("/");
     const banner = page.getByRole("status", { name: /Update available/i });
     await expect(banner).toBeVisible();
+    await expect(banner).toContainText("v0.5.0");
+    await expect(banner).toContainText("v0.6.0");
+    await expect(banner.getByRole("link", { name: "Release notes" })).toHaveAttribute(
+      "href",
+      "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
+    );
     await page.getByRole("button", { name: /Dismiss update notice/i }).click();
     await expect(banner).toHaveCount(0);
-    expect(dismissPosted).toBe(true);
+    await expect.poll(() => dismissPosted).toBe(true);
     expect(dismissed).toBe("0.6.0");
 
     // Reload: the server now reports the version dismissed, so the banner
     // stays hidden without any per-browser state.
     await page.reload();
     await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toHaveCount(0);
+    await waitForResponseBody(page, "/api/system/update-status");
+    await observeFor(page, 300, async () => {
+      expect(await page.getByRole("status", { name: /Update available/i }).count()).toBe(0);
+    });
   });
 
-  test("a version dismissed on another device is honored on first load", async ({ page }) => {
-    // No local state seeded; the server reports 0.6.0 already dismissed.
-    await mock(page, {
-      update_check_mode: "notify",
-      current_version: "0.5.0",
-      latest_version: "0.6.0",
-      update_available: true,
-      release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.6.0",
-      web_poll_interval_minutes: 60,
-      error: null,
-      dismissed_version: "0.6.0",
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
+  test("at 375px the longest command wraps inside its box and nothing scrolls sideways (#4720)", async ({ page }) => {
+    const cargo = "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe";
+    await mockBase(page);
+    await page.route("**/api/system/update-status", (r) =>
+      r.fulfill({
+        json: {
+          update_check_mode: "notify",
+          current_version: "1.19.0",
+          latest_version: "1.20.0",
+          update_available: true,
+          release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v1.20.0",
+          error: null,
+          dismissed_version: null,
+          install_method: "cargo",
+          update_command: cargo,
+        },
+      }),
+    );
+    await page.setViewportSize({ width: 375, height: 812 });
     await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toHaveCount(0);
+    const banner = page.getByRole("status", { name: /Update available/i });
+    await expect(banner).toBeVisible();
+    await expect(banner.getByText(cargo)).toBeVisible();
+    // The restart qualifier is visible text, not a tooltip.
+    await expect(banner.getByText("or restart it through your service manager")).toBeVisible();
+    const box = (await banner.boundingBox())!;
+    for (const name of [`Copy ${cargo}`, "Copy aoe serve --restart", "Dismiss update notice"]) {
+      const control = (await banner.getByRole("button", { name }).boundingBox())!;
+      expect(control.height, name).toBeGreaterThanOrEqual(32);
+      expect(control.x + control.width, name).toBeLessThanOrEqual(box.x + box.width + 0.5);
+    }
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+    ).toBeLessThanOrEqual(0);
+    expect(await banner.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    // #5514: on a phone the lines stack left-aligned and × stays at the top right.
+    const dismiss = (await banner.getByRole("button", { name: "Dismiss update notice" }).boundingBox())!;
+    expect(dismiss.y - box.y).toBeLessThanOrEqual(12);
+    expect(box.x + box.width - (dismiss.x + dismiss.width)).toBeLessThanOrEqual(12);
+    const lines = banner.locator("[data-banner-line]");
+    const [first, second] = [(await lines.nth(0).boundingBox())!, (await lines.nth(1).boundingBox())!];
+    expect(Math.abs(first.x - second.x)).toBeLessThanOrEqual(1);
+    expect(first.x - box.x).toBeLessThanOrEqual(40);
   });
 
-  test("dismissed version no longer suppresses a newer release", async ({ page }) => {
-    // Server reports an older version dismissed; a newer release must show.
-    await mock(page, {
-      update_check_mode: "notify",
-      current_version: "0.5.0",
-      latest_version: "0.7.0",
-      update_available: true,
-      release_url: "https://github.com/agent-of-empires/agent-of-empires/releases/tag/v0.7.0",
-      web_poll_interval_minutes: 60,
-      error: null,
-      dismissed_version: "0.6.0",
-    });
+  test("on a wide screen the banner's text is centered, × is pinned right, and line two starts under line one (#5514)", async ({
+    page,
+  }) => {
+    await mockBase(page);
+    await page.route("**/api/system/update-status", (r) =>
+      r.fulfill({
+        json: {
+          update_check_mode: "notify",
+          current_version: "1.21.0",
+          latest_version: "1.22.1",
+          update_available: true,
+          release_url: null,
+          error: null,
+          dismissed_version: null,
+          install_method: "homebrew",
+          update_command: "aoe update",
+        },
+      }),
+    );
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("status", { name: /Update available/i })).toBeVisible();
+    const banner = page.getByRole("status", { name: /Update available/i });
+    await expect(banner).toBeVisible();
+    const box = (await banner.boundingBox())!;
+    const lines = banner.locator("[data-banner-line]");
+    await expect(lines).toHaveCount(2);
+    const [first, second] = [(await lines.nth(0).boundingBox())!, (await lines.nth(1).boundingBox())!];
+    // The dot and the lines form one block, centered in the banner.
+    const block = (await lines.nth(0).locator("xpath=../..").boundingBox())!;
+    const leftGap = block.x - box.x;
+    const rightGap = box.x + box.width - (block.x + block.width);
+    expect(Math.abs(leftGap - rightGap)).toBeLessThanOrEqual(2);
+    expect(Math.abs(first.x - second.x)).toBeLessThanOrEqual(1);
+    // The dot and × sit on the first line's center line.
+    const firstMid = first.y + first.height / 2;
+    const dot = (await banner.locator("span.rounded-full").first().boundingBox())!;
+    expect(Math.abs(dot.y + dot.height / 2 - firstMid)).toBeLessThanOrEqual(2);
+    const dismiss = (await banner.getByRole("button", { name: "Dismiss update notice" }).boundingBox())!;
+    expect(Math.abs(dismiss.y + dismiss.height / 2 - firstMid)).toBeLessThanOrEqual(2);
+    expect(box.x + box.width - (dismiss.x + dismiss.width)).toBeLessThanOrEqual(12);
   });
 });

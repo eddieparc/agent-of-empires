@@ -1,164 +1,336 @@
 // @vitest-environment jsdom
-//
-// Render coverage for the QueuedPromptsStrip clear-boundary divider
-// (#1356). The strip lifts up a visual hint when the queued items will
-// fire as separate POSTs because one of them is a clear-command alias.
-
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { QueuedPrompt } from "../../lib/acpTypes";
-import { QueuedPromptsStrip } from "./StructuredView";
+import { QueuedPromptsStrip } from "./PromptStrips";
+import type { QueuedReason } from "./queuedReason";
+
+afterEach(() => {
+  cleanup();
+});
 
 function mk(id: string, text: string): QueuedPrompt {
   return { id, text, queuedAt: "2026-05-21T00:00:00.000Z" };
 }
 
-function renderWithProfile(toolKey: string, queued: QueuedPrompt[]) {
+const IDLE: QueuedReason = { label: "Queued", reason: null, action: "send", soloAction: "send" };
+
+function renderWithProfile(
+  toolKey: string,
+  queued: QueuedPrompt[],
+  opts: {
+    onSendNow?: (prompt: QueuedPrompt) => void;
+    canSendNow?: boolean;
+    onStartAndSend?: () => void;
+    onStopTurn?: () => void;
+    reason?: QueuedReason;
+    agent?: string;
+    blockedReason?: string;
+  } = {},
+) {
+  const profile = profileFor(toolKey);
   return render(
-    <AgentProfileProvider toolKey={toolKey}>
-      <QueuedPromptsStrip queued={queued} onRemove={() => {}} onEdit={() => {}} onClear={() => {}} />
+    <AgentProfileProvider profile={profile}>
+      <QueuedPromptsStrip
+        queued={queued}
+        onRemove={() => {}}
+        onEdit={() => {}}
+        onClear={() => {}}
+        onSendNow={opts.onSendNow ?? (() => {})}
+        canSendNow={opts.canSendNow ?? true}
+        onStartAndSend={opts.onStartAndSend}
+        onStopTurn={opts.onStopTurn}
+        reason={opts.reason ?? IDLE}
+        soloAliases={[...profile.clear_aliases, ...profile.compact_aliases]}
+        agent={opts.agent ?? "Claude Code"}
+        blockedReason={opts.blockedReason}
+      />
     </AgentProfileProvider>,
   );
 }
 
-describe("QueuedPromptsStrip clear-boundary divider (#1356)", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  it("renders a divider above a queued /clear under the claude profile", () => {
-    // Two-entry queue stays under the desktop visibleDefault=2 collapse
-    // threshold so both rows render without an expand click.
-    const { queryAllByTestId } = renderWithProfile("claude", [mk("a", "first"), mk("c", "/clear")]);
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(1);
-  });
-
-  it("renders a divider below a queued /clear when it leads the visible queue", () => {
-    const { queryAllByTestId } = renderWithProfile("claude", [mk("c", "/clear"), mk("b", "second")]);
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(1);
-  });
-
-  it("renders no divider when the queue contains no clear-command aliases", () => {
-    const { queryAllByTestId } = renderWithProfile("claude", [mk("a", "first"), mk("b", "second")]);
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(0);
-  });
-
-  it("renders nothing when the queue is empty", () => {
-    const { container } = renderWithProfile("claude", []);
-    expect(container.firstChild).toBeNull();
-  });
-
-  it("does not render a divider for an agent profile without clear aliases (gemini)", () => {
-    const { queryAllByTestId } = renderWithProfile("gemini", [mk("a", "first"), mk("c", "/clear")]);
-    // gemini's clearAliases are empty; even with `/clear` text in the
-    // queue, the strip should not show a boundary because the agent
-    // does not honour `/clear`.
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(0);
-  });
-
-  it("treats `/new` as a boundary under the codex profile", () => {
-    const { queryAllByTestId } = renderWithProfile("codex", [mk("a", "first"), mk("n", "/new")]);
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(1);
-  });
-
-  it("treats a `/clear` invocation with trailing args as a boundary", () => {
-    const { queryAllByTestId } = renderWithProfile("claude", [mk("a", "first"), mk("c", "/clear --hard")]);
-    expect(queryAllByTestId("queued-clear-boundary")).toHaveLength(1);
-  });
-
-  it("renders the Clear all button when the queue has more than one entry", () => {
-    const { getByRole } = renderWithProfile("claude", [mk("a", "first"), mk("b", "second")]);
-    expect(getByRole("button", { name: /clear all/i })).toBeTruthy();
-  });
-
-  it("omits the Clear all button when the queue has exactly one entry", () => {
-    const { queryByRole } = renderWithProfile("claude", [mk("a", "only")]);
-    expect(queryByRole("button", { name: /clear all/i })).toBeNull();
-  });
-});
-
-describe("QueuedPromptRow attachment indicator (#1833)", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  const withImage: QueuedPrompt = {
-    id: "img",
-    text: "look at this",
-    queuedAt: "2026-05-21T00:00:00.000Z",
-    attachments: [
-      {
-        kind: "image",
-        mimeType: "image/png",
-        dataB64: "aA==",
-        name: "shot.png",
-      },
+describe("QueuedPromptsStrip", () => {
+  it.each([
+    [
+      "a pointer",
+      false,
+      "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.",
     ],
-  };
+    ["a touch-only device", true, "Tap a queued prompt to edit it, then tap ✓ to save."],
+  ])("says how to edit a queued prompt under the rows on %s", (_device, touchOnly, hint) => {
+    const original = window.matchMedia;
+    // Touch-only: a coarse pointer and no fine one, the composer's own test.
+    window.matchMedia = ((media: string) => ({
+      matches: touchOnly ? media === "(pointer: coarse)" : media === "(any-pointer: fine)",
+      media,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      renderWithProfile("claude", [mk("a", "hello")]);
+      expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(hint);
+      // The tooltip stays for a pointer.
+      expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
+    } finally {
+      window.matchMedia = original;
+    }
+  });
 
-  it("renders a thumbnail for an image attachment on a queued row", () => {
+  // jsdom has no layout, so this checks the box classes; the mocked spec measures the rendered box.
+  it("gives every row control a box of at least 32px", () => {
+    const box = (el: HTMLElement) => {
+      const classes = el.className.split(/\s+/);
+      return classes.includes("min-h-8") && classes.includes("min-w-8");
+    };
+    const reason = (action: QueuedReason["action"]): QueuedReason => ({
+      label: "Queued",
+      reason: "x",
+      action,
+      soloAction: action,
+    });
+    const cases: [string, Parameters<typeof renderWithProfile>[2]][] = [
+      ["Send now", {}],
+      ["Stop and send", { reason: reason("stopAndSend"), onStopTurn: () => {} }],
+      ["Start and send", { reason: reason("startAndSend"), onStartAndSend: () => {} }],
+      ["Send now, unavailable", { canSendNow: false }],
+      ["Stop and send, unavailable", { reason: reason("stopAndSend"), onStopTurn: () => {}, canSendNow: false }],
+      // A blocked row renders the unavailable control, whatever its action would be.
+      [
+        "any row while blocked (the unavailable control)",
+        { reason: reason("startAndSend"), onStartAndSend: () => {}, blockedReason: "why" },
+      ],
+    ];
+    for (const [label, opts] of cases) {
+      renderWithProfile("claude", [mk("a", "hello")], opts);
+      const drop = screen.getByTitle("Drop this queued message");
+      expect([label, box(screen.getByTestId("queued-send-now")), box(drop)]).toEqual([label, true, true]);
+      if (opts?.blockedReason)
+        expect(screen.getByTestId("queued-send-now").textContent).not.toContain("Start and send");
+      cleanup();
+    }
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    fireEvent.click(screen.getByRole("button", { name: "Show full queued message" }));
+    expect(box(screen.getByRole("button", { name: "Collapse queued message" }))).toBe(true);
+    cleanup();
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    expect(box(screen.getByRole("button", { name: "Show full queued message" }))).toBe(true);
+    cleanup();
+    renderWithProfile("claude", [mk("a", "hello")]);
+    fireEvent.click(screen.getByRole("button", { name: "hello" }));
+    expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
+  });
+
+  it.each<[string, QueuedPrompt[], string]>([
+    // The Daemon holds confirmed rows, so they send with no tab open.
+    ["Daemon-held rows", [mk("a", "hello")], "Sends when Codex is free, even if you close this tab."],
+    // An unconfirmed row lives only in this browser until it reaches the Daemon.
+    [
+      "a strip with a pending row",
+      [mk("a", "hello"), { ...mk("b", "later"), pending: true }],
+      "A message isn't sent yet. This browser sends it when you're back online or reopen this chat.",
+    ],
+  ])("explains %s in a tooltip that opens on keyboard focus", (_label, queued, tip) => {
+    renderWithProfile("codex", queued, { agent: "Codex" });
+    const header = screen.getByTestId("queued-strip-header");
+    expect(header.hasAttribute("title")).toBe(false);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    act(() => header.focus());
+    expect(document.activeElement).toBe(header);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.textContent).toBe(tip);
+    expect(tooltip.textContent).not.toMatch(/tab stays open|other devices|Three closed chats/);
+  });
+
+  it.each<[string, QueuedReason, string, string | null]>([
+    [
+      "a held queue names why",
+      { label: "Queued", reason: "sends when Codex finishes", action: "stopAndSend", soloAction: "stopAndRun" },
+      "Queued (1)",
+      "· sends when Codex finishes",
+    ],
+    ["an idle queue has no reason", IDLE, "Queued (1)", null],
+    // Offline with a row the Daemon never got: nothing has been sent yet.
+    [
+      "an offline pending row",
+      { label: "Not sent", reason: "sends when this dashboard reconnects", action: "dropOnly", soloAction: "dropOnly" },
+      "Not sent (1)",
+      "· sends when this dashboard reconnects",
+    ],
+  ])("%s", (_label, reason, header, reasonText) => {
+    const { getByTestId, queryByTestId } = renderWithProfile("claude", [mk("a", "hello")], { reason });
+    const headerEl = getByTestId("queued-strip-header");
+    expect(headerEl.textContent?.startsWith(header)).toBe(true);
+    expect(queryByTestId("queued-strip-reason")?.textContent ?? null).toBe(reasonText);
+    // The header reads at the validated subtle contrast, not the dimmer token.
+    expect(headerEl.closest("div")?.outerHTML).not.toContain("text-text-dim");
+  });
+
+  // Two entries stay under the desktop collapse threshold, so both rows render.
+  it.each([
+    ["claude", ["first", "/clear"], 1],
+    ["claude", ["/clear", "second"], 1],
+    ["claude", ["first", "second"], 0],
+    ["claude", ["first", "/clear --hard"], 1],
+    // The drain runs a compact command on its own, like a clear.
+    ["claude", ["first", "/compact"], 1],
+    ["codex", ["first", "/new"], 1],
+    // gemini has no clear aliases, so `/clear` text is not a boundary.
+    ["gemini", ["first", "/clear"], 0],
+  ])("%s queue %o renders %i solo-command dividers", (tool, texts, dividers) => {
+    const { queryAllByTestId } = renderWithProfile(
+      tool,
+      texts.map((t, i) => mk(String(i), t)),
+    );
+    expect(queryAllByTestId("queued-solo-boundary")).toHaveLength(dividers);
+  });
+
+  it.each([
+    [["only"], false],
+    [["first", "second"], true],
+  ])("Clear all for %o: %s", (texts, shown) => {
+    const { queryByRole } = renderWithProfile(
+      "claude",
+      texts.map((t, i) => mk(String(i), t)),
+    );
+    expect(queryByRole("button", { name: /clear all/i }) !== null).toBe(shown);
+  });
+
+  // A message row and a solo command row side by side, as the Daemon would queue them.
+  it.each<[string, QueuedReason["action"], QueuedReason["soloAction"], [string, string], [string, string]]>([
+    [
+      "idle",
+      "send",
+      "send",
+      ["Send this queued message now", "send:go"],
+      ["Send this queued message now", "send:/compact"],
+    ],
+    // A steerable turn takes the message now, but the command needs the turn stopped first.
+    ["a steerable turn", "send", "stopAndRun", ["Send this queued message now", "send:go"], ["Stop and run", "stop"]],
+    [
+      "a turn that can't be steered",
+      "stopAndSend",
+      "stopAndRun",
+      ["Stop and send", "send:go"],
+      ["Stop and run", "stop"],
+    ],
+    ["a stopped Worker", "startAndSend", "startAndSend", ["Start and send", "start"], ["Start and send", "start"]],
+  ])("during %s, rows offer %s and %s", (_label, action, soloAction, plain, solo) => {
+    const calls: string[] = [];
+    const buttons = renderWithProfile("claude", [mk("a", "go"), mk("b", "/compact")], {
+      reason: { label: "Queued", reason: "why", action, soloAction },
+      onSendNow: (p) => calls.push(`send:${p.text}`),
+      onStartAndSend: () => calls.push("start"),
+      onStopTurn: () => calls.push("stop"),
+    }).getAllByTestId("queued-send-now");
+    for (const [btn, [name, call]] of [
+      [buttons[0], plain],
+      [buttons[1], solo],
+    ] as const) {
+      expect(btn.getAttribute("aria-label") ?? btn.textContent).toBe(name);
+      expect(btn.getAttribute("aria-disabled")).toBeNull();
+      // Text labels read at a contrast-validated token; the unread hue stays on the row's outline.
+      if (!btn.getAttribute("aria-label")) {
+        expect(btn.className).toContain("text-text-primary");
+        expect(btn.className).not.toContain("text-status-unread");
+      }
+      calls.length = 0;
+      fireEvent.click(btn);
+      expect(calls).toEqual([call]);
+    }
+  });
+
+  it("blocks Start and send with the composer's reason while the container is gone", () => {
+    const calls: string[] = [];
+    const why = "Recreate the container to send messages.";
+    const buttons = renderWithProfile("claude", [mk("a", "go"), mk("b", "/compact")], {
+      reason: { label: "Queued", reason: "why", action: "startAndSend", soloAction: "startAndSend" },
+      onStartAndSend: () => calls.push("start"),
+      blockedReason: why,
+    }).getAllByTestId("queued-send-now");
+    for (const btn of buttons) {
+      expect([btn.getAttribute("aria-disabled"), btn.getAttribute("aria-label")]).toEqual(["true", why]);
+      fireEvent.click(btn);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it.each<[string, Partial<QueuedReason>, boolean, string | null]>([
+    [
+      "compacting",
+      {
+        reason: "sends after compacting",
+        action: "disabled",
+        disabledReason: "Waiting: this message sends after compacting",
+      },
+      true,
+      "Waiting: this message sends after compacting",
+    ],
+    // A new Session can't send yet: the strip's reason explains the wait instead of a generic hint.
+    [
+      "a starting Session",
+      { reason: "sends when Claude Code is ready" },
+      false,
+      "Waiting: this message sends when Claude Code is ready",
+    ],
+    ["no live connection", {}, false, "Send now needs this dashboard connected and the Agent running"],
+    // A "held …" reason isn't a sentence after "this message", so the connection hint stands.
+    [
+      "a held rate limit",
+      { reason: "held until you resume: auto-resume is off" },
+      false,
+      "Send now needs this dashboard connected and the Agent running",
+    ],
+    ["a free Agent", {}, true, null],
+  ])("Send now during %s", (_label, over, canSendNow, waiting) => {
+    const sent: QueuedPrompt[] = [];
+    const reason = { ...IDLE, ...over, soloAction: over.action ?? IDLE.soloAction };
+    const btn = renderWithProfile("claude", [mk("a", "go")], {
+      reason,
+      canSendNow,
+      onSendNow: (p) => sent.push(p),
+    }).getByTestId("queued-send-now");
+    // `aria-disabled` keeps the button focusable, so its tooltip and name can say why.
+    expect((btn as HTMLButtonElement).disabled).toBe(false);
+    expect(btn.getAttribute("aria-disabled")).toBe(waiting ? "true" : null);
+    expect(btn.getAttribute("aria-label")).toBe(waiting ?? "Send this queued message now");
+    fireEvent.click(btn);
+    expect(sent).toHaveLength(waiting ? 0 : 1);
+  });
+
+  it("hides the row action when the row can only be dropped", () => {
+    const reason: QueuedReason = { label: "Not sent", reason: "x", action: "dropOnly", soloAction: "dropOnly" };
+    expect(renderWithProfile("claude", [mk("a", "go")], { reason }).queryByTestId("queued-send-now")).toBeNull();
+  });
+
+  it("renders a thumbnail for an image attachment and no strip for text-only rows", () => {
+    const withImage: QueuedPrompt = {
+      ...mk("img", "look at this"),
+      attachments: [{ kind: "image", mimeType: "image/png", dataB64: "aA==", name: "shot.png" }],
+    };
     const { getByTestId, getByAltText } = renderWithProfile("claude", [withImage]);
     expect(getByTestId("queued-attachments")).toBeTruthy();
-    const img = getByAltText("shot.png") as HTMLImageElement;
-    expect(img.src).toContain("data:image/png;base64,aA==");
-  });
-
-  it("renders no attachment strip for a text-only queued row", () => {
-    const { queryByTestId } = renderWithProfile("claude", [mk("a", "plain text")]);
-    expect(queryByTestId("queued-attachments")).toBeNull();
-  });
-});
-
-describe("QueuedPromptRow expanded-state bounds (#1642)", () => {
-  afterEach(() => {
+    expect((getByAltText("shot.png") as HTMLImageElement).src).toContain("data:image/png;base64,aA==");
     cleanup();
+    expect(renderWithProfile("claude", [mk("a", "plain text")]).queryByTestId("queued-attachments")).toBeNull();
   });
 
-  // A multi-thousand-char paste: trips isQueuedPromptLong (>160 chars) so
-  // the row gets the clamp + "…" affordance.
-  const hugePaste = "lorem ipsum ".repeat(500);
-
-  it("clamps a long collapsed prompt and offers the expand affordance", () => {
-    const { getByTitle, getByRole } = renderWithProfile("claude", [mk("a", hugePaste)]);
+  it("clamps a long prompt, then bounds the expanded text in a scroll box with the toggle outside it", () => {
+    const { getByTitle, getByRole } = renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(500))]);
     const textButton = getByTitle("Click to edit");
     expect(textButton.className).toContain("line-clamp-3");
-    // `block` must NOT co-exist with `line-clamp-3`: its `display:block`
-    // wins the cascade over line-clamp's `-webkit-box` and silently kills
-    // the clamp, rendering the whole paste. See #1642.
+    // `block` would override line-clamp's -webkit-box display and render the whole paste.
     expect(textButton.className.split(/\s+/)).not.toContain("block");
-    // Collapsed affordance is the "…" toggle.
-    expect(getByRole("button", { name: "Show full queued prompt" })).toBeTruthy();
-  });
 
-  it("bounds the expanded prompt to a scrollable box so it cannot grow the strip", () => {
-    const { getByTitle, getByRole } = renderWithProfile("claude", [mk("a", hugePaste)]);
-    fireEvent.click(getByRole("button", { name: "Show full queued prompt" }));
-
-    // Clamp is gone once expanded.
-    const textButton = getByTitle("Click to edit");
-    expect(textButton.className).not.toContain("line-clamp-3");
-
-    // The text now lives inside a height-capped, scrollable wrapper, so a
-    // huge paste scrolls in place instead of pushing the composer off-screen.
-    const box = textButton.parentElement as HTMLElement;
+    fireEvent.click(getByRole("button", { name: "Show full queued message" }));
+    expect(getByTitle("Click to edit").className).not.toContain("line-clamp-3");
+    const box = getByTitle("Click to edit").parentElement as HTMLElement;
     expect(box.className).toContain("max-h-48");
     expect(box.className).toContain("overflow-y-auto");
-  });
-
-  it("keeps the Show less toggle outside the scrollable region so it stays reachable", () => {
-    const { getByTitle, getByRole } = renderWithProfile("claude", [mk("a", hugePaste)]);
-    fireEvent.click(getByRole("button", { name: "Show full queued prompt" }));
-
-    const collapseToggle = getByRole("button", {
-      name: "Collapse queued prompt",
-    });
+    const collapseToggle = getByRole("button", { name: "Collapse queued message" });
     expect(collapseToggle.textContent).toBe("Show less");
-
-    // The toggle must be a sibling of the capped box, not a descendant of
-    // it; otherwise it would scroll away with the paste and get buried.
-    const box = getByTitle("Click to edit").parentElement as HTMLElement;
     expect(box.contains(collapseToggle)).toBe(false);
   });
 });

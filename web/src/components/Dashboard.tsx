@@ -1,37 +1,88 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { isSessionActive } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import { AOE_BRAND_MARK_COLORS, AOE_BRAND_MARK_TEXT_SHADOW } from "../lib/brandMark";
-import { TOUR_ANCHORS, type TourAnchorId } from "../lib/tourSteps";
+import { DashboardSuggestions } from "./DashboardSuggestions";
+import { SuggestionsSetupHint } from "./SuggestionsSetupHint";
+import type { WizardPrefill } from "./session-wizard/SessionWizard";
+import { PluginCards, PluginHomePanes } from "./plugin/PluginSlots";
+import { usePluginUiEntries } from "../lib/pluginUiContext";
+import { globalEntries } from "../lib/pluginUi";
+import { StrokeIcon } from "./icons";
+import { BUTTON_PRIMARY, CARD } from "../lib/surfaces";
+import { DOCS_URL } from "../lib/appMenu";
 
 interface Props {
   sessions: SessionResponse[];
+  /** Opens a Session a suggestion already started. */
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
-  onCloneFromUrl: () => void;
-  onToggleSidebar: () => void;
+  /** False until the first session list answers, so a returning user never sees the empty state flash. Defaults to
+   *  true. */
+  sessionsLoaded?: boolean;
+  /** False in CityHall client mode, where the suggestions setup hint is hidden. Defaults to true. See #7. */
+  canManageProjects?: boolean;
   readOnly?: boolean;
+  /** Both required to show the Suggested sessions section. */
+  onPrepareSuggestion?: (prefill: WizardPrefill) => void;
+  onEditSuggestionPreset?: (providerId: string, criterion: string) => void;
+  canLinkSuggestions?: boolean;
+  /** False in CityHall: suggestions are read-only there. Defaults to true. */
+  canManageSuggestions?: boolean;
+  onViewAllSuggestions?: () => void;
+  /** Opens Settings > Plugins > Marketplace filtered to Suggestions; the first-run hint shows only when set. */
+  onOpenSuggestionsMarketplace?: () => void;
 }
 
-export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSidebar, readOnly }: Props) {
+export function Dashboard({
+  sessions,
+  onSelectSession,
+  onNewSession,
+  sessionsLoaded = true,
+  readOnly,
+  canManageProjects = true,
+  onPrepareSuggestion,
+  onEditSuggestionPreset,
+  canLinkSuggestions,
+  canManageSuggestions = true,
+  onViewAllSuggestions,
+  onOpenSuggestionsMarketplace,
+}: Props) {
+  // Bumped when the setup sheet finishes so the Suggested section refetches.
+  const [suggestionsEpoch, setSuggestionsEpoch] = useState(0);
+  // Null while the Suggested section's first load is out, so the action panes never flash in ahead of it.
+  const [suggestionsShowItems, setSuggestionsShowItems] = useState<boolean | null>(
+    onPrepareSuggestion && onViewAllSuggestions ? null : false,
+  );
+  const hasHomePanes = globalEntries(usePluginUiEntries(), "home-pane").length > 0;
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const stats = useMemo(() => {
     const projects = new Set<string>();
+    let total = 0;
     let active = 0;
     let waiting = 0;
     let errors = 0;
     for (const s of sessions) {
+      // Trashed sessions are conceptually deleted (the sidebar buckets them into a dedicated Trash section, out of
+      // the active/archived buckets), so they must not skew this summary: a session left in an Error state does
+      // not matter once it is in the trash.
+      if (s.trashed_at) continue;
+      total++;
       projects.add(s.main_repo_path || s.project_path);
       if (isSessionActive(s, idleDecayWindowMs)) active++;
       if (s.status === "Waiting") waiting++;
       if (s.status === "Error") errors++;
     }
-    return { active, waiting, errors, projects: projects.size };
+    return { total, active, waiting, errors, projects: projects.size };
   }, [idleDecayWindowMs, sessions]);
-
   return (
-    <div className="flex-1 flex flex-col items-center justify-center bg-surface-950 px-4">
+    <div
+      className="flex-1 flex flex-col items-center justify-start overflow-y-auto bg-surface-950 px-4 py-6 md:justify-center md:py-0"
+      // Bottom home-indicator clearance: the App root no longer reserves it
+      // (see index.css .safe-area-inset). Collapses to the base gap off-device.
+      style={{ paddingBottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
+    >
       {/* Logo + Title */}
       <svg viewBox="0 0 128 128" className="w-12 h-12 md:w-16 md:h-16 mb-3" aria-hidden="true">
         <defs>
@@ -89,8 +140,8 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
       </div>
 
       {/* Session summary for returning users */}
-      {sessions.length > 0 && (
-        <div className="flex items-center gap-2 text-xs font-mono text-text-muted mb-6">
+      {stats.total > 0 && (
+        <div className="flex items-center gap-2 text-meta text-text-secondary mb-6">
           {stats.active > 0 && <span className="text-status-running">{stats.active} running</span>}
           {stats.waiting > 0 && <span className="text-status-waiting">{stats.waiting} waiting</span>}
           {stats.errors > 0 && (
@@ -99,46 +150,51 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
             </span>
           )}
           <span>
-            {sessions.length} session{sessions.length !== 1 ? "s" : ""} across {stats.projects} project
+            {stats.total} session{stats.total !== 1 ? "s" : ""} across {stats.projects} project
             {stats.projects !== 1 ? "s" : ""}
           </span>
         </div>
       )}
 
-      {/* Mobile sidebar toggle */}
-      <button
-        onClick={onToggleSidebar}
-        className="md:hidden mb-4 w-full max-w-md px-4 py-2.5 rounded-lg bg-surface-900 border border-surface-700/40 text-text-secondary text-sm flex items-center justify-center gap-2 cursor-pointer hover:bg-surface-850 active:bg-surface-800 transition-colors"
-      >
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <rect x="3" y="3" width="18" height="18" rx="2" />
-          <line x1="9" y1="3" x2="9" y2="21" />
-        </svg>
-        Show sessions
-      </button>
+      {/* Panes the user installed outrank suggestions. Renders nothing until a plugin pushes one. */}
+      <PluginHomePanes />
 
-      {/* Action panes */}
+      {onPrepareSuggestion && onViewAllSuggestions && (
+        <DashboardSuggestions
+          key={suggestionsEpoch}
+          focusHeading={suggestionsEpoch > 0}
+          readOnly={readOnly || !canManageSuggestions}
+          cityhall={!canManageSuggestions}
+          onPrepare={onPrepareSuggestion}
+          onEditPreset={onEditSuggestionPreset}
+          canLink={canLinkSuggestions}
+          onViewAll={onViewAllSuggestions}
+          onOpenSession={onSelectSession}
+          sessions={sessions}
+          onShowsItems={setSuggestionsShowItems}
+        />
+      )}
+
+      {/* Action panes; nothing until the session list answers, so neither state flashes for the other. Once the
+          page has content, they step aside: New session stays in the sidebar and on n, Docs in the ⋯ menu. */}
       {readOnly ? (
         <div className="max-w-sm w-full">
-          <p className="text-xs text-text-dim text-center mb-3">This dashboard is in read-only mode.</p>
-          <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
-            href="https://www.agent-of-empires.com/docs"
-            icon="book"
-          />
+          <p className="text-[13px] md:text-body text-text-secondary text-center mb-3">
+            This dashboard is in read-only mode.
+          </p>
+          <ActionPane title="Docs" subtitle="Guides and reference" href={DOCS_URL} icon="book" />
         </div>
-      ) : (
+      ) : !sessionsLoaded ? null : stats.total === 0 ? (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-[13px] md:text-body text-text-secondary">
+          <span>No sessions yet.</span>
+          <button type="button" onClick={onNewSession} data-testid="dashboard-new-session" className={BUTTON_PRIMARY}>
+            New session
+          </button>
+          <span className="hidden md:inline text-meta text-text-dim">
+            or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
+          </span>
+        </div>
+      ) : hasHomePanes || suggestionsShowItems !== false ? null : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full">
           <ActionPane
             title="New session"
@@ -146,21 +202,25 @@ export function Dashboard({ sessions, onNewSession, onCloneFromUrl, onToggleSide
             onClick={onNewSession}
             icon="folder"
             featured
-            dataTour={TOUR_ANCHORS.dashboardNewSession}
           />
-          <ActionPane title="Clone URL" subtitle="Clone a repo from a URL" onClick={onCloneFromUrl} icon="git" />
-          <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
-            href="https://www.agent-of-empires.com/docs"
-            icon="book"
-          />
+          <ActionPane title="Docs" subtitle="Guides and reference" href={DOCS_URL} icon="book" />
         </div>
       )}
 
-      {/* Keyboard hint (desktop only) */}
-      {!readOnly && (
-        <p className="mt-4 text-[11px] font-mono text-text-dim hidden md:block">
+      {!readOnly && canManageProjects && onOpenSuggestionsMarketplace && stats.total > 0 && (
+        <SuggestionsSetupHint
+          onOpenMarketplace={onOpenSuggestionsMarketplace}
+          onFinished={() => setSuggestionsEpoch((n) => n + 1)}
+        />
+      )}
+
+      {/* Plugin-contributed dashboard cards (#2366). Renders nothing (and adds
+          no spacing) until a plugin pushes a card. */}
+      <PluginCards />
+
+      {/* Keyboard hint (desktop only); the empty state carries its own. */}
+      {!readOnly && sessionsLoaded && stats.total > 0 && (
+        <p className="mt-4 text-meta text-text-dim hidden md:block">
           press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
           session
         </p>
@@ -176,95 +236,53 @@ function ActionPane({
   href,
   icon,
   featured,
-  dataTour,
 }: {
   title: string;
   subtitle: string;
   onClick?: () => void;
   href?: string;
-  icon: "folder" | "git" | "book";
+  icon: "folder" | "book";
   featured?: boolean;
-  dataTour?: TourAnchorId;
 }) {
   const iconSvg = {
     folder: (
-      <svg
-        width="24"
-        height="24"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="text-brand-500"
-        aria-hidden="true"
-      >
+      <StrokeIcon size={24} strokeWidth="1.5" className="text-brand-500" hidden>
         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-      </svg>
-    ),
-    git: (
-      <svg
-        width="24"
-        height="24"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="text-brand-500"
-        aria-hidden="true"
-      >
-        <circle cx="12" cy="18" r="3" />
-        <circle cx="6" cy="6" r="3" />
-        <circle cx="18" cy="6" r="3" />
-        <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
-        <line x1="12" y1="12" x2="12" y2="15" />
-      </svg>
+      </StrokeIcon>
     ),
     book: (
-      <svg
-        width="24"
-        height="24"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        className="text-brand-500"
-        aria-hidden="true"
-      >
+      <StrokeIcon size={24} strokeWidth="1.5" className="text-brand-500" hidden>
         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-      </svg>
+      </StrokeIcon>
     ),
   };
 
-  const classes = `flex flex-col items-start gap-2 px-4 rounded-lg bg-surface-900 border border-surface-700/40 transition-colors cursor-pointer hover:border-brand-600/40 hover:bg-surface-850 active:bg-surface-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 ${
-    featured ? "md:col-span-2 md:row-span-2 py-6" : "py-4"
+  const classes = `${CARD} flex flex-col items-start gap-2 transition-colors cursor-pointer hover:border-brand-600/40 hover:bg-surface-800 active:bg-surface-700/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 ${
+    featured ? "md:col-span-2 py-6" : "py-4"
   }`;
+
+  const content = (
+    <>
+      {iconSvg[icon]}
+      <div>
+        <p className={`font-medium text-text-primary ${featured ? "text-base" : "text-sm"}`}>{title}</p>
+        <p className="text-[13px] md:text-body text-text-secondary mt-0.5">{subtitle}</p>
+      </div>
+    </>
+  );
 
   if (href) {
     return (
-      <a href={href} target="_blank" rel="noopener noreferrer" data-tour={dataTour} className={classes}>
-        {iconSvg[icon]}
-        <div>
-          <p className={`font-medium text-text-primary ${featured ? "text-base" : "text-sm"}`}>{title}</p>
-          <p className="text-xs text-text-muted mt-0.5">{subtitle}</p>
-        </div>
+      <a href={href} target="_blank" rel="noopener noreferrer" className={classes}>
+        {content}
       </a>
     );
   }
 
   return (
-    <button onClick={onClick} data-tour={dataTour} className={`text-left ${classes}`}>
-      {iconSvg[icon]}
-      <div>
-        <p className={`font-medium text-text-primary ${featured ? "text-base" : "text-sm"}`}>{title}</p>
-        <p className="text-xs text-text-muted mt-0.5">{subtitle}</p>
-      </div>
+    <button onClick={onClick} className={`text-left ${classes}`}>
+      {content}
     </button>
   );
 }

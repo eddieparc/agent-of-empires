@@ -1,53 +1,38 @@
 //! Main TUI application
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    MouseButton, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use futures_util::StreamExt;
 use ratatui::prelude::*;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 
-use super::attached_status_hooks::AttachedStatusHookWatcher;
-use super::home::{HomeView, TerminalMode};
-use super::status_poller::StatusUpdate;
+use super::home::update_bar::{DrawnBar, UpdateBar};
+use super::home::{bindings, HomeView, TerminalMode};
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
-use crate::session::{get_update_settings, save_config, Config};
+use crate::session::config::AppStateConfig;
+use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
+use crate::util::open_url::open_url;
 
-/// Minimum elapsed time between considering periodic update re-checks.
-/// The main loop runs at ~20Hz; gating on this gap keeps the per-iteration
-/// `get_update_settings()` config read off the hot path while still
-/// re-evaluating well under any realistic `check_interval_hours` setting.
+/// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
 
-/// Floor for the periodic re-check interval. The settings TUI validator
-/// rejects `check_interval_hours = 0`, but a user could still land in that
-/// state by hand-editing the config file. Without a floor, the periodic
-/// re-check would fire once per `UPDATE_CHECK_THROTTLE_GAP` (60s) and the
-/// underlying `check_for_update` cache TTL would also be zero, defeating
-/// the cache and hitting GitHub on every tick. One hour is generous; users
-/// who genuinely want hourly checks set `check_interval_hours = 1` and get
-/// the same effect via the normal path.
-const MIN_PERIODIC_RECHECK_INTERVAL: Duration = Duration::from_secs(3600);
+const PERIODIC_RECHECK_INTERVAL: Duration =
+    Duration::from_secs(crate::update::UPDATE_CHECK_INTERVAL_HOURS * 3600);
 
-/// Inter-key timeout for the paste-burst detector. After any printable Char
-/// or Enter, the event loop polls for the next event with this timeout; if
-/// another burst-candidate arrives before the deadline, it joins the burst.
-/// Mosh strips bracketed-paste markers, so dictation from iOS clients lands
-/// as a tightly-packed stream of individual key events; 5ms is comfortably
-/// wider than a Mosh paste's inter-key gap and well under any human typing
-/// rhythm, so it discriminates between paste and typing without making
-/// single-key shortcuts feel laggy.
+/// Inter-key gap under which printable keys join a paste burst. Mosh strips
+/// bracketed-paste markers, so pastes arrive as a tight stream of key events.
 const PASTE_BURST_INTER_KEY_MS: u64 = 5;
 
-/// Minimum length (in burst-candidate events) for an accumulated burst to be
-/// routed through `handle_paste`. Shorter accumulations are replayed as
-/// individual key events so genuine typing isn't mistaken for a paste.
+/// Shorter bursts are replayed as individual keys so typing isn't mistaken for a paste.
 const PASTE_BURST_MIN_LEN: usize = 3;
 
 struct UpdateStatus {
@@ -78,102 +63,173 @@ impl UpdateStatus {
     }
 }
 
+pub type TuiBackend = crate::tui::hyperlink::HyperlinkBackend<std::io::Stdout>;
+
 pub struct App {
     home: HomeView,
+    tool_detection: Option<ToolDetection>,
+    available_tools_rx: Option<tokio::sync::oneshot::Receiver<DetectedTools>>,
+    pending_forced_tool_detection: bool,
+    startup_dialogs_pending: bool,
+    suppress_first_run_dialogs: bool,
+    force_update_check: bool,
     should_quit: bool,
     theme: Theme,
+    /// Guards `set_theme`: the config watcher re-dispatches the theme on every
+    /// save, and a needless apply forces a flickering full clear.
+    theme_name: String,
+    theme_palette_mode: bool,
     needs_redraw: bool,
     update_info: Option<UpdateInfo>,
     update_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<UpdateInfo>>>,
     update_status: Option<UpdateStatus>,
     update_status_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
-    /// Latest version the user dismissed via Ctrl+x. Persisted to
-    /// `app_state.dismissed_update_version` so the snooze survives
-    /// `aoe` restarts (per #1140). The banner stays hidden while the
-    /// fetched latest_version equals this value, and returns
-    /// automatically when a newer release ships.
+    /// Snoozed via Ctrl+x until a newer release ships.
     dismissed_update_version: Option<String>,
-    /// A newer sandbox image detected in its registry, surfaced as the
-    /// lowest-priority bottom banner (below app-update and transient status).
-    /// `None` until the background check finds a drift the user hasn't snoozed.
     image_update: Option<ImageUpdate>,
-    image_update_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<Option<ImageUpdate>>>>,
-    /// In-flight `docker pull` of the sandbox image, kicked off when the user
-    /// accepts the banner's confirm. Result promotes into a transient toast.
+    image_update_rx: Option<
+        tokio::sync::oneshot::Receiver<anyhow::Result<crate::containers::image_update::ImageCheck>>,
+    >,
     image_pull_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
-    /// Registry digest the user dismissed via Ctrl+x on the image banner.
-    /// Persisted to `app_state.dismissed_image_digest`; the banner stays hidden
-    /// while the registry still resolves to this digest.
+    /// Snoozed via Ctrl+x while the registry still resolves to this digest.
     dismissed_image_digest: Option<String>,
-    /// Held in an Option so `with_raw_mode_disabled` can drop it before
-    /// spawning child processes. Crossterm's EventStream runs a background
-    /// reader thread on stdin; if it's alive when tmux attach-session starts,
-    /// the two compete for stdin and tmux fails to initialize its client.
+    /// The update bar's last drawn line: the only one its keys act on.
+    drawn_bar: Option<DrawnBar>,
+    /// Optional so it can be dropped before spawning children: its stdin
+    /// reader thread would compete with `tmux attach`.
     event_stream: Option<EventStream>,
-    /// Tracks whether we currently have xterm mouse-tracking enabled. The TUI
-    /// turns it off while a copy-friendly surface is open (`HomeView::
-    /// wants_text_selection`) so users can drag-select natively, then turns
-    /// it back on when the surface dismisses. Default true to match the
-    /// startup `EnableMouseCapture` in `tui::run`.
+    /// Whether xterm mouse tracking is engaged right now.
     mouse_captured: bool,
-    /// Whether the resolved config permits xterm mouse tracking (the
-    /// `session.mouse_capture` field plus the `AOE_MOUSE_CAPTURE` backstop).
-    /// This is permission, not live state: `mouse_captured` tracks whether
-    /// tracking is actually engaged right now. Refreshed from disk on the
-    /// periodic reload so toggling Settings > Interaction > Mouse Capture takes
-    /// effect without a restart. When false, `sync_mouse_capture` keeps xterm
-    /// tracking off entirely.
+    /// Whether config permits mouse tracking at all.
     mouse_capture_allowed: bool,
-    /// True when running under Mosh (`MOSH_CONNECTION` set). Mosh mangles
-    /// xterm mouse-tracking escapes, so `tui::run` skips the startup
-    /// `EnableMouseCapture` and `sync_mouse_capture` must not re-enable
-    /// tracking mid-session either.
+    host_title: super::host_title::HostTitleTracker,
+    /// Mosh mangles mouse-tracking escapes, so capture is never enabled under it.
     mosh_active: bool,
-    /// Set by `Action::OpenStructuredView` so the async main loop can pick it
-    /// up and enter the acp view (which needs `event_stream` access
-    /// the sync `execute_action` can't lend out).
-    #[cfg(feature = "serve")]
+    // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
-    /// Version of the install currently being attempted (auto or manual).
-    /// Set when the install task is spawned; transferred to
-    /// `last_installed_version_in_session` on confirmed success in
-    /// `poll_update_status`. Cleared on failure so the user can retry.
+    pending_view_switch: Option<String>,
+
+    pending_smart_rename: Option<String>,
+    daemon_restart: Option<DaemonRestart>,
+    dashboard_stop_request: Option<DashboardStopRequest>,
+    dashboard_stop: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    dashboard_launch: Option<
+        tokio::sync::oneshot::Receiver<
+            Result<crate::cli::serve::TuiDashboardLaunch, crate::tui::dialogs::ServeLaunchFailure>,
+        >,
+    >,
+    /// Debounce for structured preview-on-select, so fast navigation doesn't
+    /// connect a WebSocket per keystroke.
+    preview_mount_pending: Option<(String, std::time::Instant)>,
+    /// A preview mount in flight and the row it targets. Connecting replays the
+    /// session's whole transcript, so it runs off the event loop.
+    structured_mount: Option<(
+        String,
+        tokio::sync::oneshot::Receiver<
+            Result<crate::tui::structured_view::embedded::EmbeddedView, String>,
+        >,
+    )>,
+    /// The row whose mount failed, so reselecting it doesn't retry every tick.
+    structured_mount_failed: Option<String>,
+    /// Set when Enter asked for a row whose mount was already in flight: the
+    /// completion takes over the screen instead of a second connect replaying it.
+    structured_mount_activate: Option<String>,
+    /// The row whose in-flight mount just took the screen for Enter: the run
+    /// loop delivers paste buffered for it once the poll returns.
+    structured_paste_drain: Option<String>,
     pending_install_version: Option<String>,
-    /// Version we successfully installed this session. The running binary's
-    /// compile-time `CARGO_PKG_VERSION` stays at the old value until
-    /// restart, so without this guard every periodic re-check (#1471) would
-    /// surface the same release again: as an auto-install loop in auto
-    /// mode, and as a re-appearing banner in notify mode. A genuinely newer
-    /// release clears the guard automatically because the version string
-    /// differs. Single-process scope; on restart the new binary's
-    /// `CARGO_PKG_VERSION` makes the underlying check return "no update".
+    /// The running binary keeps its old version until restart, so this stops
+    /// periodic re-checks from re-offering a release we already installed.
     last_installed_version_in_session: Option<String>,
 }
 
-/// Check if the app version changed and return the previous version if changelog should be shown.
-/// This is called before App::new to allow async cache refresh.
-pub fn check_version_change() -> Result<Option<String>> {
-    let config = Config::load_or_warn();
-    let current_version = env!("CARGO_PKG_VERSION");
+/// What the detection worker reports: the terminal tools, and whether the
+/// bundled adapter could start a turn.
+#[derive(Debug)]
+struct DetectedTools {
+    tools: AvailableTools,
+    detection: crate::acp::quickstart::Detection,
+}
 
-    if config.app_state.has_seen_welcome
-        && config.app_state.last_seen_version.as_deref() != Some(current_version)
-    {
-        Ok(config.app_state.last_seen_version)
-    } else {
-        Ok(None)
+struct ToolDetection {
+    cancel: tokio_util::sync::CancellationToken,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ToolDetection {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // The worker reaps its independently grouped probe before the TUI can exit.
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                tracing::warn!(target: "tui.startup", "agent detection worker panicked during shutdown");
+            }
+        }
     }
 }
 
+fn theme_apply_needed(current: (&str, bool), next: (&str, bool)) -> bool {
+    current != next
+}
+
+/// Ignores SIGINT/SIGQUIT while alive. With raw mode off for a child process,
+/// Ctrl+C would otherwise kill aoe and every session it manages.
+#[cfg(unix)]
+struct IgnoreSignalsGuard {
+    prev_sigint: Option<nix::sys::signal::SigAction>,
+    prev_sigquit: Option<nix::sys::signal::SigAction>,
+}
+
+#[cfg(unix)]
+impl IgnoreSignalsGuard {
+    fn new() -> Self {
+        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+
+        let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+
+        // SAFETY: SIG_IGN is async-signal-safe per POSIX, which is the only
+        // requirement for sigaction calls made outside a signal handler.
+        let prev_sigint = unsafe { sigaction(Signal::SIGINT, &ignore) }
+            .inspect_err(|e| tracing::warn!(target: "tui.input", "Failed to ignore SIGINT: {}", e))
+            .ok();
+        // SAFETY: see above.
+        let prev_sigquit = unsafe { sigaction(Signal::SIGQUIT, &ignore) }
+            .inspect_err(|e| tracing::warn!(target: "tui.input", "Failed to ignore SIGQUIT: {}", e))
+            .ok();
+
+        Self {
+            prev_sigint,
+            prev_sigquit,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IgnoreSignalsGuard {
+    fn drop(&mut self) {
+        use nix::sys::signal::{sigaction, Signal};
+
+        if let Some(prev) = self.prev_sigint.take() {
+            // SAFETY: restoring a saved disposition only mutates process-wide signal state.
+            let _ = unsafe { sigaction(Signal::SIGINT, &prev) };
+        }
+        if let Some(prev) = self.prev_sigquit.take() {
+            // SAFETY: see above.
+            let _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
+        }
+    }
+}
+
+fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
+    live_send_active && !has_overlay
+}
+
 impl App {
-    /// Is this key event a candidate for paste-burst accumulation?
-    /// Printable ASCII Char or Enter, with no modifiers (or shift only).
-    /// Burst detection ignores Ctrl/Alt-modified chords because those
-    /// are genuine intentional shortcuts and never come from a paste-burst.
-    /// Enter is included so embedded CR/LF inside a Mosh-stripped paste
-    /// (voice/dictation often inserts sentence-break newlines) gets
-    /// captured into the burst as \n instead of breaking it in two and
-    /// firing Submit/select on the deferred Enter.
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.update_status = Some(UpdateStatus::transient(text.into()));
+    }
+    /// Printable ASCII or Enter with no modifier other than Shift. Enter is
+    /// included so newlines inside a Mosh-stripped paste stay in the burst.
     fn is_burst_candidate(key: &KeyEvent) -> bool {
         let mods = key.modifiers;
         let mods_ok = mods.is_empty() || mods == KeyModifiers::SHIFT;
@@ -187,8 +243,6 @@ impl App {
         }
     }
 
-    /// Translate a burst-candidate key event back to its text byte for the
-    /// accumulated burst string. Char yields the char; Enter yields '\n'.
     fn burst_char_for(key: &KeyEvent) -> Option<char> {
         match key.code {
             KeyCode::Char(c) => Some(c),
@@ -197,31 +251,19 @@ impl App {
         }
     }
 
-    /// Peel a trailing Enter off a paste burst so plain-Enter Submit
-    /// semantics survive when the user types or dictates fast enough to
-    /// pump everything through the burst path.
-    ///
-    /// Without this peel, an "hi<Enter>" with sub-5ms key gaps
-    /// (fast typing, clipboard paste with trailing newline, VoiceInk
-    /// dictation that punctuates with a return) lands as a single
-    /// burst `[h, i, Enter]` whose string is `"hi\n"`. The current
-    /// code forwards that whole string through `handle_paste`, which
-    /// inserts `\n` as a literal newline in the textarea, so the
-    /// `Enter` never reaches the dialog's Submit branch and the
-    /// message never sends.
-    ///
-    /// The fix preserves embedded `\n` (mid-burst sentence breaks from
-    /// Mosh-stripped voice paste; the original reason Enter was added
-    /// to `is_burst_candidate`) and only peels the trailing Enter,
-    /// which is intent-to-submit, not data.
-    ///
-    /// Returns `(paste_text, trailing_enter)`:
-    ///   * `paste_text`: the string to forward to `handle_paste` with
-    ///     any trailing `\n` removed.
-    ///   * `trailing_enter`: `Some(KeyEvent)` to replay via
-    ///     `handle_key` after `handle_paste` runs, so the dialog's
-    ///     plain-Enter Submit branch fires; `None` if the burst did
-    ///     not end on Enter.
+    /// A held key repeats the same event with paste-like timing; keep that on
+    /// the normal input path so held `j`/`k` still scroll.
+    fn is_auto_repeat_burst(keys: &[KeyEvent]) -> bool {
+        let Some(first) = keys.first() else {
+            return false;
+        };
+        keys.iter()
+            .skip(1)
+            .all(|key| key.code == first.code && key.modifiers == first.modifiers)
+    }
+
+    /// Peel a trailing Enter off a burst so it is replayed as Submit rather
+    /// than inserted as a literal newline. Embedded newlines stay in the paste.
     fn split_trailing_enter(
         burst_str: &str,
         burst_keys: &[KeyEvent],
@@ -238,6 +280,10 @@ impl App {
         }
     }
 
+    pub fn hyperlink_cells(&self) -> crate::tui::hyperlink::SharedHyperlinks {
+        self.home.hyperlink_cells.clone()
+    }
+
     pub fn new(
         profile: &str,
         available_tools: AvailableTools,
@@ -245,60 +291,39 @@ impl App {
         mosh_active: bool,
         file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
     ) -> Result<Self> {
-        let no_agents = !available_tools.any_available();
         let active_profile = if profile.is_empty() {
             None // all-profiles mode
         } else {
             Some(profile.to_string())
         };
-        let mut home = HomeView::new(active_profile, available_tools, file_watch)?;
+        #[cfg(not(test))]
+        let home = HomeView::new(active_profile, available_tools, file_watch)?;
+        #[cfg(test)]
+        let home = HomeView::new_for_test(active_profile, available_tools, file_watch)?;
 
-        // Check if we need to show welcome or changelog dialogs
-        let mut config = Config::load_or_warn();
-
-        // Theme is a global preference: read it from the global config, never
-        // profile-merged, so boot matches Settings-close and the web dashboard
-        // (see config::resolve_theme_name). Empty maps to the `default` builtin.
+        let config = Config::load_or_warn();
+        // Theme is a global preference, never profile-merged.
         let theme_name = config.effective_theme_name();
         let palette_mode = config.theme_palette_mode();
         let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
-        let current_version = env!("CARGO_PKG_VERSION").to_string();
-
-        if no_agents {
-            // Show the no-agents onboarding dialog (takes priority over welcome/changelog)
-            home.show_no_agents();
-        } else if suppress_first_run_dialogs {
-            // A startup warning will be shown by the caller; skip welcome and
-            // changelog so the warning is what the user sees first, and avoid
-            // overwriting a malformed config.toml with defaults via save_config.
-        } else if !config.app_state.has_seen_welcome {
-            home.show_intro(&theme_name);
-            config.app_state.has_seen_welcome = true;
-            config.app_state.last_seen_version = Some(current_version);
-            save_config(&config)?;
-        } else if config.app_state.last_seen_version.as_deref() != Some(&current_version) {
-            // Cache should already be refreshed by tui::run() before App::new
-            home.show_changelog(config.app_state.last_seen_version.clone());
-            config.app_state.last_seen_version = Some(current_version);
-            save_config(&config)?;
-        } else if !config.app_state.has_responded_to_telemetry {
-            // Existing users who finished the walkthrough before telemetry
-            // existed get a one-time opt-in popup. Gated behind the changelog
-            // branch above (mutually exclusive in this if/else chain), so it
-            // never co-renders with the changelog; and because it is a modal
-            // dialog, the version update modal (opened only by an explicit
-            // keypress) can't open on top of it while it is up. No save here:
-            // the dialog's response handler persists the answer.
-            home.show_telemetry_consent();
-        }
+        let force_update_check = config.app_state.has_seen_welcome
+            && config.app_state.last_seen_version.as_deref() != Some(env!("CARGO_PKG_VERSION"));
 
         let dismissed_update_version = config.app_state.dismissed_update_version.clone();
         let dismissed_image_digest = config.app_state.dismissed_image_digest.clone();
 
-        Ok(Self {
+        let mut app = Self {
             home,
+            tool_detection: None,
+            available_tools_rx: None,
+            pending_forced_tool_detection: false,
+            startup_dialogs_pending: true,
+            suppress_first_run_dialogs,
+            force_update_check,
             should_quit: false,
             theme,
+            theme_name,
+            theme_palette_mode: palette_mode,
             needs_redraw: true,
             update_info: None,
             update_rx: None,
@@ -309,41 +334,155 @@ impl App {
             image_update_rx: None,
             image_pull_rx: None,
             dismissed_image_digest,
-            event_stream: Some(EventStream::new()),
-            // Initial state matches whatever `tui::run` did at startup: capture
-            // is requested by default, but Mosh suppresses the actual escape, so
-            // `mouse_captured` (live state) also factors in `mosh_active`.
-            // `mouse_capture_allowed` is permission only and ignores Mosh.
+            drawn_bar: None,
+            // Crossterm's stream needs a live event reader, which tests lack.
+            event_stream: (!cfg!(test)).then(EventStream::new),
             mouse_captured: crate::tui::mouse_capture_requested(&config.session) && !mosh_active,
             mouse_capture_allowed: crate::tui::mouse_capture_requested(&config.session),
+            host_title: super::host_title::HostTitleTracker::default(),
             mosh_active,
-            #[cfg(feature = "serve")]
             pending_structured_view_open: None,
+            preview_mount_pending: None,
+            structured_mount: None,
+            structured_mount_failed: None,
+            structured_mount_activate: None,
+            structured_paste_drain: None,
+
+            pending_view_switch: None,
+            pending_smart_rename: None,
+            dashboard_launch: None,
+            daemon_restart: None,
+            dashboard_stop_request: None,
+            dashboard_stop: None,
             pending_install_version: None,
             last_installed_version_in_session: None,
-        })
+        };
+        app.finish_startup_dialogs(false);
+        Ok(app)
     }
 
-    /// Turn xterm mouse tracking on or off to match the current view state.
-    ///
-    /// **Contract**: must be called after any handler that may open or close
-    /// a surface counted by `HomeView::wants_text_selection`. Currently the
-    /// event-loop `Event::Key` arm and the tail of `with_raw_mode_disabled`
-    /// cover this; new event sources that mutate dialog state need to call
-    /// this too or mouse capture will lag a frame behind reality.
-    fn sync_mouse_capture(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
-        // Mouse capture is on by default; the Mouse Capture setting (or the
-        // AOE_MOUSE_CAPTURE=0 backstop) opts out so iOS Mosh + Termius/Blink
-        // use the terminal app's native scrollback for touch-scroll (Mosh
-        // doesn't reliably forward mouse-tracking escapes to mobile clients).
-        // Folding `mouse_capture_allowed` into `desired` (rather than an early
-        // return) means flipping the setting off mid-session disables tracking
-        // on the next sync instead of leaving it stuck on. `mosh_active` is
-        // folded in too so a mid-session enable never emits the escape under
-        // Mosh, matching the startup gate in `tui::run`.
+    fn finish_startup_dialogs(&mut self, detection_finished: bool) -> bool {
+        if !self.startup_dialogs_pending || self.home.has_dialog() {
+            return false;
+        }
+        if !detection_finished {
+            return false;
+        }
+        self.startup_dialogs_pending = false;
+        // The no-agents screen is a dead end for a first run: the wizard can
+        // still deliver the bundled adapter, which needs no terminal agent. Only
+        // fall back to it when the Structured view is off.
+        let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
+            config.acp.structured_view == crate::session::config::StructuredView::Off
+        });
+        if !self.home.available_tools.any_available() && structured_off {
+            self.home.show_no_agents();
+            return true;
+        }
+        if self.suppress_first_run_dialogs {
+            return false;
+        }
+        self.home.arm_suggested_sessions_tip();
+        let app_state = match AppStateConfig::load() {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(target: "tui.startup", %error, "could not read onboarding state; skipping startup dialogs");
+                return false;
+            }
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        // Finishing or deferring first run on the dashboard ends the welcome too.
+        let first_run =
+            !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
+        if first_run {
+            self.home.show_welcome();
+        } else {
+            if app_state.last_seen_version.as_deref() != Some(version) {
+                self.home
+                    .show_changelog(app_state.last_seen_version.clone());
+            }
+            // A line on Home, not a dialog, so it can sit under the changelog.
+            if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
+                self.home.ask_telemetry();
+            }
+        }
+        // The welcome is marked seen in the local state file once answered, so quitting
+        // it brings it back next launch.
+        if app_state.last_seen_version.as_deref() != Some(version) {
+            if let Err(error) = update_app_state(|state| {
+                state.last_seen_version = Some(version.to_string());
+            }) {
+                tracing::warn!(target: "tui.startup", %error, "failed to persist onboarding state");
+            }
+        }
+        true
+    }
+
+    fn spawn_tool_detection(&mut self, force: bool) {
+        if self.available_tools_rx.is_some() {
+            self.pending_forced_tool_detection |= force;
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.available_tools_rx = Some(rx);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        match std::thread::Builder::new()
+            .name("aoe-agent-detection".into())
+            .spawn(move || {
+                let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
+                // The node probe behind this spawns a process and can time out, so it
+                // runs here once and the wizard and dialog read the cached answer.
+                let app_dir = crate::session::get_app_dir().ok();
+                let detection =
+                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
+                        std::env::var(name).ok()
+                    });
+                let _ = tx.send(DetectedTools { tools, detection });
+            }) {
+            Ok(thread) => {
+                self.tool_detection = Some(ToolDetection {
+                    cancel,
+                    thread: Some(thread),
+                })
+            }
+            Err(error) => {
+                tracing::warn!(target: "tui.startup", %error, "could not start agent detection")
+            }
+        }
+    }
+
+    fn poll_tool_detection(&mut self) -> bool {
+        if let Some(rx) = self.available_tools_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(DetectedTools { tools, detection }) => {
+                    if self.home.no_agents_dialog.is_some() {
+                        if tools.any_available() {
+                            self.home.no_agents_dialog = None;
+                        } else {
+                            self.startup_dialogs_pending = false;
+                        }
+                    }
+                    self.home.set_available_tools(tools);
+                    self.home.set_bundled_ready(detection.bundled_installed);
+                    self.home.set_detection(detection);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+            self.available_tools_rx = None;
+            self.tool_detection = None;
+            if std::mem::take(&mut self.pending_forced_tool_detection) {
+                self.spawn_tool_detection(true);
+            } else {
+                self.finish_startup_dialogs(true);
+            }
+            return true;
+        }
+        self.finish_startup_dialogs(true)
+    }
+
+    fn sync_mouse_capture(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
         let desired =
             self.mouse_capture_allowed && !self.mosh_active && !self.home.wants_text_selection();
         if desired == self.mouse_captured {
@@ -358,21 +497,45 @@ impl App {
         Ok(())
     }
 
-    /// Draw a frame without exposing ratatui's intermediate cursor moves.
-    ///
-    /// The backend moves the real terminal cursor while flushing changed
-    /// cells. If an IME is composing text, those transient moves can pull the
-    /// candidate window toward refreshed UI such as the status list before the
-    /// frame's final cursor position is restored. Synchronized update batches
-    /// the frame, and hiding the cursor before the batch keeps the only visible
-    /// cursor transition at ratatui's final `Frame::set_cursor_position`.
-    fn draw(&mut self, terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
-        crossterm::execute!(
+    /// Write OSC 0 after the frame, so it can't interleave with OSC 8 runs.
+    fn sync_host_title(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        let Some(title) = self
+            .host_title
+            .sync(self.home.host_tab_title, self.home.selected_session_title())
+        else {
+            return Ok(());
+        };
+        crossterm::execute!(terminal.backend_mut(), crossterm::terminal::SetTitle(title))?;
+        super::host_title::note_emitted();
+        Ok(())
+    }
+
+    /// Draw inside a synchronized update. The cursor is hidden first so an IME
+    /// candidate window isn't dragged by transient cursor moves.
+    fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        super::draw_rate::note_draw();
+        // A visible caret (active embedded view, or live-send without an
+        // overlay) strobes if hidden before every redraw.
+        let embedded_active = self
+            .home
+            .structured_preview
+            .as_ref()
+            .is_some_and(|v| v.is_active());
+        let skip_hide = embedded_active
+            || skip_predraw_cursor_hide(
+                self.home.live_send.is_some(),
+                self.home.has_non_live_send_overlay(),
+            );
+        // Queue, never execute: flushing the opener alone would put the widget
+        // build inside the bracket and freeze the display for that time.
+        crossterm::queue!(
             terminal.backend_mut(),
             crossterm::terminal::BeginSynchronizedUpdate
         )?;
         let draw_result = (|| -> Result<()> {
-            crossterm::execute!(terminal.backend_mut(), crossterm::cursor::Hide)?;
+            if !skip_hide {
+                crossterm::queue!(terminal.backend_mut(), crossterm::cursor::Hide)?;
+            }
             terminal.draw(|f| self.render(f))?;
             Ok(())
         })();
@@ -382,21 +545,26 @@ impl App {
         );
         draw_result?;
         end_result?;
+        self.sync_host_title(terminal)?;
+        #[cfg(feature = "e2e-tests")]
+        e2e_report_runtime(self.home.runtime_settled());
         Ok(())
     }
 
-    /// Temporarily leave TUI mode, run a closure, and restore TUI mode.
-    /// Drops the EventStream before the closure so child processes (tmux,
-    /// editors) have exclusive access to stdin, then creates a fresh one.
+    /// Leave TUI mode, run `f`, and restore it. The event stream is dropped so
+    /// children get exclusive stdin.
     fn with_raw_mode_disabled<F, R>(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
         f: F,
     ) -> Result<R>
     where
         F: FnOnce() -> R,
     {
         crossterm::terminal::disable_raw_mode()?;
+        // Popped and repushed around the child so tmux sees a clean terminal.
+        #[cfg(unix)]
+        let _ = crossterm::execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
         crossterm::execute!(
             terminal.backend_mut(),
             crossterm::terminal::LeaveAlternateScreen,
@@ -408,17 +576,15 @@ impl App {
         crossterm::execute!(terminal.backend_mut(), crossterm::cursor::Show)?;
         self.mouse_captured = false;
         std::io::Write::flush(terminal.backend_mut())?;
-
-        // Drop the event stream so its background reader releases stdin.
-        // Without this, tmux attach-session fails because crossterm's
-        // reader thread competes for stdin reads.
         self.event_stream.take();
+
+        #[cfg(unix)]
+        let _signals_guard = IgnoreSignalsGuard::new();
 
         let result = f();
 
-        // Recreate the event stream with a fresh reader before re-entering
-        // the event loop.
-        self.event_stream = Some(EventStream::new());
+        #[cfg(unix)]
+        drop(_signals_guard);
 
         crossterm::terminal::enable_raw_mode()?;
         crossterm::execute!(
@@ -427,44 +593,43 @@ impl App {
             EnableBracketedPaste,
             crossterm::cursor::Hide
         )?;
-        // Defer mouse-capture restore to sync_mouse_capture so we don't
-        // briefly enable it only to disable again when the user returned
-        // to the serve view. sync_mouse_capture itself respects the Mouse
-        // Capture setting and the AOE_MOUSE_CAPTURE opt-out.
+        #[cfg(unix)]
+        let _ = crossterm::execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        );
         self.sync_mouse_capture(terminal)?;
+        // Attach may have overwritten the host tab via the pane's OSC 0.
+        self.host_title.invalidate();
+        self.sync_host_title(terminal)?;
         std::io::Write::flush(terminal.backend_mut())?;
 
-        terminal.clear()?;
+        // Recreated only after raw mode is back, so it isn't born on a cooked tty.
+        self.event_stream = Some(EventStream::new());
+        crate::tui::clear_terminal(terminal)?;
+        #[cfg(feature = "e2e-tests")]
+        if let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") {
+            let path = std::path::PathBuf::from(path).with_extension("resumed");
+            let previous = match std::fs::read_to_string(&path) {
+                Ok(value) => value.parse::<u64>()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.into()),
+            };
+            std::fs::write(path, (previous + 1).to_string())?;
+        }
 
         Ok(result)
     }
 
-    fn with_attached_status_hooks<F, R>(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-        f: F,
-    ) -> Result<(R, Vec<StatusUpdate>)>
-    where
-        F: FnOnce() -> R,
-    {
-        let watcher = AttachedStatusHookWatcher::start(self.home.attached_status_hook_sessions());
-        let result = self.with_raw_mode_disabled(terminal, f);
-        let mut attached_status_updates = Vec::new();
-
-        if let Some(watcher) = watcher {
-            attached_status_updates = watcher.stop();
-        }
-        self.home.reset_status_refresh();
-
-        result.map(|result| (result, attached_status_updates))
+    /// The browser handoff the welcome asked for, run once the terminal is restored.
+    pub(crate) fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.home.take_browser_handoff()
     }
 
     pub fn show_startup_warning(&mut self, message: &str) {
-        // Warnings preempt onboarding dialogs so the user sees the problem
-        // before the intro walkthrough.
-        self.home.intro_dialog = None;
+        // Warnings preempt onboarding dialogs.
+        self.home.welcome_dialog = None;
         self.home.changelog_dialog = None;
-        self.home.telemetry_consent_dialog = None;
         tracing::info!(target: "tui.dialog", dialog = "warning", "opening warning dialog");
         self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
             "Warning", message,
@@ -472,39 +637,41 @@ impl App {
     }
 
     pub fn set_theme(&mut self, name: &str) {
-        // Honor the saved color_mode (Palette vs Truecolor). If we don't, a
-        // SetTheme dispatched from the Settings view preview/apply flow will
-        // re-load the theme with raw RGB colors, "breaking the coloration"
-        // on terminals that were working with the user's palette preference
-        // (Termius/mosh edge cases, 8-bit-only TTYs, etc.). Read from the
-        // global config: theme (and its color_mode) is a global preference,
-        // not profile-merged.
+        // Theme and color mode are global; reapplying an unchanged theme would
+        // force a flickering full clear on every config save.
         let palette_mode = crate::session::config::resolve_theme_palette_mode();
+        if !theme_apply_needed(
+            (&self.theme_name, self.theme_palette_mode),
+            (name, palette_mode),
+        ) {
+            return;
+        }
         self.theme = crate::tui::styles::load_theme_with_mode(name, palette_mode);
+        self.theme_name = name.to_string();
+        self.theme_palette_mode = palette_mode;
         self.needs_redraw = true;
     }
 
     pub async fn run(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
+        prepared: Option<crate::tui::session_feed::Prepared>,
     ) -> Result<()> {
-        // Initial render
-        terminal.clear()?;
-        // Sync mouse capture before the first paint so any onboarding
-        // surface that wants native drag-to-select (intro Welcome page,
-        // changelog, info dialog) gets capture turned off on frame 1.
-        // Otherwise the user would have to press a key first.
+        self.home.connect_runtime_prepared(prepared);
+        // Display snapshots are refreshed off the paint thread. Don't warm the
+        // cache here: startup must paint before any tmux deadline.
+        crate::tmux::spawn_snapshot_poller();
+
+        crate::tui::clear_terminal(terminal)?;
+        self.needs_redraw = false;
         self.sync_mouse_capture(terminal)?;
         self.draw(terminal)?;
+        #[cfg(feature = "e2e-tests")]
+        e2e_render_ack(true)?;
 
-        // Refresh tmux session cache
-        crate::tmux::refresh_session_cache();
+        self.spawn_tool_detection(false);
 
-        // Spawn async update check at startup. The periodic re-check below
-        // covers long-running sessions (#1471). `last_update_check` stays
-        // `None` when the startup spawn does not fire (mode=off) so that
-        // toggling the mode on later triggers a check immediately, instead
-        // of waiting up to `check_interval_hours` from process launch.
+        // `None` when checks are off, so enabling them later checks immediately.
         let settings = get_update_settings();
         let mut last_update_check: Option<std::time::Instant> =
             if settings.update_check_mode.is_enabled() {
@@ -514,166 +681,147 @@ impl App {
                 None
             };
 
-        // Check the sandbox image for a newer registry build, once at startup.
-        // Gated on the same network-checks toggle as app updates, and only for
-        // users who actually run sandboxed sessions (so non-sandbox users never
-        // see a docker banner).
+        // Only for users who run sandboxed sessions.
         if settings.update_check_mode.is_enabled() && self.sandbox_in_use() {
             self.spawn_image_update_check();
         }
 
-        // SIGHUP/SIGTERM futures so we exit cleanly when the terminal
-        // emulator is force-quit, preventing PTY slot leaks (#541).
-        // These are polled directly inside tokio::select!, which guarantees
-        // they get scheduled even when no terminal events arrive.
+        // Exit cleanly when the terminal is force-quit, preventing PTY slot leaks.
         #[cfg(unix)]
-        let (mut sighup, mut sigterm) = {
+        let (mut sighup, mut sigterm, mut sigint) = {
             use tokio::signal::unix::{signal, SignalKind};
             let hup = signal(SignalKind::hangup());
             let term = signal(SignalKind::terminate());
+            let int = signal(SignalKind::interrupt());
             if let Err(ref e) = hup {
                 tracing::warn!(target: "tui.input", "Failed to register SIGHUP handler: {}", e);
             }
             if let Err(ref e) = term {
                 tracing::warn!(target: "tui.input", "Failed to register SIGTERM handler: {}", e);
             }
-            (hup.ok(), term.ok())
+            if let Err(ref e) = int {
+                tracing::warn!(target: "tui.input", "Failed to register SIGINT handler: {}", e);
+            }
+            (hup.ok(), term.ok(), int.ok())
         };
 
-        // 33ms ticker (~30fps) is the steady-state refresh in live-send.
-        // 16ms (60fps) was tried but produced visible tearing on
-        // terminals that don't support synchronized-update escapes
-        // (notably macOS Terminal.app); back-to-back ticker + post-key
-        // wakes within ~1ms also doubled-up frame writes. 33ms gives
-        // each frame's writes enough time to land before the next
-        // frame starts, while remaining responsive enough that
-        // animation looks fluid. The post-key wake below covers the
-        // typing-echo case where 33ms would feel laggy.
+        // 33ms (~30fps): 16ms tore on terminals without synchronized update.
         let mut refresh_interval = tokio::time::interval(Duration::from_millis(33));
         refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // After any keystroke routed to live-send, schedule one extra
-        // refresh ~15ms later (roughly the `tmux send-keys` fork plus
-        // agent-echo time) so the resulting capture catches the echo
-        // deterministically instead of waiting up to one full ticker
-        // interval. Cleared when the wake fires; re-armed by each
-        // subsequent key.
+        // One extra refresh ~15ms after a live-send key catches the agent's echo.
         let mut last_live_key_at: Option<std::time::Instant> = None;
         const POST_KEY_WAKE_DELAY: Duration = Duration::from_millis(15);
-        // Track when the last refresh fired so the ticker arm can
-        // back off if a post-key wake just ran. Without this, a key
-        // pressed ~10ms before a ticker tick produces two refreshes
-        // back-to-back (post-key wake at +15ms, ticker at +16ms),
-        // which on a non-sync-update terminal looks like tearing:
-        // the first frame's per-cell writes are still landing when
-        // the second frame starts overwriting them.
+        // Skip ticker refreshes right after another refresh to avoid tearing.
         let mut last_refresh_at: Option<std::time::Instant> = None;
         const REFRESH_COOLDOWN: Duration = Duration::from_millis(15);
-        let mut last_status_refresh = std::time::Instant::now();
+        let mut last_metrics_sample = std::time::Instant::now();
         let mut last_disk_refresh = std::time::Instant::now();
+        let mut full_heartbeat_deferred = false;
         let mut last_spinner_redraw = std::time::Instant::now();
         let mut last_heartbeat = std::time::Instant::now();
         let mut last_presence_refresh = std::time::Instant::now();
-        let mut last_session_idle_reap = std::time::Instant::now();
-        // Throttle for how often the periodic block re-reads settings;
-        // without this, the inner guards would re-fire on every loop
-        // iteration once any time has passed, hitting the config file at
-        // the 20Hz loop rate.
+        let mut last_serve_probe = std::time::Instant::now();
         let mut last_update_eval = std::time::Instant::now();
-        const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
         const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-        // Fastest spinner (breathe) changes every 180ms; 120ms ensures smooth animation
+        const METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+        // Fastest spinner (breathe) changes every 180ms.
         const SPINNER_REDRAW_INTERVAL: Duration = Duration::from_millis(120);
         const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-        // How often to recount live TUIs for the footer indicator. Cheap dir
-        // listing (a handful of entries), so a tight-ish cadence keeps the
-        // "another instance appeared/left" signal responsive without disk I/O
-        // on the hot render path.
         const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
-        // How often the standalone TUI evaluates plain tmux sessions for idle
-        // auto-stop (`session.auto_stop_idle_secs`, #1690). Matches the serve
-        // daemon's cadence; both reapers claim under the storage lock so they
-        // never double-stop a session when run side by side.
-        const SESSION_IDLE_REAP_INTERVAL: Duration = Duration::from_secs(60);
-        // A presence file counts as live while its mtime is within this window.
-        // Larger than HEARTBEAT_INTERVAL so a couple of missed beats (busy loop,
-        // brief stall) don't drop an instance; matches the push consumer.
+        const SERVE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+        // Wider than the heartbeat so missed beats do not drop an instance.
         const PRESENCE_FRESH_WINDOW: Duration = Duration::from_secs(30);
 
-        // Signal that the TUI is active so the web push consumer can
-        // suppress notifications while the user is watching the dashboard, and
-        // so other TUIs can count this instance.
         crate::session::write_tui_heartbeat();
+        crate::session::write_tui_activity();
         self.home.active_tui_count = crate::session::count_active_tuis(PRESENCE_FRESH_WINDOW);
+        self.home.request_serve_probe();
 
-        // Telemetry (opt-in, no-op otherwise): announce this surface on boot,
-        // send an initial snapshot, then refresh it periodically and once more
-        // on graceful exit. All sends are detached and swallow errors. The
-        // periodic interval carries bounded jitter (4h + up to 30m) so installs
-        // that boot together don't snapshot in lockstep; the boot snapshot above
-        // stays immediate.
-        let telemetry_snapshot_interval = crate::telemetry::snapshot_interval();
+        // Telemetry is opt-in; sends are detached and swallow errors.
+        let telemetry_seen_interval = crate::telemetry::snapshot_interval();
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
-        self.emit_telemetry_snapshot();
-        let mut last_telemetry_snapshot = std::time::Instant::now();
+        crate::tui::telemetry::report_seen();
+        let mut last_telemetry_seen = std::time::Instant::now();
+        // Previous iteration's deadline; a `continue` path can skip its repaint.
+        let mut unpainted_deadline: Option<std::time::Instant> = None;
 
         loop {
-            // Force full redraw if needed (e.g., after returning from tmux).
-            // with_raw_mode_disabled drops and recreates the EventStream, so
-            // there are no stale events to drain.
+            // Paint the redraw now: clearing alone leaves a blank screen until the
+            // next event arrives, which never comes while the loop is parked.
             if self.needs_redraw {
-                terminal.clear()?;
+                crate::tui::clear_terminal(terminal)?;
                 self.needs_redraw = false;
+                self.draw(terminal)?;
             }
 
-            // Compute the post-key wake deadline once per iteration so
-            // the select! arm doesn't have to dance with the Option.
-            // `None` here becomes `pending` inside the arm.
             let post_key_deadline = last_live_key_at.map(|t| t + POST_KEY_WAKE_DELAY);
             let mut woke_via_post_key = false;
-            // The capture worker notifies this when it has fresh, changed
-            // pane content; the arm below wakes the loop so the new preview
-            // paints without busy-polling. Cloned per iteration so the
-            // select! arm doesn't borrow `self`.
+            // The capture worker notifies on changed pane content.
             let preview_wake = self.home.preview_wake.clone();
             let mut woke_via_preview = false;
 
-            // All event sources are polled cooperatively via tokio::select!.
-            // This ensures signal futures actually get scheduled (fixing #608
-            // defect 1), and that EOF from a dead tty is detected (defect 2).
+            // True for a preview too: it streams into the pane.
+            let embedded_mounted = self.home.structured_preview.is_some();
+            let mut embedded_deadline = self
+                .home
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.next_deadline());
+
+            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                if let Some(view) = self.home.structured_preview.as_mut() {
+                    view.tick();
+                }
+                self.draw(terminal)?;
+                embedded_deadline = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .and_then(|v| v.next_deadline());
+            }
+            unpainted_deadline = embedded_deadline;
+
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                    // Keys reach the view before the next draw, so no dialog is promoted here.
+                    self.home.apply_session_feed_before_input();
+                    self.home.enforce_trash_read_only();
+                    if self.home.selected_is_trashed() {
+                        self.close_embedded_structured();
+                    }
+                    if self.home.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon
+                        && self.home.serve_view.is_none() {
+                        match event {
+                            Some(Ok(Event::Key(key)))
+                                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                                #[cfg(feature = "e2e-tests")]
+                                if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
+                                    self.draw(terminal)?;
+                                    e2e_render_ack(false)?;
+                                    continue;
+                                }
+                                if self.handle_runtime_gate_key(key) {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Event::Resize(_, _))) => {}
+                            None => break,
+                            _ => continue,
+                        }
+                        self.draw(terminal)?;
+                        continue;
+                    }
                     match event {
                         Some(Ok(Event::Key(key))) => {
-                            // Only act on key-down / auto-repeat. Terminals that
-                            // report release events (Windows console always does;
-                            // kitty-protocol terminals do when enhancement flags are
-                            // on) would otherwise deliver a Release for every press
-                            // and double-fire every handler, so a toggle like `i`
-                            // (hide the info header) nets to zero and "won't hide".
-                            // The acp and remote-home loops already filter this;
-                            // the home loop has to as well.
+                            // Terminals reporting releases would double-fire every handler.
                             if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                                 continue;
                             }
-                            // Paste-burst detector for VoiceInk + Mosh ergonomics.
-                            // Mosh strips bracketed-paste markers, so pasted
-                            // dictation arrives as a stream of individual KeyEvents
-                            // that would otherwise fire home-view shortcuts (Q=quit,
-                            // N=new, X=stop, D=delete, ...). Look-ahead-poll the
-                            // event stream with a short inter-key timeout; if
-                            // PASTE_BURST_MIN_LEN printable chars accumulate, route
-                            // through handle_paste instead of dispatching them
-                            // individually. Below the threshold we replay the
-                            // captured keys as normal events.
-                            //
-                            // Only fire when home accepts paste routing
-                            // (`wants_paste_burst`). Non-paste-aware dialogs
-                            // — command palette, profile picker, projects,
-                            // info, etc. — capture text via `handle_key`
-                            // only; bursting through them strands the input
-                            // in `pending_paste` and leaves the dialog empty.
-                            // CI caught this regression with e2e harnesses
-                            // that type fast enough to trip the burst.
+                            crate::session::write_tui_activity();
+                            // Mosh strips bracketed-paste markers, so pasted text
+                            // arrives as individual keys that would fire shortcuts.
+                            // Only for surfaces that accept pastes; others would
+                            // strand the text in `pending_paste`.
                             if self.home.wants_paste_burst() && Self::is_burst_candidate(&key) {
                                 let first_char = Self::burst_char_for(&key)
                                     .expect("is_burst_candidate guarantees burst_char_for returns Some");
@@ -687,10 +835,6 @@ impl App {
                                         self.event_stream.as_mut().expect("event_stream missing").next(),
                                     ).await;
                                     match next {
-                                        // Ignore key-release / non-press events mid-burst, same
-                                        // gate as the arm entry. On terminals that report releases
-                                        // they would otherwise be taken as burst chars (doubling the
-                                        // pasted text) or stashed as the deferred key.
                                         Ok(Some(Ok(Event::Key(k))))
                                             if !matches!(
                                                 k.kind,
@@ -709,12 +853,9 @@ impl App {
                                         _ => break,
                                     }
                                 }
-                                if burst_keys.len() >= PASTE_BURST_MIN_LEN {
-                                    // Peel a trailing Enter so the dialog's
-                                    // plain-Enter Submit branch still fires.
-                                    // Embedded mid-burst Enters stay as '\n'
-                                    // in the paste text (the original reason
-                                    // Enter is a burst candidate).
+                                if burst_keys.len() >= PASTE_BURST_MIN_LEN
+                                    && !Self::is_auto_repeat_burst(&burst_keys)
+                                {
                                     let (paste_text, trailing_enter) =
                                         Self::split_trailing_enter(&burst_str, &burst_keys);
                                     if !paste_text.is_empty() {
@@ -722,7 +863,7 @@ impl App {
                                             "paste-burst: routed {} chars via handle_paste (chars={:?})",
                                             paste_text.len(), paste_text
                                         );
-                                        self.home.handle_paste(&paste_text);
+                                        self.route_pasted_text(&paste_text).await;
                                     }
                                     if let Some(enter) = trailing_enter {
                                         if !self.should_quit {
@@ -739,39 +880,35 @@ impl App {
                                     if let Some(evt) = deferred {
                                         match evt {
                                             Event::Key(k) => { self.handle_key(k, terminal).await?; }
-                                            Event::Paste(text) => { self.home.handle_paste(&text); }
+                                            Event::Paste(text) => { self.route_pasted_text(&text).await; }
                                             Event::Resize(_, _) => { terminal.autoresize()?; self.needs_redraw = true; }
-                                            // Mirror the non-burst Mouse arm: scroll wheel
-                                            // events can land between burst chars on touch
-                                            // devices (scroll-while-dictating). Forward
-                                            // ScrollUp/Down to the home view's scroll hit
-                                            // targets so they don't get silently dropped.
                                             Event::Mouse(mouse) => {
                                                 let hit_list = self.home.hit_list(mouse.column, mouse.row);
                                                 let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
                                                 let hit_diff = self.home.is_diff_open()
                                                     && self.home.hit_diff(mouse.column, mouse.row);
-                                                let hit_scroll_target = hit_diff || hit_list || hit_preview;
+                                                let hit_scroll_target = hit_diff
+                                                    || hit_list
+                                                    || hit_preview
+                                                    || self.home.owns_wheel();
                                                 match mouse.kind {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Burst-deferred clicks update selection but can't
-                                                    // execute an activation action mid-burst (it'd tear
-                                                    // down and reattach the terminal while we're still
-                                                    // draining keystrokes). A user double-clicking
-                                                    // during dictation can click again after the burst
-                                                    // ends.
+                                                    // Clicks only select mid-burst:
+                                                    // activation would reattach the
+                                                    // terminal while draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
-                                                        if self.home.handle_context_menu_click(mouse.column, mouse.row) {
-                                                            // Click consumed by the context menu
-                                                            // (item dispatched, kept open, or
-                                                            // dismissed on outside-click).
-                                                        } else if self.home.handle_dialog_click(mouse.column, mouse.row) {
-                                                            // A modal (e.g. the telemetry consent
-                                                            // popup) swallowed the click. Mirrors the
-                                                            // non-burst path so dialog buttons are
-                                                            // clickable even when a mouse event lands
-                                                            // right after a paste/dictation burst.
+                                                        if self.home.handle_context_menu_click(mouse.column, mouse.row)
+                                                            || self.home.handle_dialog_click(mouse.column, mouse.row)
+                                                            || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
+                                                            || self.home.handle_diagnostics_click(mouse.column, mouse.row)
+                                                            || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                                            || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
+                                                        {
+                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                                        {
+                                                            let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
                                                             let action = self.home.handle_click(mouse.column, mouse.row);
                                                             if action.is_none() {
@@ -788,12 +925,7 @@ impl App {
                                         }
                                     }
                                 }
-                                // Mouse-capture state may have changed if the
-                                // burst opened or closed a copy-friendly surface
-                                // (info/changelog/serve dialog). Keep it in sync
-                                // before the next render, matching the
-                                // non-burst Event::Key arm below.
-                                self.sync_mouse_capture(terminal)?;
+
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
                                 }
@@ -804,40 +936,14 @@ impl App {
                             }
 
                             self.handle_key(key, terminal).await?;
-                            self.sync_mouse_capture(terminal)?;
 
-                            // Arm the post-key wake when the key was
-                            // routed into live-send. We don't have an
-                            // explicit signal from handle_key for that
-                            // (it returns ()), but `live_send.is_some()`
-                            // after the call is a good proxy: a key
-                            // that EXITS live-send won't arm a wake,
-                            // and keys outside live-send leave it None
-                            // anyway since we never set it.
                             let live_after = self.home.live_send.is_some();
                             if live_after {
                                 last_live_key_at = Some(std::time::Instant::now());
                             }
 
-                            // Skip the immediate draw when:
-                            //   - We're returning from tmux attach
-                            //     (`needs_redraw` triggers a clear +
-                            //     stale event drain on the next
-                            //     iteration; drawing before the drain
-                            //     wastes a frame and can flicker), OR
-                            //   - We're inside live-send. The key was
-                            //     queued to the worker but has NOT been
-                            //     dispatched to tmux yet, so the home
-                            //     view's preview cache is still stale.
-                            //     Drawing now produces a frame
-                            //     identical to the previous one
-                            //     (ratatui's diff is empty) and then
-                            //     the post-key wake fires ~15ms later
-                            //     with fresh post-echo content.
-                            //     Skipping the immediate draw avoids a
-                            //     no-op paint that on non-sync-update
-                            //     terminals can still emit cursor-move
-                            //     bytes mid-frame.
+                            // In live-send the key has not reached tmux yet; the
+                            // post-key wake paints the echo instead.
                             if !self.needs_redraw && !live_after {
                                 self.draw(terminal)?;
                             }
@@ -848,29 +954,157 @@ impl App {
                             continue;
                         }
                         Some(Ok(Event::Mouse(mouse))) => {
+                            if !matches!(mouse.kind, MouseEventKind::Moved) {
+                                crate::session::write_tui_activity();
+                            }
+                            // Only the wheel and clicks that enter or leave the
+                            // pane are claimed; drags and double-clicks go through
+                            // home like terminal previews.
+                                let in_pane = self.home.structured_preview.is_some()
+                                    && self.home.preview_pane_area.contains(
+                                        ratatui::layout::Position::from((
+                                            mouse.column,
+                                            mouse.row,
+                                        )),
+                                    );
+                                if in_pane
+                                    && matches!(
+                                        mouse.kind,
+                                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                                    )
+                                {
+                                    if let Some(view) = self.home.structured_preview.as_mut() {
+                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
+                                    }
+                                    if !self.needs_redraw {
+                                        self.draw(terminal)?;
+                                    }
+                                    continue;
+                                }
+                                let active = self
+                                    .home
+                                    .structured_preview
+                                    .as_ref()
+                                    .is_some_and(|v| v.is_active());
+                                if active
+                                    && !in_pane
+                                    && matches!(
+                                        mouse.kind,
+                                        MouseEventKind::Down(MouseButton::Left)
+                                            | MouseEventKind::Down(MouseButton::Right)
+                                    )
+                                {
+                                    if let Some(v) = self.home.structured_preview.as_mut() {
+                                        v.deactivate();
+                                    }
+                                }
+                                if active
+                                    && in_pane
+                                    && matches!(
+                                        mouse.kind,
+                                        MouseEventKind::Down(MouseButton::Left)
+                                    )
+                                    && !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                {
+                                    if let Some(view) = self.home.structured_preview.as_mut() {
+                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
+                                    }
+                                    if !self.needs_redraw {
+                                        self.draw(terminal)?;
+                                    }
+                                    continue;
+                                }
+                            // Footer buttons replay their shortcut. Returns None
+                            // while an overlay is open.
+                            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                                if let Some(key) =
+                                    self.home.footer_button_at(mouse.column, mouse.row)
+                                {
+                                    let _ = self.home.clear_preview_selection();
+                                    self.handle_key(key, terminal).await?;
+                                    if !self.needs_redraw {
+                                        self.draw(terminal)?;
+                                    }
+                                    if self.should_quit {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Checked before forwarding so the agent doesn't swallow the second press.
+                            if let Some(action) = self.home.preview_double_click_action(
+                                mouse.kind,
+                                mouse.modifiers,
+                                mouse.column,
+                                mouse.row,
+                            ) {
+                                let _ = self.home.clear_preview_selection();
+                                self.execute_action(action, terminal)?;
+                                if let Some(session_id) =
+                                    self.pending_structured_view_open.take()
+                                {
+                                    self.open_structured_view(&session_id).await?;
+                                }
+                                if self.should_quit {
+                                    break;
+                                }
+                                if !self.needs_redraw {
+                                    self.draw(terminal)?;
+                                }
+                                continue;
+                            }
+                            // aoe captures the mouse, so the host terminal can't
+                            // open links. Shift keeps aoe out of the way.
+                            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                && !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                            {
+                                if let Some(url) =
+                                    self.home.preview_link_at(mouse.column, mouse.row)
+                                {
+                                    // Say what happened either way, and never claim
+                                    // an open that did not happen: when no browser
+                                    // the user could see is reachable, the
+                                    // clipboard still reaches their machine.
+                                    let status = match open_url(&url) {
+                                        Ok(()) => format!("opened {url}"),
+                                        Err(e) => {
+                                            crate::tui::clipboard::copy_to_clipboard(&url);
+                                            format!("{e}; copied {url}")
+                                        }
+                                    };
+                                    self.home.flash_status(status);
+                                    let _ = self.home.clear_preview_selection();
+                                    // Otherwise clicking the link again counts as a double-click.
+                                    self.home.forget_preview_click();
+                                    self.draw(terminal)?;
+                                    continue;
+                                }
+                            }
+                            // Mouse-tracking agents get presses and drags as if
+                            // attached; Shift falls through to aoe's selection.
+                            if self.home.forward_mouse_to_preview(
+                                mouse.kind,
+                                mouse.modifiers,
+                                mouse.column,
+                                mouse.row,
+                            ) {
+                                if !self.needs_redraw {
+                                    self.draw(terminal)?;
+                                }
+                                continue;
+                            }
                             let hit_list = self.home.hit_list(mouse.column, mouse.row);
                             let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
                             let hit_diff = self.home.is_diff_open()
                                 && self.home.hit_diff(mouse.column, mouse.row);
-                            let hit_scroll_target = hit_diff || hit_list || hit_preview;
-                            // Left-click is handled outside the unified
-                            // match because it returns an `Option<Action>`
-                            // (a double-click activates the session and
-                            // needs to flow through `execute_action`), not
-                            // a bool. The single-click selection always
-                            // mutates `cursor` so we redraw unconditionally
-                            // before dispatching the action.
-                            //
-                            // Priority order for `Down(Left)`:
-                            //   1. context menu outside-click (close it)
-                            //   2. modal dialog click (e.g. delete Yes/No)
-                            //   3. drag-start (divider, or preview text
-                            //      selection)
-                            //   4. list row click (existing select/activate)
-                            // A bare press on the preview seeds a 1x1
-                            // PreviewSelect; `handle_drag_end` collapses it
-                            // back to no selection on release if the cursor
-                            // never moved.
+                            // Full-screen overlays cover the stale list/preview rects.
+                            let hit_scroll_target = hit_diff
+                                || hit_list
+                                || hit_preview
+                                || self.home.owns_wheel();
+                            // Left-click priority: context menu, dialog (the diff
+                            // view included), sidebar toggle, diagnostics, tips
+                            // badge, drag start, list row.
                             let click_action = if matches!(
                                 mouse.kind,
                                 MouseEventKind::Down(MouseButton::Left)
@@ -879,36 +1113,24 @@ impl App {
                                     .home
                                     .handle_context_menu_click(mouse.column, mouse.row)
                                 {
-                                    // Click consumed by the context menu:
-                                    // either dispatched an item (Rename /
-                                    // Delete), kept the menu open (border
-                                    // hit), or dismissed it (click outside).
                                     self.draw(terminal)?;
                                     None
                                 } else if self.home.handle_dialog_click(mouse.column, mouse.row)
+                                    || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
+                                    || self.home.handle_diagnostics_click(mouse.column, mouse.row)
+                                    || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                    || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                    || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
-                                    // A modal swallowed the click — drop any
-                                    // leftover preview highlight so it doesn't
-                                    // linger behind / through the dialog.
                                     let _ = self.home.clear_preview_selection();
-                                    // Intro dialog can queue a live theme
-                                    // preview or a final pick on click; apply
-                                    // it before redrawing so the next frame
-                                    // already reflects the choice.
-                                    if let Some(name) = self.home.take_pending_intro_theme() {
-                                        self.set_theme(&name);
-                                    }
-                                    self.sync_mouse_capture(terminal)?;
                                     self.draw(terminal)?;
                                     None
                                 } else if self
                                     .home
                                     .handle_drag_start(mouse.column, mouse.row)
                                 {
-                                    // handle_drag_start already overwrote the
-                                    // selection if it started a PreviewSelect;
-                                    // a fresh ListDivider drag is unrelated to
-                                    // the highlight and should drop it.
+                                    // A divider drag drops an unrelated highlight.
                                     if !self.home.is_preview_select_dragging() {
                                         let _ = self.home.clear_preview_selection();
                                     }
@@ -918,10 +1140,7 @@ impl App {
                                     let action = self
                                         .home
                                         .handle_click(mouse.column, mouse.row);
-                                    // A click inside the list area that
-                                    // didn't resolve to a row (empty space
-                                    // below the last session) opens the
-                                    // new-session dialog, mirroring `n`.
+                                    // Empty list space opens the new-session dialog, like `n`.
                                     if action.is_none() {
                                         let _ = self
                                             .home
@@ -929,17 +1148,11 @@ impl App {
                                     }
                                     self.draw(terminal)?;
                                     action
-                                } else if hit_diff {
-                                    // The diff view file-list panel
-                                    // accepts clicks to select files,
-                                    // matching j/k navigation. Other
-                                    // diff regions are no-op.
-                                    let _ = self.home.clear_preview_selection();
-                                    self.home.handle_diff_click(mouse.column, mouse.row);
+
+                                } else if self.home.clear_preview_selection() {
                                     self.draw(terminal)?;
                                     None
                                 } else {
-                                    let _ = self.home.clear_preview_selection();
                                     None
                                 }
                             } else {
@@ -952,47 +1165,34 @@ impl App {
                                 MouseEventKind::ScrollDown if hit_scroll_target => {
                                     self.home.handle_scroll_down(mouse.column, mouse.row)
                                 }
-                                // Drag(Left) without a matching drag_state
-                                // is a no-op inside the handler; we don't
-                                // need a separate guard here.
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
                                 }
                                 MouseEventKind::Up(MouseButton::Left) => {
-                                    // Finalize the drag here, but defer the
-                                    // clipboard write until after the next
-                                    // draw: the renderer captures cell text
-                                    // while the buffer is still populated
-                                    // (ratatui resets the back buffer on
-                                    // every frame, so reading post-draw
-                                    // sees empty cells).
+                                    // Clipboard write waits for the next draw, which
+                                    // captures the cell text.
                                     self.home.handle_drag_end()
                                 }
-                                // Right-click opens the sidebar context menu
-                                // (Rename / Delete) for the clicked row.
-                                // hit_list is the only place it makes sense
-                                // today; other surfaces fall through.
                                 MouseEventKind::Down(MouseButton::Right) if hit_list => {
                                     self.home.handle_right_click(mouse.column, mouse.row)
                                 }
-                                // Moved events are dispatched unconditionally
-                                // (no `hit_list` guard) so the handler can
-                                // clear the hover state the moment the
-                                // cursor leaves the list, even when the new
-                                // position lands on the preview or border.
+                                // Unguarded so hover clears when leaving the list.
                                 MouseEventKind::Moved => {
-                                    // Route hover to the diff view's
-                                    // file list when one is open AND
-                                    // the mouse is over it; that's an
-                                    // OR with the home view's own hover
-                                    // (which already covers list +
-                                    // overlay dialogs).
+                                    // Agents with hover tracking see bare motion too.
+                                    self.home
+                                        .forward_hover_to_preview(mouse.column, mouse.row);
                                     let mut changed =
                                         self.home.handle_hover(mouse.column, mouse.row);
+                                    changed |= self
+                                        .home
+                                        .update_hovered_link(mouse.column, mouse.row);
                                     if hit_diff {
                                         changed |= self
                                             .home
                                             .handle_diff_hover(mouse.column, mouse.row);
+                                    }
+                                    if let Some(view) = self.home.structured_preview.as_mut() {
+                                        changed |= view.handle_hover(mouse.column, mouse.row);
                                     }
                                     changed
                                 }
@@ -1001,79 +1201,75 @@ impl App {
                             if handled {
                                 self.draw(terminal)?;
                             }
-                            // After the draw that paints a freshly-finalized
-                            // preview selection, the renderer has captured
-                            // the cell text into `preview_copy_text`. Drain
-                            // it and write to the user's clipboard.
                             if let Some(text) = self.home.take_preview_copy_text() {
                                 crate::tui::clipboard::copy_to_clipboard(&text);
                             }
                             if let Some(action) = click_action {
                                 self.execute_action(action, terminal)?;
-                                // Mirror the handle_key path: Action::OpenStructuredView
-                                // only stashes the id in `pending_structured_view_open`
-                                // because the acp view needs async
-                                // EventStream access that the sync
-                                // `execute_action` can't lend. Drain here so a
-                                // double-click on an acp session actually
-                                // opens it.
-                                #[cfg(feature = "serve")]
                                 if let Some(session_id) = self.pending_structured_view_open.take() {
-                                    self.run_structured_view(&session_id, terminal).await?;
+                                    self.open_structured_view(&session_id).await?;
                                 }
                             }
-                            // Drain any Action stashed by a modal-dialog
-                            // click (e.g. clicking `[Yes]` on a stop or
-                            // quit confirm). The keyboard path returns
-                            // these through handle_key; the click path
-                            // can't, so it stashes them here.
+                            // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
+                                if let Some(session_id) = self.pending_view_switch.take() {
+                                    self.perform_view_switch(&session_id, terminal).await;
+                                }
+                                if let Some(session_id) = self.pending_smart_rename.take() {
+                                    self.perform_smart_rename(&session_id);
+                                }
                             }
                             continue;
                         }
                         Some(Ok(Event::Paste(text))) => {
-                            self.home.handle_paste(&text);
+                            crate::session::write_tui_activity();
+                            self.route_pasted_text(&text).await;
 
                             self.draw(terminal)?;
 
                             continue;
                         }
                         Some(Ok(Event::Resize(_, _))) => {
-                            // Soft keyboard slides up/down on iPad/iPhone Mosh
-                            // (and ordinary terminal resizes) emit Resize. The
-                            // catch-all below would silently drop them, leaving
-                            // the screen mid-stale until the next refresh tick.
-                            // Redraw now so viewport-driven layout
-                            // (responsive::dialog_width, STACKED_BREAKPOINT,
-                            // etc.) re-evaluates; ratatui's draw() autoresizes
-                            // internally before rendering.
+                            // Redraw so viewport-driven layout re-evaluates.
                             self.draw(terminal)?;
                             continue;
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => {
-                            // IO error reading from the terminal (broken pipe,
-                            // EOF, etc.) means the tty is gone. Exit cleanly
-                            // instead of spinning (#608 defect 2).
+                            // The tty is gone.
                             tracing::info!(target: "tui.input", "Terminal event stream error, exiting: {}", e);
                             self.should_quit = true;
                             break;
                         }
                         None => {
-                            // EventStream ended (EOF on stdin). The terminal is
-                            // gone; exit instead of busy-looping (#608 defect 2).
                             tracing::info!(target: "tui.input", "Terminal event stream ended (EOF), exiting");
                             self.should_quit = true;
                             break;
                         }
                     }
                 }
+                // `next_event` is cancel-safe; the apply runs in the arm body.
+                ev = async {
+                        self.home.structured_preview
+                            .as_mut()
+                            .expect("guarded by embedded_mounted")
+                            .next_event()
+                            .await
+                }, if embedded_mounted => {
+                        if let Some(view) = self.home.structured_preview.as_mut() {
+                            view.apply_event(ev).await;
+                        }
+                        self.draw(terminal)?;
+                }
                 _ = refresh_interval.tick() => {}
+                _ = async {
+                    match embedded_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = preview_wake.notified() => {
-                    // The capture worker produced fresh content. Repaint so
-                    // it shows; an idle pane never fires this, so the home
-                    // view stays as quiet as before when nothing changes.
                     woke_via_preview = true;
                 }
                 _ = async {
@@ -1082,8 +1278,6 @@ impl App {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    // Targeted refresh ~15ms after a live-send key,
-                    // catching the agent's echo before the next ticker.
                     woke_via_post_key = true;
                     last_live_key_at = None;
                 }
@@ -1113,213 +1307,207 @@ impl App {
                     self.should_quit = true;
                     break;
                 }
-            }
-
-            // Periodic refreshes (only when no input pending).
-            //
-            // `needs_full_refresh` separately tracks whether anything
-            // other than the live-send ticker/post-key wake wants a
-            // refresh; on those flags the cool-down at the bottom of
-            // the loop is bypassed so deterministic signals (status
-            // updates, dialog ticks) get painted right away.
-            let mut refresh_needed = false;
-            let mut needs_full_refresh = false;
-
-            // Continuous edge auto-scroll for a preview drag-select. The
-            // mouse-event arm `continue`s above, so this runs on the
-            // ~33ms ticker (and other wakes): while the cursor is held at
-            // the pane edge, scroll one line and extend the selection so a
-            // single drag can grab more than a page without depending on
-            // mouse movement to fire events. No-op unless a drag is live
-            // and the pointer sits at the edge.
-            //
-            // Request a normal (diffed) redraw via `refresh_needed`, NOT
-            // `needs_redraw`: the latter forces a `terminal.clear()` at the
-            // top of the loop, and clearing every ticker frame while the
-            // scroll runs strobes the screen blank-then-repaint. The diffed
-            // draw at the bottom of the loop repaints smoothly.
-            if self.home.tick_preview_autoscroll() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            // Update-check / install-status polls can flip the
-            // bottom-of-screen update bar (banner or transient toast)
-            // on or off, which shifts the home view's layout. If a
-            // live-send wake fires on the same iteration, the
-            // preview-only fast path would paint a stale snapshot
-            // whose preview rect no longer lines up with the new
-            // layout. Treat any banner state change as full-refresh
-            // work so the slow path rebuilds the layout AND the
-            // snapshot.
-            if self.poll_update_check() {
-                self.needs_redraw = true;
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-            if self.poll_update_status() {
-                self.needs_redraw = true;
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-            // The sandbox-image banner and its pull toast share the same
-            // bottom-row layout slot, so treat their changes as full-refresh
-            // work too.
-            if self.poll_image_update_check() {
-                self.needs_redraw = true;
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-            if self.poll_image_pull_status() {
-                self.needs_redraw = true;
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            if last_status_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
-                self.home.request_status_refresh();
-                last_status_refresh = std::time::Instant::now();
-            }
-
-            if self.home.apply_status_updates() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            if self.home.apply_deletion_results() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            if self.home.apply_stop_results() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            if last_session_idle_reap.elapsed() >= SESSION_IDLE_REAP_INTERVAL {
-                last_session_idle_reap = std::time::Instant::now();
-                if self.reap_idle_sessions() {
-                    refresh_needed = true;
-                    needs_full_refresh = true;
+                _ = async {
+                    #[cfg(unix)]
+                    match sigint {
+                        Some(ref mut s) => { s.recv().await; }
+                        None => { std::future::pending::<()>().await; }
+                    }
+                    #[cfg(not(unix))]
+                    std::future::pending::<()>().await;
+                } => {
+                    tracing::info!(target: "tui.input", "Received SIGINT, exiting");
+                    self.should_quit = true;
+                    break;
                 }
             }
 
-            if self.home.apply_session_id_updates() {
+            let mut refresh_needed = false;
+            let mut needs_full_refresh = false;
+
+            needs_full_refresh |= self.home.expire_status_flash();
+
+            // Drag scrolling uses diffed repaint, not a full terminal clear.
+            needs_full_refresh |= self.home.tick_preview_autoscroll();
+            if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
+            }
+            needs_full_refresh |= self.poll_tool_detection();
+            // Every banner poll must run.
+            if self.poll_update_check()
+                | self.poll_update_status()
+                | self.poll_image_update_check()
+                | self.poll_image_pull_status()
+            {
+                self.needs_redraw = true;
                 needs_full_refresh = true;
             }
 
-            if self.home.apply_recovery_updates() {
+            self.home.request_plugin_ui_refresh();
+
+            if last_metrics_sample.elapsed() >= METRICS_SAMPLE_INTERVAL {
+                self.home.request_metrics_refresh();
+                last_metrics_sample = std::time::Instant::now();
+            }
+
+            if self.home.apply_metrics_updates() {
                 refresh_needed = true;
+            }
+
+            if self.home.apply_plugin_ui_updates() {
                 needs_full_refresh = true;
             }
 
-            if let Some(session_id) = self.home.apply_creation_results() {
+            needs_full_refresh |= self.home.apply_session_feed();
+            needs_full_refresh |= self.poll_dashboard_launch();
+            needs_full_refresh |= self.poll_dashboard_stop();
+            needs_full_refresh |= self.poll_daemon_restart();
+            let had_native_error = self.home.info_dialog.is_some();
+            if let Some(ready) = self.home.take_native_attachment() {
+                use crate::tui::home::panes::PaneIntent;
+                match ready.intent {
+                    PaneIntent::Preview => self.needs_redraw = true,
+                    PaneIntent::Attach => self.attach_native_target(ready, terminal)?,
+                    PaneIntent::LiveSend(target) => {
+                        // The toast that covered the revive settles with the
+                        // receipt, exactly as the blocking path used to.
+                        self.update_status = None;
+                        match self.home.enter_live_send_with(
+                            &ready.id,
+                            &ready.tmux_name,
+                            target,
+                            ready.lease,
+                        ) {
+                            Ok(()) => self.draw(terminal)?,
+                            Err(()) => self.draw(terminal)?,
+                        }
+                    }
+                    PaneIntent::Send { message, target } => {
+                        self.update_status = None;
+                        self.home.finish_send(
+                            &ready.id,
+                            &ready.tmux_name,
+                            target,
+                            &message,
+                            &ready.lease,
+                        );
+                    }
+                }
+                needs_full_refresh = true;
+            }
+            needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
+            needs_full_refresh |= self.home.apply_structured_approval_results();
+
+            needs_full_refresh |= self.home.apply_restart_results();
+            needs_full_refresh |= self.home.apply_suggestions_results();
+
+            needs_full_refresh |= self.home.poll_store_move();
+
+            let created_attach = self
+                .home
+                .apply_creation_results()
+                .or_else(|| self.home.take_created_attach());
+            if let Some(session_id) = created_attach {
                 self.dispatch_new_session_attach(&session_id, terminal)?;
-                refresh_needed = true;
+                if let Some(sid) = self.pending_structured_view_open.take() {
+                    self.open_structured_view(&sid).await?;
+                }
                 needs_full_refresh = true;
             }
 
-            if self.home.tick_dialog() {
-                refresh_needed = true;
-                needs_full_refresh = true;
+            needs_full_refresh |= self.home.tick_dialog();
+            if self.home.pending_dashboard_launch.is_some() {
+                self.start_dashboard_launch();
+            }
+            needs_full_refresh |= self.home.tick_settings_status();
+            needs_full_refresh |= self.home.tick_opener();
+            if self
+                .home
+                .config_watch
+                .link_policy_dirty
+                .swap(false, std::sync::atomic::Ordering::Acquire)
+            {
+                needs_full_refresh |= self.home.refresh_link_policy();
             }
 
-            // Fade the settings "Settings saved" toast once its window passes,
-            // even if the user has stopped typing. Fires at most once per save,
-            // so a full refresh here is free.
-            if self.home.tick_settings_status() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            // Disk reload: heartbeat (defense-in-depth) plus the
-            // file-watch-driven kick. Both gate on `live_send.is_none()`
-            // so reloads never interrupt a paste-in-progress; the dirty
-            // flag stays latched (Acquire pairs with the forwarder/adapter
-            // Release) until the next eligible tick. The watcher is scoped
-            // to `sessions.json` / `groups.json`, so the watcher path calls
-            // `reload_storage_only` (storage + profile rediscovery only);
-            // the heartbeat path calls full `reload()` to refresh the
-            // status-hook config cache and mouse-capture toggle.
-            //
-            // Config kick runs before the storage-mirror block:
-            // `refresh_from_config` invalidates profile-derived state that
-            // the block reads. Same `live_idle` gate; recomputing
-            // `tool_hotkey_cache` mid live-send disrupts input.
+            // Full/config reloads stay deferred during live-send to preserve input
+            // policy and mouse-capture state.
             let live_idle = self.home.live_send.is_none();
-            let config_kick = take_config_refresh_kick(live_idle, &self.home.config_dirty);
-            if config_kick {
+            if take_config_refresh_kick(live_idle, &self.home.config_watch.dirty) {
                 let result = self.home.try_refresh_from_config_watcher();
                 handle_tick_reload_config(result, &mut self.home.reload_failure_state);
                 if let Some(theme_name) = self.home.take_pending_watcher_theme() {
                     self.set_theme(&theme_name);
                 }
-                refresh_needed = true;
                 needs_full_refresh = true;
             }
 
             let heartbeat_due = last_disk_refresh.elapsed() >= DISK_REFRESH_INTERVAL;
-            // Only consume the dirty latch when we're eligible to act on
-            // it (`live_idle`). When live-send is on, the latch must
-            // persist for the next eligible tick so a watcher kick that
-            // arrived during live-send is not silently lost.
-            let dirty = if live_idle {
-                self.home
-                    .disk_dirty
-                    .swap(false, std::sync::atomic::Ordering::Acquire)
-            } else {
-                false
-            };
-            let refresh_decision = decide_disk_refresh(live_idle, heartbeat_due, dirty);
+            let refresh_plan =
+                self.plan_tick_disk_refresh(live_idle, heartbeat_due, full_heartbeat_deferred);
+            full_heartbeat_deferred = refresh_plan.full_heartbeat_deferred;
 
-            match refresh_decision {
-                DiskRefreshDecision::Heartbeat => {
-                    let reload_result = self.home.reload();
-                    let reload_ok = reload_result.is_ok();
-                    handle_tick_reload_storage(reload_result, &mut self.home.reload_failure_state);
-                    if reload_ok {
-                        let profile = self.home.active_profile.as_deref().unwrap_or("default");
-                        let mouse_capture_allowed = crate::session::resolve_config(profile)
-                            .map(|c| crate::tui::mouse_capture_requested(&c.session))
-                            .unwrap_or(self.mouse_capture_allowed);
-                        if mouse_capture_allowed != self.mouse_capture_allowed {
-                            self.mouse_capture_allowed = mouse_capture_allowed;
-                            self.sync_mouse_capture(terminal)?;
-                        }
+            match refresh_plan.decision {
+                DiskRefreshDecision::FullHeartbeat => {
+                    self.home.reload();
+                    let profile = self.home.active_profile.as_deref().unwrap_or("default");
+                    let mouse_capture_allowed = crate::session::resolve_config(profile)
+                        .map(|c| crate::tui::mouse_capture_requested(&c.session))
+                        .unwrap_or(self.mouse_capture_allowed);
+                    if mouse_capture_allowed != self.mouse_capture_allowed {
+                        self.mouse_capture_allowed = mouse_capture_allowed;
+                        self.sync_mouse_capture(terminal)?;
                     }
                     last_disk_refresh = std::time::Instant::now();
-                    refresh_needed = true;
                     needs_full_refresh = true;
                 }
-                DiskRefreshDecision::Watcher => {
-                    let reload_result = self.home.reload_storage_only();
-                    handle_tick_reload_storage(reload_result, &mut self.home.reload_failure_state);
-                    refresh_needed = true;
+                DiskRefreshDecision::StorageOnly => {
+                    self.home.reload_storage_only();
+                    if heartbeat_due {
+                        last_disk_refresh = std::time::Instant::now();
+                    }
                     needs_full_refresh = true;
                 }
                 DiskRefreshDecision::None => {}
             }
 
-            if self.home.try_present_reload_failure_dialog() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
-
-            if self.home.try_clear_recovered_reload_dialog() {
-                refresh_needed = true;
-                needs_full_refresh = true;
-            }
+            needs_full_refresh |= self.home.try_present_reload_failure_dialog();
+            needs_full_refresh |= self.home.try_clear_recovered_reload_dialog();
+            needs_full_refresh |= self.home.poll_live_send_takeover();
+            needs_full_refresh |= self.home.try_present_shortcut_bar_tip();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();
                 last_heartbeat = std::time::Instant::now();
             }
 
-            if last_telemetry_snapshot.elapsed() >= telemetry_snapshot_interval {
-                last_telemetry_snapshot = std::time::Instant::now();
-                self.emit_telemetry_snapshot();
+            match crate::tui::telemetry::take_consent_outcome() {
+                Some(crate::tui::telemetry::ConsentOutcome::Saved) => {
+                    if let Some(view) = self.home.settings_view.as_mut() {
+                        view.consent_saved();
+                    }
+                    needs_full_refresh = true;
+                }
+                Some(crate::tui::telemetry::ConsentOutcome::NotSaved(failure)) => {
+                    if let Some(view) = self.home.settings_view.as_mut() {
+                        view.consent_not_saved(failure.clone());
+                    }
+                    self.set_status(failure);
+                    needs_full_refresh = true;
+                }
+                None => {}
             }
+
+            if last_telemetry_seen.elapsed() >= telemetry_seen_interval {
+                last_telemetry_seen = std::time::Instant::now();
+                crate::tui::telemetry::report_seen();
+            }
+
+            let serve_probe_due = last_serve_probe.elapsed() >= SERVE_PROBE_INTERVAL;
+            if serve_probe_due {
+                last_serve_probe = std::time::Instant::now();
+            }
+            refresh_needed |= self.home.tick_serve_probe(serve_probe_due);
 
             if last_presence_refresh.elapsed() >= PRESENCE_REFRESH_INTERVAL {
                 last_presence_refresh = std::time::Instant::now();
@@ -1330,17 +1518,12 @@ impl App {
                 }
             }
 
-            // Periodic update re-check (#1471). The startup spawn only fires
-            // once per process; long-running TUI sessions would otherwise
-            // silently miss releases that ship after the user attached. The
-            // throttle gap keeps the per-iteration `get_update_settings()`
-            // config-file read off the 20Hz hot path.
             if last_update_eval.elapsed() >= UPDATE_CHECK_THROTTLE_GAP {
                 last_update_eval = std::time::Instant::now();
                 let settings = get_update_settings();
                 if should_spawn_periodic_update_check(
                     last_update_check.map(|t| t.elapsed()),
-                    periodic_recheck_interval(settings.check_interval_hours),
+                    PERIODIC_RECHECK_INTERVAL,
                     self.update_rx.is_some(),
                     settings.update_check_mode.is_enabled(),
                 ) {
@@ -1349,78 +1532,43 @@ impl App {
                 }
             }
 
-            // Animated spinners (rattles) need periodic redraws, but only
-            // at the spinner frame rate to avoid unnecessary widget tree
-            // rebuilds. Skip in live-send: the spinner lives in the
-            // sidebar (which the user isn't looking at) and forcing a
-            // full HomeView render every 120ms inside live mode wakes
-            // the loop eight times a second to repaint a region the
-            // user can't see, which only adds load on top of the
-            // already-busy preview refresh.
+            // Spinners live in the sidebar, which live-send users aren't watching.
             if last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL
                 && self.home.has_animated_sessions()
                 && self.home.live_send.is_none()
             {
                 last_spinner_redraw = std::time::Instant::now();
-                refresh_needed = true;
                 needs_full_refresh = true;
             }
 
-            // In live-send, the 33ms ticker is the steady-state
-            // refresh source; treat every tick as a refresh. The
-            // post-key wake (`woke_via_post_key`) is the same signal
-            // but on a deterministic ~15ms delay after each keystroke
-            // so typing-echo latency doesn't have to wait for ticker
-            // phase. Outside live-send, only the periodic checks
-            // above and the capture-worker wake (`woke_via_preview`,
-            // fired only when pane content actually changed) trigger a
-            // refresh.
-            if self.home.live_send.is_some() || woke_via_post_key || woke_via_preview {
-                refresh_needed = true;
+            needs_full_refresh |= self.reconcile_structured_preview();
+            needs_full_refresh |= self.poll_structured_mount();
+            self.drain_structured_paste().await;
+
+            if let Some(view) = self.home.structured_preview.as_mut() {
+                // Another arm can win while the deadline has also elapsed; paint it once.
+                let deadline_elapsed =
+                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
+                needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
-            // Cool-down guard against double-painting in live-send.
-            // The post-key wake and the ticker can fire within 1ms of
-            // each other (key pressed 14ms before a ticker tick: post-
-            // key wake fires at +15ms, ticker tick fires at +16ms),
-            // which doubles up frame writes and produces visible
-            // tearing on terminals without synchronized-update
-            // support. Skip ticker-driven refreshes inside the
-            // cool-down window unless this refresh was specifically
-            // requested by something else (status update, post-key
-            // wake, or the capture-worker wake). Preview wakes carry
-            // genuinely new pane content (the worker dedups and only
-            // fires on change), so they're a real frame to paint, not a
-            // redundant repaint, and must bypass the cool-down like the
-            // post-key wake does or live-send echo stalls to the ticker.
+            // Live-send refreshes on every tick; preview wakes carry changed content.
+            refresh_needed |= needs_full_refresh
+                || self.home.live_send.is_some()
+                || woke_via_post_key
+                || woke_via_preview;
+
             if refresh_needed
                 && self.home.live_send.is_some()
                 && !woke_via_post_key
                 && !woke_via_preview
                 && !needs_full_refresh
-                && last_refresh_at
-                    .map(|t| t.elapsed() < REFRESH_COOLDOWN)
-                    .unwrap_or(false)
+                && last_refresh_at.is_some_and(|t| t.elapsed() < REFRESH_COOLDOWN)
             {
                 refresh_needed = false;
             }
 
             if refresh_needed {
-                // Always do a full draw in live-send. The
-                // `draw_preview_only` snapshot-painting fast path was
-                // landed in #1495 to cheapen `%output` wakes, but
-                // (a) `%output` wakes no longer exist (control-mode
-                // is gone), and (b) on terminals that don't support
-                // synchronized-update escapes (Apple Terminal.app,
-                // Mosh-with-prediction), the snapshot-then-overlay
-                // pattern produced visible "drag" (the previous
-                // frame's preview cells stayed on screen for a beat
-                // while ratatui's diff caught up). Always-full-draw is
-                // ~2-3ms more CPU per frame (rebuilding the sidebar
-                // widget tree) but is uniformly clean across
-                // terminals. Outside live-send the same path runs
-                // when `refresh_needed`, so this is just collapsing
-                // the conditional branch.
                 self.draw(terminal)?;
                 last_refresh_at = Some(std::time::Instant::now());
             }
@@ -1430,48 +1578,13 @@ impl App {
             }
         }
 
-        self.home.apply_session_id_updates();
-        self.home.cleanup_pending_creation();
-
-        if let Err(e) = self.home.save() {
-            tracing::error!(target: "tui.input", "Failed to save on quit: {}", e);
-        }
-
-        // Best-effort final snapshot on graceful exit, bounded so a dead
-        // endpoint can't delay quit. Deduped against the boot/periodic snapshot
-        // so a launch-then-quit with unchanged sessions doesn't post the same
-        // counts twice within seconds.
-        if let Some(snapshot) = self.build_telemetry_snapshot() {
-            crate::telemetry::flush_snapshot_if_changed(snapshot).await;
-        }
+        self.home.serve_view = None;
+        self.home.serve_jobs.shutdown();
+        self.tool_detection = None;
+        self.home.apply_restart_results();
+        self.home.cleanup_pending_creation().await;
 
         Ok(())
-    }
-
-    /// Build a `usage_snapshot` from the current session list, or `None` when
-    /// telemetry is not opted in. The TUI never hosts the web dashboard, so the
-    /// `usage_seen` map is reported zeroed (a stable full key set), the
-    /// per-client form-factor maps stay empty (and so omitted), the create-trend
-    /// counter is left at 0, and the structured-interaction counts are empty (the
-    /// `aoe serve` daemon is the surface that tracks all of those).
-    fn build_telemetry_snapshot(&self) -> Option<crate::telemetry::UsageSnapshot> {
-        crate::telemetry::build_usage_snapshot(
-            crate::telemetry::Surface::Tui,
-            self.home.instances(),
-            crate::telemetry::usage_signals::zeroed(),
-            0,
-            // The TUI hosts no server, so it has no auth or exposure mode.
-            None,
-            None,
-            &crate::telemetry::StructuredInteractionCounts::default(),
-        )
-    }
-
-    /// Build and send a snapshot, detached. No-op when not opted in.
-    fn emit_telemetry_snapshot(&self) {
-        if let Some(snapshot) = self.build_telemetry_snapshot() {
-            crate::telemetry::spawn_snapshot(snapshot);
-        }
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -1479,34 +1592,21 @@ impl App {
         if self.update_status.as_ref().is_some_and(|s| s.is_expired()) {
             self.update_status = None;
         }
-        let status_text = self.update_status.as_ref().map(|s| s.text.as_str());
-        // Only hand the renderer the image banner when it's actually the active
-        // one; while a pull is in flight `image_banner_active` is false, so the
-        // banner can't re-render under the "pulling…" toast and clobber itself
-        // (#2072).
-        let image_update = self
-            .image_banner_active()
-            .then_some(self.image_update.as_ref());
-        // Reset before the render so a frame that skips the preview path
-        // (dialog open, non-home view) reads as zero capture/parse rather
-        // than leaking the previous frame's durations.
-        self.home.preview_timings = Default::default();
-        self.home.render(
-            frame,
-            frame.area(),
-            &self.theme,
+        let live = self.home.store_move_status_line();
+        let bar = UpdateBar::pick(
+            self.update_status.as_ref().map(|s| s.text.as_str()),
+            live.as_deref(),
             self.update_info.as_ref(),
-            status_text,
-            image_update.flatten(),
+            self.image_update.as_ref(),
+            self.image_pull_rx.is_some(),
         );
-        // Sampled trace for frame-budget diagnostics. A full-frame trace on
-        // every paint would dominate the log at `default_level = trace`, so
-        // we only emit for (a) frames that break the 16ms / 60fps budget and
-        // (b) live-send frames, where the per-frame `tmux capture-pane` fork
-        // is the latency we're profiling and individual frames usually stay
-        // under 16ms. `capture_us` / `parse_us` break the frame down into the
-        // capture fork vs. the `ansi-to-tui` parse; the remainder (frame_ms
-        // minus those two) is the widget build + ratatui diff.
+        // Reset so a frame that skips the preview path reports zero.
+        self.home.preview_timings = Default::default();
+        self.home.render(frame, frame.area(), &self.theme, bar);
+        self.drawn_bar = bar
+            .filter(|_| self.home.update_bar_drawn)
+            .map(DrawnBar::from);
+        // Sampled: only frames over the 16ms budget and live-send frames.
         let elapsed = start.elapsed();
         let in_live = self.home.live_send.is_some();
         if (elapsed.as_millis() > 16 || in_live)
@@ -1517,7 +1617,7 @@ impl App {
                 target: "tui.render",
                 frame_ms = elapsed.as_millis() as u64,
                 frame_us = elapsed.as_micros() as u64,
-                capture_us = timings.capture.as_micros() as u64,
+                preview_apply_us = timings.apply.as_micros() as u64,
                 parse_us = timings.parse.as_micros() as u64,
                 live = in_live,
                 width = frame.area().width,
@@ -1527,22 +1627,15 @@ impl App {
         }
     }
 
-    /// Spawn an async update check, mirroring the brew-formula-lag
-    /// suppression done at startup. Stores the receiver on `self.update_rx`
-    /// so the main loop's `poll_update_check` picks up the result. Callers
-    /// are responsible for gating on `update_check_mode.is_enabled()` and
-    /// avoiding duplicate in-flight checks via `self.update_rx.is_none()`.
+    /// Callers gate on the check mode and on no check being in flight.
     fn spawn_update_check(&mut self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.update_rx = Some(rx);
+        let force = std::mem::take(&mut self.force_update_check);
         tokio::spawn(async move {
             let version = env!("CARGO_PKG_VERSION");
-            let mut result = check_for_update(version, false).await;
-            // For Homebrew installs, suppress the "update available" banner
-            // until the formula has caught up to the GitHub release.
-            // Otherwise users see the prompt, press 'u', and hit a no-op
-            // `brew upgrade` while the formula lags. The brew probes are
-            // sync; offload to keep the runtime free.
+            let mut result = check_for_update(version, force).await;
+            // Homebrew formulas lag releases; hide the banner until `brew upgrade` can act.
             if let Ok(info) = &mut result {
                 if info.available {
                     let target = info.latest_version.clone();
@@ -1560,28 +1653,29 @@ impl App {
         });
     }
 
-    /// Poll for update check result (non-blocking).
-    /// Returns true if an update is available, was just received, and is
-    /// not snoozed by a prior `dismissed_update_version`.
+    /// True when the update banner or an open changelog needs a redraw.
     fn poll_update_check(&mut self) -> bool {
+        let was_pending = self.update_rx.is_some();
         let (update_info, update_rx, received) =
             poll_update_receiver(self.update_rx.take(), self.update_info.take());
         self.update_info = update_info;
         self.update_rx = update_rx;
 
+        let mut changelog_changed = false;
+        if was_pending && self.update_rx.is_none() {
+            if let Some(dialog) = self.home.changelog_dialog.as_mut() {
+                dialog.refresh();
+                changelog_changed = true;
+            }
+        }
         if !received {
-            return false;
+            return changelog_changed;
         }
 
         let Some(info) = self.update_info.as_ref() else {
-            return false;
+            return changelog_changed;
         };
 
-        // Already installed this version this session (auto or manual). The
-        // running binary's compile-time `CARGO_PKG_VERSION` is stale until
-        // the user restarts, so every periodic re-check (#1471) would
-        // otherwise rediscover the same release: auto mode would loop the
-        // installer, notify mode would re-show the banner. Skip both.
         if self.last_installed_version_in_session.as_deref() == Some(info.latest_version.as_str()) {
             tracing::info!(
                 target: "update.dedup",
@@ -1589,90 +1683,122 @@ impl App {
                 "skipping: already installed this version this session, restart aoe to use it"
             );
             self.update_info = None;
-            return false;
+            return changelog_changed;
         }
 
-        // Auto mode: install in the background and suppress the banner.
-        // The new binary is picked up on next launch; we do not restart
-        // the TUI mid-session (avoids racing tmux attaches and partial
-        // writes to the binary while it is running).
+        // Auto mode installs in the background; the new binary runs on next launch.
         if crate::session::get_update_settings()
             .update_check_mode
             .auto_installs()
         {
             self.maybe_kick_off_auto_install(info.latest_version.clone());
             self.update_info = None;
-            return false;
+            return changelog_changed;
         }
 
-        // Notify mode: honor the per-version snooze. A newer release
-        // clears the snooze automatically because the latest_version
-        // string no longer matches.
         if self.dismissed_update_version.as_deref() == Some(info.latest_version.as_str()) {
             self.update_info = None;
-            return false;
+            return changelog_changed;
         }
 
         true
     }
 
-    /// Whether the user runs sandboxed sessions, so a docker-image banner is
-    /// worth surfacing. True when sandbox is on by default or any current
-    /// session is sandboxed; otherwise we skip the registry check entirely.
     fn sandbox_in_use(&self) -> bool {
         if Config::load_or_warn().sandbox.enabled_by_default {
             return true;
         }
-        self.home.instances().iter().any(|i| i.is_sandboxed())
+        self.home.instances().any(|i| i.is_sandboxed())
     }
 
-    /// Is the sandbox-image banner the one currently shown? It sits below the
-    /// app-update banner and transient toast, so it only owns the `u`/Ctrl+x
-    /// keys when neither of those is up, and it must stay hidden while a pull it
-    /// already started is still running (otherwise it re-arms `u` into the "pull
-    /// already in progress" no-op, #2072).
-    fn image_banner_active(&self) -> bool {
-        should_show_image_banner(
-            self.image_update.is_some(),
-            self.update_info.is_some(),
-            self.update_status.is_some(),
-            self.image_pull_rx.is_some(),
-        )
+    /// Ctrl+X on the update bar: returns whether a line was drawn. It dismisses that line if
+    /// it is still current; a live line, or one whose state has since changed, spends the key.
+    /// Expired statuses are cleared only by draw: until then they are the line on screen.
+    fn dismiss_update_bar(&mut self) -> bool {
+        let Some(drawn) = &self.drawn_bar else {
+            return false;
+        };
+        match drawn {
+            DrawnBar::Live => {}
+            // A pull keeps running and reports its outcome as a new status.
+            DrawnBar::Status(text) => {
+                if self.update_status.as_ref().is_some_and(|s| &s.text == text) {
+                    self.update_status = None;
+                }
+            }
+            DrawnBar::AppUpdate { version } => {
+                if self
+                    .update_info
+                    .as_ref()
+                    .is_some_and(|info| &info.latest_version == version)
+                {
+                    self.dismissed_update_version = Some(version.clone());
+                    persist_dismissed_update_version(Some(version.clone()));
+                    self.update_info = None;
+                }
+            }
+            DrawnBar::ImageUpdate { digest } => {
+                if self
+                    .image_update
+                    .as_ref()
+                    .is_some_and(|update| &update.remote_digest == digest)
+                {
+                    self.dismissed_image_digest = Some(digest.clone());
+                    persist_dismissed_image_digest(Some(digest.clone()));
+                    self.image_update = None;
+                }
+            }
+        }
+        true
     }
 
-    /// Spawn the background sandbox-image staleness check. Mirrors
-    /// `spawn_update_check`: the result lands on `image_update_rx` for the
-    /// main loop's `poll_image_update_check` to pick up.
+    /// The Update key on a drawn sandbox image line: opens the pull prompt if that update is
+    /// still current and no pull runs, and otherwise spends the key. Any other drawn line
+    /// returns false, leaving the key to the home Update action.
+    fn pull_from_update_bar(&mut self) -> bool {
+        let Some(DrawnBar::ImageUpdate { digest }) = &self.drawn_bar else {
+            return false;
+        };
+        if let Some(update) = self
+            .image_update
+            .as_ref()
+            .filter(|update| &update.remote_digest == digest && self.image_pull_rx.is_none())
+        {
+            let image = update.image.clone();
+            self.home.prompt_pull_sandbox_image(image);
+        }
+        true
+    }
+
     fn spawn_image_update_check(&mut self) {
         if self.image_update_rx.is_some() {
             return;
         }
-        let image = Config::load_or_warn().sandbox.default_image.clone();
+        let sandbox = Config::load_or_warn().sandbox;
+        let image = sandbox.effective_image();
+        let runtime = crate::containers::ContainerRuntime::from(sandbox.container_runtime);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.image_update_rx = Some(rx);
         tokio::spawn(async move {
-            let result = crate::containers::image_update::check_for_image_update(&image).await;
+            let result = crate::containers::image_update::check_image(runtime, &image).await;
             let _ = tx.send(result);
         });
     }
 
-    /// Poll the image-update check (non-blocking). Returns true when a fresh,
-    /// non-snoozed update just arrived and the banner should show.
     fn poll_image_update_check(&mut self) -> bool {
         let Some(mut rx) = self.image_update_rx.take() else {
             return false;
         };
         match rx.try_recv() {
-            Ok(Ok(Some(update))) => {
-                // Honor the per-digest snooze; a newer image clears it
-                // automatically because its digest no longer matches.
+            Ok(Ok(crate::containers::image_update::ImageCheck::Available(update))) => {
                 if self.dismissed_image_digest.as_deref() == Some(update.remote_digest.as_str()) {
                     return false;
                 }
                 self.image_update = Some(update);
                 true
             }
-            Ok(Ok(None)) => false,
+            // The TUI banner only offers an update; it has no row for "can't tell".
+            Ok(Ok(_)) => false,
             Ok(Err(e)) => {
                 tracing::debug!(target: "containers.image_update", error = %e, "image update check failed");
                 false
@@ -1685,25 +1811,16 @@ impl App {
         }
     }
 
-    /// Kick off a `docker pull` of the sandbox image after the user accepts the
-    /// banner's confirm dialog. The blocking pull runs on a std thread (the
-    /// runtime call shells out); the result promotes into a transient toast.
     fn spawn_image_pull(&mut self, image: String) {
         if self.image_pull_rx.is_some() {
             return;
         }
-        // Persistent, not transient: a `docker pull` routinely runs longer than
-        // the 10s transient window, and if the toast expired mid-pull the status
-        // line went blank and the (still-`Some`) image banner re-rendered under
-        // it, clobbering itself; pressing `u` again then hit the "pull already in
-        // progress" guard (#2072). `poll_image_pull_status` replaces this with a
-        // transient success/failure toast once the pull resolves. Mirrors the
-        // app-update flow, which is also persistent while the install runs.
+        // Persistent: a pull outlives the transient window, and an expired toast
+        // would let the banner re-render mid-pull.
         self.update_status = Some(UpdateStatus::persistent(format!("pulling {image}…")));
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.image_pull_rx = Some(rx);
         std::thread::spawn(move || {
-            use crate::containers::ContainerRuntimeInterface;
             let result = crate::containers::get_container_runtime()
                 .pull_image(&image)
                 .map_err(anyhow::Error::from);
@@ -1711,9 +1828,6 @@ impl App {
         });
     }
 
-    /// Poll the in-progress image pull. On success the banner clears (the local
-    /// copy now matches the registry) and a confirmation toast shows. Returns
-    /// true when the status line changed.
     fn poll_image_pull_status(&mut self) -> bool {
         let Some(mut rx) = self.image_pull_rx.take() else {
             return false;
@@ -1721,14 +1835,11 @@ impl App {
         match rx.try_recv() {
             Ok(Ok(())) => {
                 self.image_update = None;
-                self.update_status = Some(UpdateStatus::transient(
-                    "sandbox image updated. New sessions will use it.".into(),
-                ));
+                self.set_status("sandbox image updated. New sessions will use it.");
                 true
             }
             Ok(Err(e)) => {
-                self.update_status =
-                    Some(UpdateStatus::transient(format!("image pull failed: {e}")));
+                self.set_status(format!("image pull failed: {e}"));
                 true
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -1736,26 +1847,17 @@ impl App {
                 false
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                self.update_status = Some(UpdateStatus::transient(
-                    "image pull ended unexpectedly".into(),
-                ));
+                self.set_status("image pull ended unexpectedly");
                 true
             }
         }
     }
 
-    /// Kick off a background install when `update_check_mode = "auto"` and a
-    /// new release is detected. Tarball + writable parent is the only safe
-    /// auto path: Homebrew expects the user to run `brew upgrade`, and a
-    /// sudo-required tarball install can't prompt without a TTY. In every
-    /// other case we silently no-op so the user can still run `aoe update`
-    /// manually.
+    /// Only a writable tarball install can update unattended: Homebrew wants
+    /// `brew upgrade` and sudo can't prompt without a TTY.
     fn maybe_kick_off_auto_install(&mut self, version: String) {
         use crate::update::install::{detect_install_method, perform_update, InstallMethod};
 
-        // Defensive: if a prior auto- or manual update is still running,
-        // do not start a second installer or overwrite `update_status_rx`.
-        // Mirrors the guard in `Action::SpawnUpdate`.
         if self.update_status_rx.is_some() {
             tracing::info!(
                 target: "update.auto",
@@ -1790,13 +1892,7 @@ impl App {
             return;
         }
 
-        self.update_status = Some(UpdateStatus::transient(format!(
-            "auto-updating to v{version} in background…"
-        )));
-        // Stash for `poll_update_status` to promote into
-        // `last_installed_version_in_session` on confirmed success. Tracking
-        // only on success preserves the user's ability to retry after a
-        // failed install (transient network issue, disk full, etc.).
+        self.set_status(format!("auto-updating to v{version} in background…"));
         self.pending_install_version = Some(version.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.update_status_rx = Some(rx);
@@ -1807,16 +1903,12 @@ impl App {
         });
     }
 
-    /// Poll the in-progress update task for completion.
-    /// Returns true when the status line changed and a redraw is needed.
     fn poll_update_status(&mut self) -> bool {
         let Some(mut rx) = self.update_status_rx.take() else {
             return false;
         };
         match rx.try_recv() {
             Ok(Ok(())) => {
-                // Promote the pending version into the per-session record so
-                // the periodic re-check (#1471) stops surfacing this release.
                 self.last_installed_version_in_session = self.pending_install_version.take();
                 self.update_status = Some(UpdateStatus::persistent(
                     "update complete. Restart aoe to use the new version.".into(),
@@ -1824,9 +1916,8 @@ impl App {
                 true
             }
             Ok(Err(e)) => {
-                // Clear pending so a retry is allowed.
                 self.pending_install_version = None;
-                self.update_status = Some(UpdateStatus::transient(format!("update failed: {e}")));
+                self.set_status(format!("update failed: {e}"));
                 true
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -1835,21 +1926,18 @@ impl App {
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.pending_install_version = None;
-                self.update_status = Some(UpdateStatus::transient(
-                    "update task ended unexpectedly".into(),
-                ));
+                self.set_status("update task ended unexpectedly");
                 true
             }
         }
     }
 
-    /// Dispatch the confirmed update, choosing between a blocking suspend and a
-    /// background tokio task based on whether the method requires sudo.
+    /// Homebrew and sudo installs suspend the TUI so prompts can use the terminal.
     fn spawn_update(
         &mut self,
         method: crate::update::install::InstallMethod,
         version: String,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
         use crate::update::install::InstallMethod;
 
@@ -1859,9 +1947,8 @@ impl App {
                 if !crate::update::install::parent_is_writable(binary_path)
         );
 
-        if matches!(method, InstallMethod::Homebrew) || needs_sudo {
-            // Suspend the TUI so sudo's password prompt can use the terminal.
-            self.update_status = Some(UpdateStatus::transient(format!("updating to v{version}…")));
+        if matches!(method, InstallMethod::Homebrew { .. }) || needs_sudo {
+            self.set_status(format!("updating to v{version}…"));
             let method_clone = method.clone();
             let version_clone = version.clone();
             let result = self.with_raw_mode_disabled(terminal, move || {
@@ -1874,28 +1961,19 @@ impl App {
             })?;
             match result {
                 Ok(()) => {
-                    // Record the successful manual install so the periodic
-                    // re-check (#1471) stops re-surfacing this release.
                     self.last_installed_version_in_session = Some(version.clone());
                     self.update_status = Some(UpdateStatus::persistent(
                         "update complete. Restart aoe to use the new version.".into(),
                     ));
                 }
                 Err(e) => {
-                    self.update_status =
-                        Some(UpdateStatus::transient(format!("update failed: {e}")));
+                    self.set_status(format!("update failed: {e}"));
                 }
             }
         } else {
-            // Background task for writable tarball installs.
-            // `perform_update`'s future is !Send because its `on_progress` parameter is
-            // `Option<&mut dyn FnMut(...)>` (no Send bound on the trait object), so
-            // `tokio::spawn` won't accept it. A std::thread + Handle::block_on lets the
-            // async I/O still use the existing tokio runtime while sidestepping the
-            // Send constraint.
-            self.update_status = Some(UpdateStatus::transient(format!("updating to v{version}…")));
-            // Stash for `poll_update_status` to promote on confirmed success
-            // (#1471). Mirrors the auto-install path.
+            // `perform_update`'s future is !Send, so it runs on a thread
+            // blocking on the existing runtime.
+            self.set_status(format!("updating to v{version}…"));
             self.pending_install_version = Some(version.clone());
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.update_status_rx = Some(rx);
@@ -1911,13 +1989,11 @@ impl App {
     }
 }
 
-/// Persist `app_state.dismissed_update_version` so the snooze (Ctrl+x on the
-/// update banner) survives restarts. Errors are logged but never surfaced,
-/// because losing the snooze is not worth pausing the event loop over.
 fn persist_dismissed_update_version(version: Option<String>) {
-    let mut config = Config::load_or_warn();
-    config.app_state.dismissed_update_version = version;
-    if let Err(e) = save_config(&config) {
+    let result = update_app_state(|state| {
+        state.dismissed_update_version = version;
+    });
+    if let Err(e) = result {
         tracing::warn!(
             target: "update.snooze",
             error = %e,
@@ -1926,13 +2002,11 @@ fn persist_dismissed_update_version(version: Option<String>) {
     }
 }
 
-/// Persist `app_state.dismissed_image_digest` so dismissing the sandbox-image
-/// banner (Ctrl+x) survives restarts. Like the update snooze, failures are
-/// logged but never surfaced.
 fn persist_dismissed_image_digest(digest: Option<String>) {
-    let mut config = Config::load_or_warn();
-    config.app_state.dismissed_image_digest = digest;
-    if let Err(e) = save_config(&config) {
+    let result = update_app_state(|state| {
+        state.dismissed_image_digest = digest;
+    });
+    if let Err(e) = result {
         tracing::warn!(
             target: "containers.image_update",
             error = %e,
@@ -1941,21 +2015,7 @@ fn persist_dismissed_image_digest(digest: Option<String>) {
     }
 }
 
-/// Convert `check_interval_hours` to a `Duration` for the periodic re-check,
-/// clamped to a sane minimum. See `MIN_PERIODIC_RECHECK_INTERVAL`.
-fn periodic_recheck_interval(check_interval_hours: u64) -> Duration {
-    Duration::from_secs(check_interval_hours.saturating_mul(3600))
-        .max(MIN_PERIODIC_RECHECK_INTERVAL)
-}
-
-/// Decide whether the main loop should spawn a fresh periodic update check.
-/// Pulled out as a pure function so the throttle/in-flight/mode guards are
-/// testable without driving the tokio runtime, the config file, or the
-/// network. `elapsed = None` means no check has run yet this process, which
-/// makes the first tick after the user enables update_check_mode mid-session
-/// fire immediately rather than waiting up to `check_interval_hours` from
-/// process launch. `interval` is the value produced by
-/// `periodic_recheck_interval`.
+/// `elapsed = None` means no check ran yet, so enabling checks fires immediately.
 fn should_spawn_periodic_update_check(
     elapsed: Option<Duration>,
     interval: Duration,
@@ -1971,7 +2031,6 @@ fn should_spawn_periodic_update_check(
     }
 }
 
-/// Polls the update receiver and returns the new state.
 /// Returns (update_info, update_rx, was_update_received).
 fn poll_update_receiver(
     rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<UpdateInfo>>>,
@@ -2003,80 +2062,57 @@ fn poll_update_receiver(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskRefreshDecision {
-    Heartbeat,
-    Watcher,
+    FullHeartbeat,
+    StorageOnly,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskRefreshPlan {
+    decision: DiskRefreshDecision,
+    full_heartbeat_deferred: bool,
 }
 
 fn take_config_refresh_kick(live_idle: bool, config_dirty: &std::sync::atomic::AtomicBool) -> bool {
     live_idle && config_dirty.swap(false, std::sync::atomic::Ordering::Acquire)
 }
 
-/// Pure refresh-policy decision. Inputs are plain values so this helper
-/// is side-effect free; callers are responsible for actually consuming
-/// the watcher latch (`AtomicBool::swap`) before invoking it. Keeping
-/// decision and mutation separate lets the unit tests below be
-/// table-driven without owning an atomic.
+/// Storage-only refreshes stay eligible during live-send; full reloads need idle.
 fn decide_disk_refresh(live_idle: bool, heartbeat_due: bool, dirty: bool) -> DiskRefreshDecision {
-    if !live_idle {
-        return DiskRefreshDecision::None;
-    }
-    if heartbeat_due {
-        DiskRefreshDecision::Heartbeat
-    } else if dirty {
-        DiskRefreshDecision::Watcher
+    if live_idle && heartbeat_due {
+        DiskRefreshDecision::FullHeartbeat
+    } else if heartbeat_due || dirty {
+        DiskRefreshDecision::StorageOnly
     } else {
         DiskRefreshDecision::None
     }
 }
 
-/// Whether the sandbox-image banner should own the bottom row right now. It is
-/// the lowest-priority banner, so it yields to the app-update banner and any
-/// transient toast, and it stays hidden while a pull it kicked off is still
-/// running. That last clause is the #2072 fix: without it the banner reappeared
-/// the moment the "pulling…" toast cleared, redrawing itself on top of an
-/// in-flight pull and re-arming `u` into the "pull already in progress" no-op.
-/// Factored out of `App::image_banner_active` so the policy is unit-testable.
-fn should_show_image_banner(
-    has_image_update: bool,
-    has_app_update: bool,
-    has_status: bool,
-    pull_in_flight: bool,
-) -> bool {
-    has_image_update && !has_app_update && !has_status && !pull_in_flight
-}
-
-/// Catches reload errors so the tick loop never propagates them. A
-/// malformed `sessions.json` or `groups.json` written by a peer process
-/// is logged, recorded in `ReloadFailureState` for one-shot dialog
-/// surfacing, and the tick loop continues with the previous in-memory
-/// state. The next successful reload clears the recorded failure.
-fn handle_tick_reload_storage(
-    result: anyhow::Result<()>,
-    state: &mut crate::tui::home::ReloadFailureState,
-) {
-    if let Err(ref e) = result {
-        tracing::warn!(
-            target: "tui.file_watch",
-            error = %e,
-            "tick storage reload failed; preserving in-memory state, will retry on next tick"
-        );
-    }
-    if state.record_storage(&result) {
-        tracing::info!(
-            target: "tui.file_watch",
-            "storage reload recovered"
-        );
+/// Keep an overdue full heartbeat across storage-only resets so it runs once live-send exits.
+fn plan_disk_refresh(
+    live_idle: bool,
+    heartbeat_due: bool,
+    dirty: bool,
+    full_heartbeat_deferred: bool,
+) -> DiskRefreshPlan {
+    let decision = decide_disk_refresh(
+        live_idle,
+        heartbeat_due || (live_idle && full_heartbeat_deferred),
+        dirty,
+    );
+    let full_heartbeat_deferred = match decision {
+        DiskRefreshDecision::FullHeartbeat => false,
+        DiskRefreshDecision::StorageOnly if !live_idle && heartbeat_due => true,
+        _ => full_heartbeat_deferred,
+    };
+    DiskRefreshPlan {
+        decision,
+        full_heartbeat_deferred,
     }
 }
 
-/// Tick-driven config reload errors must never propagate out of the
-/// main loop AND must never silently flip safety-affecting settings to
-/// defaults. A malformed `config.toml` written by a peer process would
-/// otherwise either crash the TUI (if propagated) or silently disable
-/// settings like `confirm_before_quit` (if applied as default). This
-/// helper records the failure for one-shot dialog surfacing while
-/// keeping the previous in-memory config intact.
+/// Log and record config reload errors, keeping a malformed config from resetting
+/// safety settings like `confirm_before_quit` to defaults.
 fn handle_tick_reload_config(
     result: anyhow::Result<()>,
     state: &mut crate::tui::home::ReloadFailureState,
@@ -2096,19 +2132,32 @@ fn handle_tick_reload_config(
     }
 }
 
-/// What a `q` key press at the home screen should do. Factored out of the
-/// key handler so the quit policy is unit-testable.
 #[derive(Debug, PartialEq, Eq)]
 enum QuitIntent {
-    /// Don't quit. Ctrl+Q lands here: it's reserved for exiting live-send
-    /// mode and must never close aoe from the home view (#1569).
+    /// Ctrl+Q is reserved for leaving live-send and never quits.
     Ignore,
-    /// A session is mid-creation; confirm before cancelling it.
     ConfirmDuringCreation,
-    /// Confirm-before-quit is enabled; show the quit confirmation.
     Confirm,
-    /// Quit immediately.
     Quit,
+}
+
+struct DaemonRestart {
+    result: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    stage: tokio::sync::watch::Receiver<String>,
+}
+
+fn restart_stage_line(event: crate::migrations::progress::Event) -> Option<String> {
+    use crate::migrations::progress::Event;
+    match event {
+        Event::Started {
+            name,
+            position,
+            total,
+            ..
+        } => Some(format!("Migrating data ({position}/{total}): {name}")),
+        Event::Step(line) | Event::Progress(line) => Some(line),
+        Event::Notice(_) | Event::Finished { .. } => None,
+    }
 }
 
 fn quit_intent(
@@ -2128,15 +2177,97 @@ fn quit_intent(
     QuitIntent::Quit
 }
 
+/// Writes `ready` or `busy` to `AOE_E2E_RUNTIME_STATE` when it changes, so e2e tests can wait
+/// for an applied receipt without a footer label.
+#[cfg(feature = "e2e-tests")]
+fn e2e_report_runtime(settled: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let Some(path) = std::env::var_os("AOE_E2E_RUNTIME_STATE") else {
+        return;
+    };
+    // Recorded only once written, so a failed write is retried on the next draw.
+    if LAST.load(Ordering::SeqCst) != u8::from(settled)
+        && std::fs::write(path, if settled { "ready" } else { "busy" }).is_ok()
+    {
+        LAST.store(u8::from(settled), Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "e2e-tests")]
+pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
+    let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") else {
+        return Ok(());
+    };
+    let sequence = if initial {
+        0
+    } else {
+        std::fs::read_to_string(&path)?.parse::<u64>()? + 1
+    };
+    std::fs::write(path, sequence.to_string())?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::SetTitle(format!("aoe-e2e-{sequence}"))
+    )?;
+    Ok(())
+}
+
 impl App {
     async fn handle_key(
         &mut self,
         key: KeyEvent,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        // Global keybindings
+        #[cfg(feature = "e2e-tests")]
+        if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
+            self.draw(terminal)?;
+            e2e_render_ack(false)?;
+            return Ok(());
+        }
+        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+        if !ctrl_c
+            && (self.home.retained_reader_focused() || self.home.suggestions_pane_focused())
+            && !self.home.has_non_live_send_overlay()
+        {
+            let _ = self.home.handle_key(key, self.update_info.as_ref());
+            return Ok(());
+        }
+        // An ACTIVE embedded view owns the keyboard; a mere preview does not.
+        if self
+            .home
+            .structured_preview
+            .as_ref()
+            .is_some_and(|v| v.is_active())
+        {
+            let result = self
+                .home
+                .structured_preview
+                .as_mut()
+                .expect("checked is_some above")
+                .handle_event(crossterm::event::Event::Key(key))
+                .await;
+            match result {
+                Ok(true) => {
+                    if let Some(v) = self.home.structured_preview.as_mut() {
+                        v.deactivate();
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.close_embedded_structured();
+                    self.set_status(format!("structured view: {e}"));
+                }
+            }
+            return Ok(());
+        }
+        // Enter returned while the mount it asked for connects: Home would read
+        // the next keys as commands (`q` quits), so hold them for that composer.
+        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
+            return Ok(());
+        }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+            // Ctrl+C belongs to the agent in live-send.
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if !self.home.is_live_send_capturing() => {
                 if self.home.is_creating_stub_selected() {
                     self.home.cancel_creation();
                     return Ok(());
@@ -2148,7 +2279,16 @@ impl App {
                 self.should_quit = true;
                 return Ok(());
             }
-            (KeyCode::Char('q'), modifiers) if !self.home.has_dialog() => {
+            // `quit_intent` owns the modifier rules (Ctrl+q is swallowed for live-send), so
+            // the Quit chord is probed bare.
+            (code, modifiers)
+                if !self.home.has_dialog()
+                    && bindings::is_bound(
+                        bindings::ActionId::Quit,
+                        self.home.strict_hotkeys,
+                        &KeyEvent::new(code, KeyModifiers::NONE),
+                    ) =>
+            {
                 match quit_intent(
                     modifiers,
                     self.home.is_creation_pending(),
@@ -2167,207 +2307,989 @@ impl App {
                 }
                 return Ok(());
             }
-            // Ctrl+x dismisses the update bar / status toast. Gated on
-            // something being visible AND no dialog open so it doesn't fire
-            // during dialog input. The dismissed version is persisted to
-            // `app_state.dismissed_update_version` so the snooze survives
-            // restarts; the banner returns automatically when a newer
-            // release ships (per #1140).
-            //
-            // No `needs_redraw = true` here: that forces a `terminal.clear()`
-            // before the next event arrives, so the whole screen blanks for
-            // a beat (visible flash). Ratatui's diff renderer handles the
-            // 1-row layout shrink on the next normal draw.
-            (KeyCode::Char('x'), KeyModifiers::CONTROL)
-                if (self.update_info.is_some()
-                    || self.update_status.is_some()
-                    || self.image_update.is_some())
-                    && !self.home.has_dialog() =>
+            // No `needs_redraw`: its full clear flashes the screen.
+            _ if bindings::is_bound(
+                bindings::ActionId::DismissUpdateBanner,
+                self.home.strict_hotkeys,
+                &key,
+            ) && !self.home.has_dialog()
+                && self.dismiss_update_bar() =>
             {
-                // The image banner is lowest priority, so Ctrl+x only dismisses
-                // it when it's the one actually showing. Otherwise it targets
-                // the app update / toast as before, leaving any pending image
-                // update to surface once those clear.
-                if self.image_banner_active() {
-                    if let Some(update) = self.image_update.as_ref() {
-                        let digest = update.remote_digest.clone();
-                        self.dismissed_image_digest = Some(digest.clone());
-                        persist_dismissed_image_digest(Some(digest));
-                    }
-                    self.image_update = None;
-                    return Ok(());
-                }
-                if let Some(info) = self.update_info.as_ref() {
-                    let v = info.latest_version.clone();
-                    self.dismissed_update_version = Some(v.clone());
-                    persist_dismissed_update_version(Some(v));
-                }
-                self.update_info = None;
-                self.update_status = None;
                 return Ok(());
             }
-            // `u` on the sandbox-image banner opens the pull confirm. The app
-            // update owns `u` via the home bindings, but the image banner only
-            // shows when no app update is up (see `image_banner_active`), so
-            // there's no collision.
-            (KeyCode::Char('u'), KeyModifiers::NONE)
-                if self.image_banner_active() && !self.home.has_dialog() =>
+            _ if bindings::is_bound(bindings::ActionId::Update, self.home.strict_hotkeys, &key)
+                && !self.home.has_dialog()
+                && self.pull_from_update_bar() =>
             {
-                if let Some(update) = self.image_update.as_ref() {
-                    let image = update.image.clone();
-                    self.home.prompt_pull_sandbox_image(image);
-                }
                 return Ok(());
             }
             _ => {}
         }
-
         if let Some(action) = self.home.handle_key(key, self.update_info.as_ref()) {
             self.execute_action(action, terminal)?;
         }
 
-        #[cfg(feature = "serve")]
+        // Drained after the key: `execute_action` may have just stashed them.
+        if let Some(session_id) = self.pending_view_switch.take() {
+            self.perform_view_switch(&session_id, terminal).await;
+        }
+
         if let Some(session_id) = self.pending_structured_view_open.take() {
-            self.run_structured_view(&session_id, terminal).await?;
+            self.open_structured_view(&session_id).await?;
+        }
+
+        if let Some(session_id) = self.pending_smart_rename.take() {
+            self.perform_smart_rename(&session_id);
         }
 
         Ok(())
     }
 
-    #[cfg(feature = "serve")]
-    async fn run_structured_view(
-        &mut self,
-        session_id: &str,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
-        // The acp view borrows the EventStream so it can drive its
-        // own tokio::select! loop. Pull it out for the duration of the
-        // call; restore on return.
-        let mut stream = match self.event_stream.take() {
-            Some(s) => s,
-            None => return Ok(()),
+    fn perform_smart_rename(&mut self, session_id: &str) {
+        let title = self
+            .home
+            .get_instance(session_id)
+            .map(|row| row.title.clone())
+            .unwrap_or_default();
+        match self.home.session_feed.submit_request(
+            session_id.to_owned(),
+            crate::tui::session_feed::SessionRequest::SmartRename,
+        ) {
+            Ok(()) => self.set_status(format!("auto-naming \"{title}\"…")),
+            Err(error) => self.set_status(format!("auto-name failed: {error}")),
+        }
+    }
+
+    /// Switch views against the located runtime without changing daemon exposure.
+    async fn perform_view_switch(&mut self, session_id: &str, terminal: &mut Terminal<TuiBackend>) {
+        use crate::acp::client::{locate_daemon, HttpClient};
+
+        let Some(inst) = self.home.get_instance(session_id) else {
+            return;
         };
-        let result =
-            crate::tui::structured_view::run(terminal, &mut stream, &self.theme, session_id).await;
-        self.event_stream = Some(stream);
-        // Forcing a full redraw on return so the home screen redraws
-        // any cells the acp view painted over.
-        self.needs_redraw = true;
-        terminal.clear()?;
-        if let Err(e) = result {
-            self.update_status = Some(UpdateStatus::transient(format!("acp closed: {e}")));
+        let to_structured = !inst.is_structured();
+        let title = inst.title.clone();
+
+        self.set_status("Connecting to the daemon…");
+        let _ = self.draw(terminal);
+        let endpoint = match locate_daemon().await {
+            Ok(endpoint) => endpoint,
+            Err(e) => {
+                // The failure hint is multi-line; a status is one row.
+                let first = e
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or("unknown error")
+                    .to_string();
+                self.set_status(format!("view switch failed: {first}"));
+                return;
+            }
+        };
+        let http = match HttpClient::new(endpoint) {
+            Ok(h) => h,
+            Err(e) => {
+                self.set_status(format!("view switch failed: {e}"));
+                return;
+            }
+        };
+        let result = if to_structured {
+            http.acp_enable(session_id).await
+        } else {
+            http.acp_disable(session_id).await
+        };
+        self.set_status(match result {
+            Ok(()) if to_structured => format!("\"{title}\" switched to the structured view"),
+            Ok(()) => format!("\"{title}\" switched to the terminal view"),
+            Err(e) => format!("view switch failed: {e}"),
+        });
+    }
+
+    /// Enter the structured view against the located runtime.
+    async fn open_structured_view(&mut self, session_id: &str) -> Result<()> {
+        use crate::acp::client::locate_daemon;
+
+        // Archived rows render a placeholder; an active view would capture keys invisibly.
+        if self
+            .home
+            .get_instance(session_id)
+            .is_some_and(|inst| inst.is_archived() || inst.is_trashed())
+        {
+            self.set_status(
+                "This session is archived; restore it first to open the structured view",
+            );
+            return Ok(());
+        }
+        if self
+            .home
+            .structured_preview
+            .as_ref()
+            .is_some_and(|v| v.session_id() == session_id)
+        {
+            self.activate_embedded();
+            self.drain_pending_paste_for_structured_view(session_id)
+                .await;
+            return Ok(());
+        }
+        // A mount for this row is already connecting off the loop: a second
+        // connect here would block the loop and replay what it is about to
+        // install, so it hands the screen over when it lands.
+        if self
+            .structured_mount
+            .as_ref()
+            .is_some_and(|(target, _)| target == session_id)
+        {
+            self.structured_mount_activate = Some(session_id.to_owned());
+            return Ok(());
+        }
+        match locate_daemon().await {
+            Ok(endpoint) => {
+                self.connect_embedded_structured(endpoint, session_id).await;
+                self.activate_embedded();
+                self.drain_pending_paste_for_structured_view(session_id)
+                    .await;
+            }
+            Err(e) => {
+                let first = e
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or("unknown error")
+                    .to_string();
+                self.set_status(format!("structured view: {first}"));
+            }
         }
         Ok(())
     }
 
-    /// Auto-stop plain tmux sessions idle past `session.auto_stop_idle_secs`
-    /// (#1690). Runs on a 60s gate from the main loop. Each candidate is
-    /// claimed under the per-profile storage lock (so a co-running `aoe serve`
-    /// cannot double-stop it), marked `Stopped` in memory, then handed to the
-    /// background `StopPoller`; the result is reconciled by `apply_stop_results`
-    /// like a manual stop. Returns true if any session was reaped.
-    fn reap_idle_sessions(&mut self) -> bool {
-        // Live attach state; on a tmux query failure skip this pass rather
-        // than risk reaping a session the user is attached to.
-        let Ok(attached) = crate::tmux::attached_session_names() else {
+    /// Live-send is exited first: both own the preview pane and keyboard.
+    fn activate_embedded(&mut self) {
+        self.home.exit_live_send_if_active();
+        if let Some(v) = self.home.structured_preview.as_mut() {
+            v.activate();
+        }
+    }
+
+    /// Where pasted text goes: the active view, else the row Enter is still
+    /// connecting, else Home. Every paste path (bracketed paste and a Mosh-stripped
+    /// burst replayed as keys) routes through here.
+    async fn route_pasted_text(&mut self, text: &str) {
+        if let Some(view) = self
+            .home
+            .structured_preview
+            .as_mut()
+            .filter(|v| v.is_active())
+        {
+            if let Err(e) = view.handle_event(Event::Paste(text.to_owned())).await {
+                self.close_embedded_structured();
+                self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
+            }
+            return;
+        }
+        if let Some(target) = self.pending_structured_owner() {
+            self.home
+                .pending_paste_for_structured_view
+                .entry(target)
+                .or_default()
+                .push_str(text);
+            return;
+        }
+        self.home.handle_paste(text);
+    }
+
+    /// The row Enter is still connecting, while it is still the selected one.
+    /// A click moves the selection before the mount is reconciled, and input
+    /// must not then be buffered for the row the user has left.
+    fn pending_structured_owner(&mut self) -> Option<String> {
+        let target = self.structured_mount_activate.clone()?;
+        if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
+            return Some(target);
+        }
+        self.structured_mount_activate = None;
+        None
+    }
+
+    /// Hold keys typed while the mount Enter asked for is still connecting, so
+    /// they reach that row's composer instead of Home's shortcuts. Returns true
+    /// when the key was consumed.
+    fn hold_key_for_pending_structured_view(&mut self, key: &KeyEvent) -> bool {
+        let Some(target) = self.pending_structured_owner() else {
             return false;
         };
-        let now = chrono::Utc::now();
-        let candidates = crate::session::idle_reap::idle_reap_candidates(
-            self.home.instances(),
-            now,
-            &attached,
-            |profile| {
-                crate::session::profile_config::resolve_config_or_warn(profile)
-                    .session
-                    .auto_stop_idle_secs
-            },
-        );
-        let mut reaped = false;
-        for cand in candidates {
-            match crate::session::idle_reap::claim_idle_stop(
-                &cand.profile,
-                self.home.file_watch.clone(),
-                &cand.session_id,
-                now,
-                cand.threshold_secs,
-            ) {
-                Ok(Some(instance)) => {
-                    // Mirror Action::StopSession: the claim already persisted
-                    // `Stopped`; reassert it in memory and run the kill off the
-                    // UI thread so a sandbox `docker stop` cannot freeze the TUI.
-                    self.home
-                        .set_instance_status(&cand.session_id, crate::session::Status::Stopped);
-                    self.home
-                        .stop_poller
-                        .request_stop(crate::tui::stop_poller::StopRequest {
-                            session_id: cand.session_id.clone(),
-                            instance,
-                        });
-                    tracing::info!(
-                        target: "tui.idle_reap",
-                        session = %cand.session_id,
-                        profile = %cand.profile,
-                        threshold_secs = cand.threshold_secs,
-                        "auto-stopped idle tmux session",
-                    );
-                    reaped = true;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        target: "tui.idle_reap",
-                        session = %cand.session_id,
-                        error = %e,
-                        "idle auto-stop claim failed",
-                    );
+        match (key.code, key.modifiers) {
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.home
+                    .pending_paste_for_structured_view
+                    .entry(target)
+                    .or_default()
+                    .push_str(&c.to_string());
+            }
+            // Enter is a submit, not text: it freezes what precedes it so no
+            // later key can rewrite a segment already on its way.
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                self.home
+                    .pending_paste_for_structured_view
+                    .entry(target)
+                    .or_default()
+                    .submit();
+            }
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                if let Some(pending) = self.home.pending_paste_for_structured_view.get_mut(&target)
+                {
+                    pending.backspace();
                 }
             }
-        }
-        if reaped {
-            if let Err(e) = self.home.save() {
-                tracing::error!(target: "tui.idle_reap", "failed to save after idle reap: {e}");
+            // Esc gives up the hold instead of being swallowed until the
+            // connect settles. The text stays this row's unsent draft: Home's
+            // paste buffer belongs to whichever row is selected next.
+            (KeyCode::Esc, _) => {
+                self.structured_mount_activate = None;
+                return false;
             }
+            _ => {}
         }
-        reaped
+        true
     }
 
+    /// Deliver paste buffered for the row whose in-flight mount just took the
+    /// screen for Enter; `poll_structured_mount` names that row.
+    async fn drain_structured_paste(&mut self) {
+        if let Some(sid) = self.structured_paste_drain.take() {
+            self.drain_pending_paste_for_structured_view(&sid).await;
+        }
+    }
+
+    /// Consume the requested session's pending input only if that session mounted.
+    async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
+        let Some(pending) = self
+            .home
+            .pending_paste_for_structured_view
+            .remove(session_id)
+        else {
+            return;
+        };
+        if self
+            .home
+            .structured_preview
+            .as_ref()
+            .is_none_or(|view| view.session_id() != session_id)
+        {
+            self.home
+                .pending_paste_for_structured_view
+                .insert(session_id.to_owned(), pending);
+            return;
+        }
+        let (completed, draft) = pending.into_parts();
+        let mut unsent = completed;
+        // Text the composer holds when the row opens is the reader's own: it was
+        // typed after the last frozen segment. Replaying onto it would submit
+        // both as one prompt, and a blocked send would take it away, so it waits
+        // in the draft the replay ends on.
+        let mut draft = draft;
+        // Set when an Enter brought no submit; the rest then lands in the
+        // composer instead of being submitted.
+        let mut stopped = false;
+        {
+            let view = self
+                .home
+                .structured_preview
+                .as_mut()
+                .expect("checked above");
+            // A refused send is back in the composer and had its own Enter, so
+            // it becomes the next segment: pasting the one after it onto that
+            // text would submit both as one prompt. Text the reader edited since
+            // is their own draft and stays where it is.
+            if view.last_submit_rejected() {
+                let restored = view.take_restored_prompt();
+                if !restored.is_empty() {
+                    unsent.insert(0, restored);
+                }
+            }
+            let held = view.take_held_text();
+            if !held.trim().is_empty() {
+                // Verbatim, so a leading indent or a trailing space survives,
+                // but the two were typed into different composers: a newline
+                // keeps them from being spliced into one word.
+                draft = if draft.is_empty() {
+                    held
+                } else {
+                    format!("{held}\n{draft}")
+                };
+            }
+            // Each segment was frozen when its Enter fell, so replaying them in
+            // order submits exactly what the user had typed before each Enter.
+            while let Some(segment) = unsent.first().cloned() {
+                let accepted = view.accepted_submits();
+                view.submit_replayed_segment(&segment).await;
+                if view.accepted_submits() == accepted {
+                    // Refused or held by the submit lock: the view put the
+                    // segment back in its composer. Take that copy so `unsent`
+                    // is its only owner.
+                    view.take_unsubmitted_text();
+                    stopped = true;
+                    break;
+                }
+                unsent.remove(0);
+            }
+            // A stopped replay shows everything unsent, in order, in the
+            // composer.
+            let text = if stopped {
+                [unsent.join("\n"), draft]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                draft
+            };
+            if !text.is_empty() {
+                view.paste_text_with_file_load(&text).await;
+            }
+        }
+    }
+
+    /// Mount in preview state; the caller activates it when entering.
+    async fn connect_embedded_structured(
+        &mut self,
+        endpoint: crate::daemon::DaemonEndpoint,
+        session_id: &str,
+    ) {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+
+        match EmbeddedView::connect(endpoint, session_id).await {
+            Ok(view) => {
+                self.home.close_structured_preview();
+                self.home.structured_preview = Some(view);
+                self.preview_mount_pending = None;
+                self.structured_mount_failed = None;
+                // Enter mounted this session itself: a connect still queued for it
+                // would land on a view the user is already typing into.
+                if self
+                    .structured_mount
+                    .as_ref()
+                    .is_some_and(|(target, _)| target == session_id)
+                {
+                    self.structured_mount = None;
+                }
+            }
+            Err(e) => {
+                self.set_status(format!("structured view: {e}"));
+            }
+        }
+    }
+
+    /// Connect a preview mount off the event loop. Selecting a row must never
+    /// wait on this: the connect replays every transcript page in turn, which is
+    /// long enough that awaiting it here freezes both render and input.
+    fn start_structured_mount(
+        &mut self,
+        endpoint: crate::daemon::DaemonEndpoint,
+        session_id: &str,
+    ) {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
+        let mount_session = session_id.to_owned();
+        tokio::spawn(async move {
+            // A mount the selection left behind replays the whole transcript for
+            // nobody unless it is cut short when the receiver goes away.
+            let result = tokio::select! {
+                result = EmbeddedView::connect(endpoint, &mount_session) => {
+                    result.map_err(|e| format!("structured view: {e}"))
+                }
+                _ = tx.closed() => return,
+            };
+            let _ = tx.send(result);
+        });
+        self.structured_mount = Some((session_id.to_owned(), rx));
+    }
+
+    /// Install a finished preview mount, or drop one the selection left behind.
+    /// Returns true when the pane or its loading state changed, which a discarded
+    /// mount also does: the placeholder and any error status are only painted by
+    /// a redraw.
+    fn poll_structured_mount(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let Some((target, mut rx)) = self.structured_mount.take() else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                self.structured_mount = Some((target, rx));
+                return false;
+            }
+            Err(TryRecvError::Closed) => Err("structured view: mount was cancelled".to_owned()),
+        };
+        // Leave another row's debounce and loading flag alone: a stale
+        // completion for this row must not restart them.
+        let another_row_pending = self
+            .preview_mount_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending != target);
+        if !another_row_pending {
+            self.clear_preview_mount_pending();
+        }
+        // A completion is only wanted while the daemon sidebar is still the
+        // source: the row can survive going offline, and its mount must not.
+        let wanted = self.home.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
+            && self.home.selected_structured_session().as_deref() == Some(target.as_str());
+        // The target may have mounted while this connected, whether Enter opened
+        // it or it is a view the user has since left. Either way it already holds
+        // a draft that a replacement would drop.
+        let mounted = self
+            .home
+            .structured_preview
+            .as_ref()
+            .is_some_and(|view| view.session_id() == target.as_str());
+        match result {
+            Ok(view) if wanted && !mounted => {
+                self.structured_mount_failed = None;
+                self.home.close_structured_preview();
+                self.home.structured_preview = Some(view);
+                if self.structured_mount_activate.as_deref() == Some(target.as_str()) {
+                    self.structured_mount_activate = None;
+                    self.activate_embedded();
+                    self.structured_paste_drain = Some(target);
+                }
+                true
+            }
+            Ok(_) => true,
+            Err(e) => {
+                self.structured_mount_activate = None;
+                if wanted {
+                    self.structured_mount_failed = Some(target);
+                    self.set_status(e);
+                }
+                true
+            }
+        }
+    }
+
+    /// No `needs_redraw`: the diffed draw covers the pane, a full clear would flash.
+    fn close_embedded_structured(&mut self) {
+        self.home.close_structured_preview();
+    }
+
+    fn clear_preview_mount_pending(&mut self) {
+        self.preview_mount_pending = None;
+        self.home.structured_preview_pending = false;
+    }
+
+    /// Keep a streaming preview mounted for the selected structured session,
+    /// debounced and only while a daemon is already reachable. Only starts the
+    /// mount; `poll_structured_mount` installs it once it lands. Returns true if
+    /// the mount set changed.
+    fn reconcile_structured_preview(&mut self) -> bool {
+        self.home.enforce_trash_read_only();
+        // A mount whose row the selection has left would replay the whole
+        // transcript before `poll_structured_mount` discarded it, so drop the
+        // receiver and let the task's `tx.closed()` cut it short.
+        let selected = self.home.selected_structured_session();
+        if self
+            .structured_mount
+            .as_ref()
+            .is_some_and(|(target, _)| selected.as_deref() != Some(target.as_str()))
+        {
+            self.structured_mount = None;
+            self.structured_mount_activate = None;
+        }
+        // A failure is remembered only for the row it belongs to, so the early
+        // returns below cannot strand it on a row the user has come back to.
+        let selecting_failed_row = self
+            .structured_mount_failed
+            .as_deref()
+            .is_some_and(|failed| {
+                self.home.selected_structured_session().as_deref() == Some(failed)
+            });
+        if !selecting_failed_row {
+            self.structured_mount_failed = None;
+        }
+        let retained = self
+            .home
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.home.get_instance(id))
+            .filter(|inst| inst.is_trashed());
+        if let Some(inst) = retained {
+            let matches = self
+                .home
+                .retained_preview
+                .as_ref()
+                .is_some_and(|view| view.matches(inst));
+            if !matches {
+                let view = crate::tui::structured_view::embedded::RetainedView::new(
+                    crate::acp::client::discover().ok(),
+                    inst,
+                );
+                if self.home.retained_preview.is_some() && !self.home.retained_reader_focused() {
+                    self.home.retained_scroll_offset = 0;
+                    self.home.retained_focus = None;
+                }
+                self.home.retained_preview = Some(view);
+                self.home.clear_preview_selection();
+            }
+            self.clear_preview_mount_pending();
+            self.close_embedded_structured();
+            let changed = self
+                .home
+                .retained_preview
+                .as_mut()
+                .is_some_and(|view| view.tick());
+            if changed {
+                self.home.clear_preview_selection();
+            }
+            return changed || !matches;
+        }
+        let removed_retained = self.home.retained_preview.take().is_some();
+        if removed_retained {
+            self.home.retained_focus = None;
+            self.home.retained_scroll_offset = 0;
+        }
+        if self.home.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon {
+            self.clear_preview_mount_pending();
+            self.structured_mount = None;
+            self.structured_mount_activate = None;
+            self.structured_mount_failed = None;
+            return self.home.close_structured_preview();
+        }
+        if removed_retained {
+            self.home.clear_preview_selection();
+            self.home.close_structured_preview();
+        }
+        // An active view stays unless a peer deleted, flipped, or archived its
+        // session, or the selection moved: it would capture keys invisibly.
+        if let Some(view) = self
+            .home
+            .structured_preview
+            .as_ref()
+            .filter(|view| view.is_active())
+        {
+            let still_valid =
+                self.home.selected_structured_session().as_deref() == Some(view.session_id());
+            self.clear_preview_mount_pending();
+            if !still_valid {
+                self.close_embedded_structured();
+            }
+            return !still_valid;
+        }
+        let desired = self.home.selected_structured_session();
+        let mounted = self
+            .home
+            .structured_preview
+            .as_ref()
+            .map(|v| v.session_id());
+        if desired.as_deref() == mounted {
+            self.clear_preview_mount_pending();
+            return false;
+        }
+        let Some(sid) = desired else {
+            self.clear_preview_mount_pending();
+            return self.home.close_structured_preview();
+        };
+        if self.structured_mount_failed.as_deref() == Some(sid.as_str()) {
+            // The row already failed to connect: keep the "press Enter" page
+            // rather than retrying it on every tick.
+            self.clear_preview_mount_pending();
+            return false;
+        }
+        // Cheap discovery only: a down daemon keeps the "press Enter"
+        // placeholder, and a stale mount is dropped.
+        let Ok(endpoint) = crate::acp::client::discover() else {
+            self.clear_preview_mount_pending();
+            return self.home.close_structured_preview();
+        };
+        self.home.structured_preview_pending = true;
+        if self
+            .structured_mount
+            .as_ref()
+            .is_some_and(|(target, _)| *target == sid)
+        {
+            return false;
+        }
+        const PREVIEW_MOUNT_DEBOUNCE: Duration = Duration::from_millis(120);
+        let now = std::time::Instant::now();
+        match &self.preview_mount_pending {
+            Some((pending, _)) if *pending == sid => {}
+            _ => {
+                self.preview_mount_pending = Some((sid, now));
+                return self.home.close_structured_preview();
+            }
+        }
+        let settled = self
+            .preview_mount_pending
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= PREVIEW_MOUNT_DEBOUNCE);
+        if !settled {
+            return false;
+        }
+        let sid = self.preview_mount_pending.take().unwrap().0;
+        self.start_structured_mount(endpoint, &sid);
+        true
+    }
+
+    fn start_dashboard_launch(&mut self) {
+        let Some(request) = self.home.pending_dashboard_launch.take() else {
+            return;
+        };
+        if self.dashboard_stop_request.is_some() || self.dashboard_stop.is_some() {
+            if let Some(serve) = &mut self.home.serve_view {
+                serve.begin_stop();
+            }
+            return;
+        }
+        if self.dashboard_launch.is_some() {
+            return;
+        }
+        let profile = self
+            .home
+            .active_profile
+            .clone()
+            .or_else(|| {
+                self.home
+                    .session_feed
+                    .applied_snapshot()
+                    .map(|snapshot| snapshot.contents.default_profile.clone())
+            })
+            .unwrap_or_default();
+        let epoch = self.home.session_feed.applied_epoch().map(str::to_owned);
+        self.home.session_feed.suspend_for_dashboard();
+        self.home
+            .set_sidebar_source(crate::tui::session_feed::SidebarSource::Connecting, None);
+        self.home.dashboard_launch = Some(crate::tui::dialogs::DashboardLaunch::Running {
+            target: request.target(),
+            started_at: std::time::Instant::now(),
+        });
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        self.dashboard_launch = Some(receiver);
+        tokio::spawn(async move {
+            let _ = result.send(request.run(profile, epoch).await);
+        });
+    }
+
+    fn poll_dashboard_launch(&mut self) -> bool {
+        let Some(receiver) = &mut self.dashboard_launch else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(crate::tui::dialogs::ServeLaunchFailure {
+                message: "Dashboard startup was interrupted; no reconnect or mutation was replayed. Use aoe serve --status, then reconnect explicitly.".to_owned(),
+                log_tail: Default::default(),
+                target: None,
+            }),
+        };
+        self.dashboard_launch = None;
+        let launch = self.home.dashboard_launch.take();
+        if self.dashboard_stop_request.is_some() {
+            if let (
+                Some(crate::tui::dialogs::DashboardLaunch::Running { started_at, .. }),
+                Some(serve),
+            ) = (&launch, &mut self.home.serve_view)
+            {
+                serve.resume_owned_stop(*started_at);
+            }
+        }
+        match result {
+            Ok(prepared) if self.dashboard_stop_request.is_some() => {
+                self.bind_owned_dashboard_stop(Some(prepared.target), launch);
+                drop(prepared.runtime);
+            }
+            Ok(prepared) => {
+                if let Some(serve) = &mut self.home.serve_view {
+                    serve.finish_launch(Ok(prepared.target), None);
+                }
+                self.home.observed_sidebar_view = None;
+                self.home.session_feed.connect_prepared(
+                    self.home.active_profile.clone().unwrap_or_default(),
+                    Some(prepared.runtime),
+                );
+            }
+            Err(failure) if self.dashboard_stop_request.is_some() => {
+                self.bind_owned_dashboard_stop(failure.target, launch);
+            }
+            Err(failure) => {
+                let message = failure.message.clone();
+                if let Some(serve) = &mut self.home.serve_view {
+                    let observed_target = launch.and_then(|launch| launch.observed_target());
+                    serve.finish_launch(Err(failure), observed_target);
+                } else if let Some(crate::tui::dialogs::DashboardLaunch::Running {
+                    target, ..
+                }) = launch
+                {
+                    // Retain the owner's failure until its first presentation.
+                    self.home.dashboard_launch =
+                        Some(crate::tui::dialogs::DashboardLaunch::Failed { target, failure });
+                }
+                self.home.set_sidebar_source(
+                    crate::tui::session_feed::SidebarSource::Disconnected,
+                    Some(&message),
+                );
+            }
+        }
+        self.start_dashboard_stop_if_ready();
+        true
+    }
+
+    /// Keys while the runtime isn't the Daemon and no Web dashboard view is open: the offline
+    /// takeover or the "Connecting" screen. Returns true to quit.
+    fn handle_runtime_gate_key(&mut self, key: KeyEvent) -> bool {
+        use crate::tui::dialogs::DaemonAttention;
+        use crate::tui::session_feed::SidebarSource;
+        match (key.code, key.modifiers) {
+            // Quitting now could leave the old Daemon stopped and no successor started.
+            (KeyCode::Char('q'), KeyModifiers::NONE) if self.daemon_restart.is_some() => {}
+            (KeyCode::Char('q'), KeyModifiers::NONE)
+            | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return true,
+            (KeyCode::Char('r'), KeyModifiers::NONE)
+                if self.home.sidebar_source == SidebarSource::Disconnected =>
+            {
+                match self.home.offline_attention {
+                    DaemonAttention::Outdated(daemon) => self.start_daemon_restart(daemon),
+                    DaemonAttention::Restarting => {}
+                    _ => self.home.connect_runtime(),
+                }
+            }
+            (KeyCode::Enter, KeyModifiers::NONE)
+                if self.home.dashboard_launch.is_some() || self.home.dashboard_stop.is_some() =>
+            {
+                self.home.open_serve();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// A restart's migrations hold the profile flocks these synchronous reloads
+    /// wait on, so the dirty latch and overdue heartbeat are kept for afterwards.
+    fn plan_tick_disk_refresh(
+        &self,
+        live_idle: bool,
+        heartbeat_due: bool,
+        full_heartbeat_deferred: bool,
+    ) -> DiskRefreshPlan {
+        if self.daemon_restart.is_some() {
+            return DiskRefreshPlan {
+                decision: DiskRefreshDecision::None,
+                full_heartbeat_deferred,
+            };
+        }
+        let dirty = self
+            .home
+            .disk_watch
+            .dirty
+            .swap(false, std::sync::atomic::Ordering::Acquire);
+        plan_disk_refresh(live_idle, heartbeat_due, dirty, full_heartbeat_deferred)
+    }
+
+    /// Stops the feed first, so the restart's disconnect doesn't replace its takeover.
+    fn restart_connected_daemon(&mut self, daemon: crate::daemon::DaemonIncarnation) {
+        self.home.session_feed.suspend_for_dashboard();
+        self.start_daemon_restart(daemon);
+    }
+
+    fn start_daemon_restart(&mut self, daemon: crate::daemon::DaemonIncarnation) {
+        let (stage_sender, stage) = tokio::sync::watch::channel("Starting restart".to_owned());
+        let (done, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let progress: crate::migrations::progress::Reporter =
+                std::sync::Arc::new(move |event| {
+                    if let Some(line) = restart_stage_line(event) {
+                        stage_sender.send_replace(line);
+                    }
+                });
+            let restarted = crate::cli::serve::restart_daemon_for_tui(daemon, progress)
+                .await
+                .map(|outcome| {
+                    tracing::info!(target: "tui.home", ?outcome, "daemon restart settled");
+                })
+                .map_err(|error| {
+                    tracing::warn!(target: "tui.home", %error, "daemon restart failed");
+                    format!("{error:#}")
+                });
+            let _ = done.send(restarted);
+        });
+        self.home.set_offline_attention(
+            crate::tui::dialogs::DaemonAttention::Restarting,
+            Some("Starting restart"),
+        );
+        self.daemon_restart = Some(DaemonRestart { result, stage });
+    }
+
+    fn poll_daemon_restart(&mut self) -> bool {
+        use crate::tui::dialogs::DaemonAttention;
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(restart) = &mut self.daemon_restart else {
+            return false;
+        };
+        let result = match restart.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                if !restart.stage.has_changed().unwrap_or(false) {
+                    return false;
+                }
+                let stage = restart.stage.borrow_and_update().clone();
+                return self
+                    .home
+                    .set_offline_attention(DaemonAttention::Restarting, Some(&stage));
+            }
+            Err(TryRecvError::Closed) => Err("The restart was interrupted.".to_owned()),
+        };
+        self.daemon_restart = None;
+        match result {
+            Ok(()) => self.home.connect_runtime(),
+            Err(message) => {
+                self.home
+                    .set_offline_attention(DaemonAttention::RestartFailed, Some(&message));
+            }
+        }
+        true
+    }
+
+    fn request_dashboard_stop(&mut self) {
+        let Some(request) = self.home.pending_dashboard_stop.take() else {
+            return;
+        };
+        if self.dashboard_stop_request.is_some() || self.dashboard_stop.is_some() {
+            return;
+        }
+        if matches!(request, DashboardStopRequest::OwnedLaunch) && self.dashboard_launch.is_none() {
+            if let Some(serve) = &mut self.home.serve_view {
+                serve.refuse_stop();
+            }
+            return;
+        }
+        self.dashboard_stop_request = Some(request);
+        if let Some(serve) = &mut self.home.serve_view {
+            serve.begin_stop();
+        }
+        self.home.session_feed.suspend_for_dashboard();
+        self.home
+            .set_sidebar_source(crate::tui::session_feed::SidebarSource::Connecting, None);
+        self.start_dashboard_stop_if_ready();
+    }
+
+    fn start_dashboard_stop_if_ready(&mut self) {
+        if self.dashboard_launch.is_some() || self.dashboard_stop.is_some() {
+            return;
+        }
+        let Some(DashboardStopRequest::Operation(request)) = self.dashboard_stop_request.take()
+        else {
+            return;
+        };
+        self.home.dashboard_stop = Some(request.presentation());
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        self.dashboard_stop = Some(receiver);
+        let stop = request.run(&mut self.home.serve_jobs);
+        tokio::spawn(async move {
+            let stopped = stop.await.map_err(|error| {
+                tracing::warn!(target: "tui.home", %error, "dashboard stop failed");
+                "Stop did not complete. Inspect `aoe serve --status` before reconnecting or retrying.".to_owned()
+            });
+            let _ = result.send(stopped);
+        });
+    }
+
+    fn bind_owned_dashboard_stop(
+        &mut self,
+        target: Option<crate::cli::serve::TuiControlTarget>,
+        launch: Option<crate::tui::dialogs::DashboardLaunch>,
+    ) {
+        if !matches!(
+            self.dashboard_stop_request,
+            Some(DashboardStopRequest::OwnedLaunch)
+        ) {
+            return;
+        }
+        if let (Some(target), Some(launch)) = (target, launch) {
+            if let Some(serve) = &mut self.home.serve_view {
+                serve.bind_stop_target(&target);
+            }
+            self.dashboard_stop_request =
+                Some(DashboardStopRequest::Operation(launch.stop_request(target)));
+        } else {
+            self.finish_dashboard_stop(Err(
+                "The owned dashboard launch settled without a verified stop context; Stop was not performed. Inspect `aoe serve --status` before retrying.".to_owned(),
+            ));
+        }
+    }
+    fn poll_dashboard_stop(&mut self) -> bool {
+        let Some(receiver) = &mut self.dashboard_stop else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(
+                "Stop was interrupted; inspect `aoe serve --status` before another action."
+                    .to_owned(),
+            ),
+        };
+        self.finish_dashboard_stop(result);
+        true
+    }
+
+    fn finish_dashboard_stop(&mut self, result: Result<(), String>) {
+        self.dashboard_stop = None;
+        self.dashboard_stop_request = None;
+        self.home.dashboard_stop = None;
+        if let Some(serve) = &mut self.home.serve_view {
+            serve.finish_stop(result.clone());
+        }
+        let message = result.err().unwrap_or_else(|| {
+            "Daemon stopped by this TUI. Reconnect explicitly to start a local runtime.".to_owned()
+        });
+        self.home.set_sidebar_source(
+            crate::tui::session_feed::SidebarSource::Disconnected,
+            Some(&message),
+        );
+    }
     fn execute_action(
         &mut self,
         action: Action,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
+        let target = match &action {
+            Action::AttachSession(id)
+            | Action::AttachTerminal(id, _)
+            | Action::SendMessage(id, _)
+            | Action::EnterLiveSend(id)
+            | Action::AttachToolSession(id, _)
+            | Action::RunBackgroundToolSession(id, _)
+            | Action::OpenStructuredView(id)
+            | Action::SwitchSessionView(id)
+            | Action::SmartRenameNow(id)
+            | Action::StopSession(id) => Some(id),
+            _ => None,
+        };
+        if target.is_some_and(|id| self.home.get_instance(id).is_some_and(|i| i.is_trashed())) {
+            return Ok(());
+        }
         match action {
+            Action::StopDashboard => self.request_dashboard_stop(),
+            Action::RestartDaemon(daemon) => self.restart_connected_daemon(daemon),
             Action::Quit => self.should_quit = true,
+            Action::RecheckAgents => self.spawn_tool_detection(true),
             Action::AttachSession(id) => {
                 self.attach_session(&id, terminal)?;
             }
-            Action::AttachAfterCreate(id) => {
-                self.dispatch_new_session_attach(&id, terminal)?;
-            }
             Action::AttachTerminal(id, mode) => {
-                self.attach_terminal(&id, mode, terminal)?;
+                self.attach_terminal(&id, mode);
             }
             Action::EditFile(path) => {
                 self.edit_file(&path, terminal)?;
             }
             Action::StopSession(id) => {
-                if let Some(inst) = self.home.get_instance(&id) {
-                    // Run the stop on a background thread: `inst.stop()` calls
-                    // `docker stop` for sandboxed sessions, which can block for
-                    // the container's grace period (~10s) and would otherwise
-                    // freeze the TUI (issue #1496). Set Stopped immediately so
-                    // the status poller won't override to Error while the stop
-                    // is in flight; the result is applied in the main loop via
-                    // `apply_stop_results`.
-                    let request = crate::tui::stop_poller::StopRequest {
-                        session_id: id.clone(),
-                        instance: inst.clone(),
-                    };
-                    self.home
-                        .set_instance_status(&id, crate::session::Status::Stopped);
-                    self.home.save()?;
-                    self.home.stop_poller.request_stop(request);
+                if self.home.get_instance(&id).is_none() {
+                    return Ok(());
+                }
+                if let Err(error) = self.home.submit_daemon_stop_via_ui(&id) {
+                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                        "Stop failed",
+                        &error.to_string(),
+                    ));
                 }
             }
             Action::SetTheme(name) => {
@@ -2375,110 +3297,93 @@ impl App {
             }
             Action::SpawnUpdate(method, version) => {
                 if self.update_status_rx.is_some() {
-                    self.update_status =
-                        Some(UpdateStatus::transient("update already in progress".into()));
+                    self.set_status("update already in progress");
                     return Ok(());
                 }
                 self.spawn_update(method, version, terminal)?;
             }
             Action::SetTransientStatus(text) => {
-                self.update_status = Some(UpdateStatus::transient(text));
+                self.set_status(text);
             }
             Action::SpawnImagePull(image) => {
                 if self.image_pull_rx.is_some() {
-                    self.update_status = Some(UpdateStatus::transient(
-                        "image pull already in progress".into(),
-                    ));
+                    self.set_status("image pull already in progress");
                     return Ok(());
                 }
                 self.spawn_image_pull(image);
             }
             Action::SendMessage(id, message) => {
-                // Flip the row to Starting and show a toast so the user has
-                // visible feedback during ensure_pane_ready, which can take
-                // several seconds on a cold-start sandboxed session (Docker
-                // pull) or while the readiness loop waits for an agent
-                // splash to clear. The status poller will correct the row
-                // back to the real state after we return.
-                self.home
-                    .set_instance_status(&id, crate::session::Status::Starting);
-                self.update_status = Some(UpdateStatus::transient("Reviving session...".into()));
-                self.draw(terminal)?;
-                let stale_sid = self.home.execute_send_message(&id, &message);
-                match stale_sid {
-                    Some(sid) => {
-                        self.update_status = Some(UpdateStatus::transient(format!(
-                            "Resume failed for sid {sid}; sent to fresh session (history not loaded)"
-                        )));
-                    }
-                    None => {
-                        self.update_status = None;
-                    }
+                // Cold starts show "Reviving" feedback; warm sessions skip the
+                // toast, whose row would shift the preview for a frame.
+                let warm = self.home.send_entry_is_warm(&id);
+                if !warm {
+                    self.home
+                        .set_instance_status(&id, crate::session::Status::Starting);
+                    self.set_status("Reviving session...");
+                    self.draw(terminal)?;
+                }
+                let target = self.home.take_send_target();
+                // Boot the pane at the size it will be shown at, so entering
+                // live send does not immediately reflow it.
+                let boot_size = self.home.live_send_boot_size();
+                if self
+                    .home
+                    .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
+                {
+                    self.update_status = None;
                 }
             }
             Action::EnterLiveSend(id) => {
-                // Same revive flow as SendMessage so cold-start (Docker,
-                // agent splash) gives the user "Reviving..." feedback.
-                // After the pane is ready, install the live-send state on
-                // HomeView so the next key event routes through the live
-                // handler instead of the normal action dispatch.
-                self.home
-                    .set_instance_status(&id, crate::session::Status::Starting);
-                self.update_status = Some(UpdateStatus::transient("Reviving session...".into()));
-                self.draw(terminal)?;
-                let outcome = self.home.prepare_live_send(&id);
-                // Settle the toast to its final state BEFORE the sync resize
-                // and redraw, so HomeView's cached `preview_pane_area`
-                // matches the geometry the user will see for the next
-                // several frames. Otherwise the toast row that was on screen
-                // during `prepare_live_send` would make the preview pane one
-                // row shorter than post-toast, the sync resize would target
-                // the smaller pane, and the first capture would render
-                // shifted up.
-                self.update_status = match &outcome {
-                    Ok(Some(sid)) => Some(UpdateStatus::transient(format!(
-                        "Resume failed for sid {sid}; live-send sent to a fresh pane (history not loaded)"
-                    ))),
-                    // On clean ready, drop the toast entirely. On Err the
-                    // info_dialog already carries the failure detail, so the
-                    // transient toast just gets in the way.
-                    Ok(None) | Err(()) => None,
-                };
-                if outcome.is_ok() {
+                // Same revive flow as SendMessage.
+                let warm = self.home.live_entry_is_warm(&id);
+                if !warm {
+                    self.home
+                        .set_instance_status(&id, crate::session::Status::Starting);
+                    self.set_status("Reviving session...");
                     self.draw(terminal)?;
-                    self.home.finalize_live_send_resize();
+                }
+                let target = self.home.take_live_send_target();
+                let boot_size = self.home.live_send_boot_size();
+                if let Err(error) = self.home.prepare_live_send_target(&id, target, boot_size) {
+                    // The receipt carries the geometry the user will see, so the
+                    // entry itself happens there; a refusal here only needs to
+                    // drop the toast and explain.
+                    self.update_status = None;
+                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                        "Live send failed",
+                        &error.to_string(),
+                    ));
                 }
             }
             Action::AttachToolSession(id, tool_name) => {
-                self.attach_tool_session(&id, &tool_name, terminal)?;
+                self.attach_tool_session(&id, &tool_name);
             }
-            #[cfg(feature = "serve")]
-            Action::OpenStructuredView(id) => {
-                // Stash for the async main loop. The acp view needs
-                // `event_stream` access that this sync handler can't
-                // lend; the loop picks `pending_structured_view_open` up after
-                // we return.
-                self.pending_structured_view_open = Some(id);
+            Action::RunBackgroundToolSession(id, tool_name) => {
+                self.run_background_tool_session(&id, &tool_name);
             }
+            // These need the async loop, which drains them after this returns.
+            Action::OpenStructuredView(id) => self.pending_structured_view_open = Some(id),
+            Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
+            Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
         }
         Ok(())
     }
 
-    /// Route a freshly-created session through the user's
-    /// `new_session_attach_mode` setting. Shared by both creation paths
-    /// (synchronous `Action::AttachAfterCreate` and the async branch in
-    /// the main loop's `apply_creation_results` handler) so the setting
-    /// applies regardless of which one fired.
-    ///
-    /// Acp sessions return `None` from the resolver and fall through
-    /// to `attach_session`, which already no-ops for acp. Same for
-    /// missing-instance race conditions: better to do the tmux-attach
-    /// fallback than silently swallow the new session.
+    /// Apply the configured new-session attach mode to the canonical row.
     fn dispatch_new_session_attach(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
+        if self
+            .home
+            .get_instance(session_id)
+            .is_some_and(|inst| inst.is_structured())
+        {
+            self.pending_structured_view_open = Some(session_id.to_string());
+            return Ok(());
+        }
         let mode = self.home.new_session_attach_mode(session_id);
         tracing::debug!(target: "tui.input",
             session_id = %session_id,
@@ -2486,10 +3391,10 @@ impl App {
             "new session created; dispatching attach mode"
         );
         match mode {
-            Some(crate::session::NewSessionAttachMode::LiveSend) => {
+            Some(crate::session::AttachMode::LiveSend) => {
                 self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
             }
-            Some(crate::session::NewSessionAttachMode::Tmux) | None => {
+            Some(crate::session::AttachMode::Tmux) | None => {
                 self.attach_session(session_id, terminal)
             }
         }
@@ -2498,46 +3403,29 @@ impl App {
     fn attach_session(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
         let instance = match self.home.get_instance(session_id) {
             Some(inst) => inst.clone(),
             None => return Ok(()),
         };
 
-        // Acp-mode sessions are not backed by tmux. The Enter
-        // handler in `home::input` already short-circuits with a
-        // transient toast pointing the user at the web dashboard;
-        // this function still gets called from `apply_creation_results`
-        // after `aoe add --launch`, so guard here too. Falling through
-        // would attempt a tmux attach against a non-existent pane.
+        // Structured sessions have no tmux pane.
         if instance.is_structured() {
-            let _ = terminal;
             return Ok(());
         }
 
         let tmux_session = instance.tmux_session()?;
 
-        // Decide whether to restart: if hook status is available or the instance
-        // uses a custom command, trust that over shell detection. Wrapper scripts
-        // (Devbox, version managers, custom command overrides) run agents via a
-        // shell process, so is_pane_running_shell() returns true even when the
-        // agent is healthy.
+        // Hook status and wrapper commands are stronger than shell detection
+        // when deciding whether a running row needs an explicit restart.
         let exists = tmux_session.exists();
-        let pane_dead = if exists {
-            tmux_session.is_pane_dead()
-        } else {
-            false
-        };
+        let pane_dead = exists && tmux_session.is_pane_dead();
         let needs_restart = if !exists || pane_dead {
             true
-        } else if crate::hooks::read_hook_status(&instance.id).is_some() {
-            // Hook status is tracking this session; shell detection is unreliable
-            false
-        } else if instance.has_command_override() {
-            // Custom command overrides run agents through wrapper scripts that
-            // appear as shell processes to tmux. Don't restart based on shell
-            // detection. (extra_args alone should not suppress this check.)
+        } else if crate::hooks::read_hook_status(&instance.id).is_some()
+            || instance.has_command_override()
+        {
             false
         } else {
             !instance.expects_shell() && tmux_session.is_pane_running_shell()
@@ -2549,8 +3437,17 @@ impl App {
             needs_restart,
             "attach_session: restart decision"
         );
-        if needs_restart {
-            // Show warning (once) if custom instruction is configured for an unsupported agent
+        // A row about to be started must not be one the user shelved: the
+        // trashed/archived agent stays stopped, so refuse visibly and point at
+        // the restore key instead of letting the runtime reject the start
+        // (#4118). The predicate is this branch's own, so the Stopped case the
+        // thin-client rework added to it is refused the same way.
+        let starts_agent = needs_restart || instance.status == crate::session::Status::Stopped;
+        if starts_agent && self.home.refuse_start_if_shelved(session_id) {
+            return Ok(());
+        }
+        if starts_agent {
+            // Warn once when the agent can't take the sandbox's custom instruction.
             if instance.is_sandboxed() {
                 let has_instruction = instance
                     .sandbox_info
@@ -2575,91 +3472,61 @@ impl App {
                         );
                         self.home.pending_attach_after_warning = Some(session_id.to_string());
 
-                        // Persist the "seen" flag so it only shows once
-                        let mut config = config;
-                        config.app_state.has_seen_custom_instruction_warning = true;
-                        save_config(&config)?;
+                        // A failed write only means the warning may show again.
+                        if let Err(e) = update_app_state(|state| {
+                            state.has_seen_custom_instruction_warning = true;
+                        }) {
+                            tracing::warn!(
+                                target: "tui.input",
+                                error = %e,
+                                "failed to persist has_seen_custom_instruction_warning"
+                            );
+                        }
 
                         return Ok(());
                     }
                 }
             }
 
-            // Get terminal size to pass to tmux session creation
-            // This ensures the session starts at the correct size instead of 80x24 default
             let size = crate::terminal::get_size();
-
-            // Skip on_launch hooks if they already ran in the background creation poller
-            let skip_on_launch = self.home.take_on_launch_hooks_ran(session_id);
-
-            self.home
-                .set_instance_status(session_id, crate::session::Status::Starting);
-            match self
-                .home
-                .restart_instance_with_size_opts(session_id, size, skip_on_launch)
-            {
-                Err(e) => {
-                    let err_str = e.to_string();
-                    self.home
-                        .set_instance_error(session_id, Some(err_str.clone()));
-                    self.home
-                        .set_instance_status(session_id, crate::session::Status::Error);
-                    // Without a toast, set_instance_error + Status::Error are
-                    // invisible to the user: the TUI redraws on home as if Enter
-                    // did nothing. Toast text is single-line; the bar truncates
-                    // at terminal width without us needing to pre-clip.
-                    self.update_status = Some(UpdateStatus::transient(format!(
-                        "restart failed: {err_str}"
-                    )));
-                    return Ok(());
-                }
-                Ok(crate::session::StartOutcome::Restarted { stale_sid }) => {
-                    self.update_status = Some(UpdateStatus::transient(format!(
-                        "Resume failed for sid {stale_sid}; started fresh (history not loaded)"
-                    )));
-                }
-                Ok(_) => {}
+            if instance.status == crate::session::Status::Stopped {
+                self.home.start_then_attach(session_id, size);
+            } else {
+                self.home.restart_then_attach(session_id, size, false);
             }
-            self.home.set_instance_error(session_id, None);
+            return Ok(());
         }
 
+        self.attach_live_session(session_id, terminal)
+    }
+
+    /// Attach to `session_id`'s running tmux pane and settle the row on return.
+    fn attach_live_session(
+        &mut self,
+        session_id: &str,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        if !self.home.session_feed.native_interaction_available() {
+            return Ok(());
+        }
         let tmux_session = match self.home.get_instance(session_id) {
             Some(inst) => inst.tmux_session()?,
             None => return Ok(()),
         };
-        // The non-live preview may have left the window pinned to manual
-        // sizing at the (smaller) preview dimensions. Restore `window-size
-        // latest` so the attaching client resizes it to the full terminal,
-        // and drop the preview-resize dedup so the next render re-asserts the
-        // preview geometry against the now-grown window instead of leaving the
-        // top clipped.
+        // Undo manual preview sizing so the attaching client gets the full
+        // terminal, and re-assert preview geometry afterwards.
         tmux_session.reset_size_to_latest_client();
-        self.home.clear_preview_pane_sync();
-        let (attach_result, attached_status_updates) =
-            self.with_attached_status_hooks(terminal, || tmux_session.attach())?;
+        self.home.clear_preview_pane_sync(session_id);
+        let attach_result = self.with_raw_mode_disabled(terminal, || tmux_session.attach())?;
 
         self.needs_redraw = true;
         crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
+        self.home.apply_session_feed_before_input();
+        self.home.reload();
+        self.home.try_present_reload_failure_dialog();
+        self.home.clear_unread_on_view(session_id);
         self.home.stamp_last_accessed(session_id);
-        // Persist so the attach-return bump survives aoe restart. Same
-        // reasoning as the send-message path in home/input.rs: without a
-        // save() here the aging signal collapses back to startup timestamps
-        // on next launch.
-        if let Err(e) = self.home.save() {
-            tracing::error!("Failed to save after attach-return: {}", e);
-        }
-        // In Attention sort, jump cursor to the top-attention row instead of
-        // pinning it to the session we just came from; that session has
-        // typically been bumped down a tier (Waiting → Running) and the next
-        // item needing attention is now at row 0.
-        if self.home.sort_order() == crate::session::config::SortOrder::Attention {
-            self.home.select_top_attention(Some(session_id));
-        } else {
-            self.home.select_session_by_id(session_id);
-        }
+        self.home.select_session_by_id(session_id);
 
         if let Err(e) = attach_result {
             tracing::warn!(target: "tui.input", "tmux attach returned error: {}", e);
@@ -2668,203 +3535,138 @@ impl App {
         Ok(())
     }
 
-    fn attach_terminal(
-        &mut self,
-        session_id: &str,
-        mode: TerminalMode,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
-        let instance = match self.home.get_instance(session_id) {
-            Some(inst) => inst.clone(),
-            None => return Ok(()),
-        };
-
-        // Get terminal size to pass to tmux session creation
-        let size = crate::terminal::get_size();
-
-        // Prepare the tmux session before leaving TUI mode
-        let attach_fn: Box<dyn FnOnce() -> Result<()>> = match mode {
-            TerminalMode::Container if instance.is_sandboxed() => {
-                let container_session = instance.container_terminal_tmux_session()?;
-                if !container_session.exists() || container_session.is_pane_dead() {
-                    if container_session.exists() {
-                        let _ = container_session.kill();
-                    }
-                    if let Err(e) = self
-                        .home
-                        .start_container_terminal_for_instance_with_size(session_id, size)
-                    {
-                        self.home
-                            .set_instance_error(session_id, Some(e.to_string()));
-                        return Ok(());
-                    }
-                }
-                Box::new(move || container_session.attach())
-            }
-            _ => {
-                let terminal_session = instance.terminal_tmux_session()?;
-                if !terminal_session.exists() || terminal_session.is_pane_dead() {
-                    if terminal_session.exists() {
-                        let _ = terminal_session.kill();
-                    }
-                    if let Err(e) = self
-                        .home
-                        .start_terminal_for_instance_with_size(session_id, size)
-                    {
-                        self.home
-                            .set_instance_error(session_id, Some(e.to_string()));
-                        return Ok(());
-                    }
-                }
-                Box::new(move || terminal_session.attach())
-            }
-        };
-
-        let (attach_result, attached_status_updates) =
-            self.with_attached_status_hooks(terminal, attach_fn)?;
-
-        self.needs_redraw = true;
-        crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
-        if self.home.sort_order() == crate::session::config::SortOrder::Attention {
-            self.home.select_top_attention(Some(session_id));
+    fn attach_terminal(&mut self, session_id: &str, mode: TerminalMode) {
+        let sandboxed = self
+            .home
+            .get_instance(session_id)
+            .is_some_and(|row| row.is_sandboxed());
+        let target = if mode == TerminalMode::Container && sandboxed {
+            crate::session::AuxiliaryTarget::Container { index: 0 }
         } else {
-            self.home.select_session_by_id(session_id);
-        }
+            crate::session::AuxiliaryTarget::Host { index: 0 }
+        };
+        self.prepare_native_attachment(session_id, target);
+    }
 
-        if let Err(e) = attach_result {
-            tracing::warn!(target: "tui.input", "tmux terminal attach returned error: {}", e);
-        }
+    fn attach_tool_session(&mut self, session_id: &str, tool_name: &str) {
+        self.prepare_native_attachment(
+            session_id,
+            crate::session::AuxiliaryTarget::Tool {
+                tool_name: tool_name.into(),
+            },
+        );
+    }
 
+    fn prepare_native_attachment(&mut self, id: &str, target: crate::session::AuxiliaryTarget) {
+        use crate::tui::home::panes::{NativePane, PaneIntent};
+        if let Err(error) = self.home.prepare_native_attachment(
+            id,
+            NativePane::Auxiliary(target),
+            crate::terminal::get_size(),
+            PaneIntent::Attach,
+        ) {
+            self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                "Attachment failed",
+                &error.to_string(),
+            ));
+        }
+    }
+
+    fn attach_native_target(
+        &mut self,
+        ready: crate::tui::home::ReadyNativeAttachment,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        if !ready.lease.is_valid() {
+            return Ok(());
+        }
+        let target = crate::tmux::Session::from_name(&ready.tmux_name);
+        let lease = ready.lease;
+        self.home.clear_preview_pane_sync(&ready.id);
+        let attach_result = self.with_raw_mode_disabled(
+            terminal,
+            Box::new(move || {
+                anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+                target.reset_size_to_latest_client();
+                target.attach()
+            }),
+        )?;
+        self.needs_redraw = true;
+        self.home.apply_session_feed_before_input();
+        self.home.select_session_by_id(&ready.id);
+        if let Err(error) = attach_result {
+            tracing::warn!(target: "tui.input", %error, "Native tmux attach failed");
+            self.set_status(format!("Attach failed: {error}"));
+        }
         Ok(())
     }
 
-    fn attach_tool_session(
-        &mut self,
-        session_id: &str,
-        tool_name: &str,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
-        let instance = match self.home.get_instance(session_id) {
-            Some(inst) => inst.clone(),
-            None => return Ok(()),
+    fn run_background_tool_session(&mut self, session_id: &str, tool_name: &str) {
+        let Some(project_path) = self
+            .home
+            .get_instance(session_id)
+            .map(|i| i.project_path.as_str())
+        else {
+            self.set_status(format!("Tool '{tool_name}' failed: session not found"));
+            return;
         };
-
-        let tool_config = match self.home.tool_configs.get(tool_name) {
-            Some(tc) => tc.clone(),
-            None => return Ok(()),
+        let Some(command) = self
+            .home
+            .tool_configs
+            .get(tool_name)
+            .map(|t| t.command.as_str())
+        else {
+            self.set_status(format!("Tool '{tool_name}' is not configured"));
+            return;
         };
-
-        if tool_config.command.is_empty() {
-            self.home.set_instance_error(
-                session_id,
-                Some(format!("Tool '{}' has no command configured", tool_name)),
-            );
-            return Ok(());
-        }
-
-        let size = crate::terminal::get_size();
-        let tool_session = crate::tmux::ToolSession::new(&instance.id, &instance.title, tool_name);
-
-        if !tool_session.exists() || tool_session.is_pane_dead() {
-            if tool_session.exists() {
-                let _ = tool_session.kill();
-            }
-            if let Err(e) =
-                tool_session.create_with_size(&instance.project_path, &tool_config.command, size)
-            {
-                self.home
-                    .set_instance_error(session_id, Some(e.to_string()));
-                return Ok(());
-            }
-        }
-
-        let branch = instance
-            .worktree_info
-            .as_ref()
-            .map(|w| w.branch.as_str())
-            .or_else(|| instance.workspace_info.as_ref().map(|w| w.branch.as_str()));
-        crate::tmux::status_bar::apply_all_tmux_options(
-            tool_session.session_name(),
-            &format!("{} ({})", instance.title, tool_name),
-            branch,
-            None,
-        );
-
-        let attach_fn: Box<dyn FnOnce() -> Result<()>> = Box::new(move || tool_session.attach());
-        let (attach_result, attached_status_updates) =
-            self.with_attached_status_hooks(terminal, attach_fn)?;
-
-        self.needs_redraw = true;
-        crate::tmux::refresh_session_cache();
-        self.home.reload()?;
-        self.home
-            .apply_status_updates_without_hooks(attached_status_updates);
-        self.home.select_session_by_id(session_id);
-
-        if let Err(e) = attach_result {
-            tracing::warn!(
-                "tmux tool session '{}' attach returned error: {}",
-                tool_name,
-                e
-            );
-        }
-
-        Ok(())
+        let status = match spawn_background_tool(session_id, tool_name, project_path, command) {
+            Ok(()) => format!("Started background tool: {tool_name}"),
+            Err(e) => format!("Failed to start background tool '{tool_name}': {e}"),
+        };
+        self.set_status(status);
     }
 
     fn edit_file(
         &mut self,
         path: &std::path::Path,
-        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        // Determine which editor to use (prefer vim, fall back to nano)
         let editor = std::env::var("EDITOR")
             .ok()
             .or_else(|| {
-                // Check if vim is available
-                if std::process::Command::new("vim")
-                    .arg("--version")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok()
-                {
-                    Some("vim".to_string())
-                } else if std::process::Command::new("nano")
-                    .arg("--version")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok()
-                {
-                    Some("nano".to_string())
-                } else {
-                    None
-                }
+                ["vim", "nano"]
+                    .into_iter()
+                    .find(|name| {
+                        std::process::Command::new(name)
+                            .arg("--version")
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok()
+                    })
+                    .map(str::to_owned)
             })
             .unwrap_or_else(|| "vim".to_string());
 
         let path = path.to_owned();
         let editor_clone = editor.clone();
         let status = self.with_raw_mode_disabled(terminal, move || {
-            std::process::Command::new(&editor_clone)
-                .arg(&path)
-                .status()
+            let mut cmd = std::process::Command::new(&editor_clone);
+            cmd.arg(&path);
+            // SIG_IGN from `IgnoreSignalsGuard` would survive exec.
+            #[cfg(unix)]
+            crate::process::reset_signals_on_exec(&mut cmd);
+            cmd.status()
         })?;
 
         self.needs_redraw = true;
 
-        // Refresh diff view if it's open (file may have changed)
         if let Some(ref mut diff_view) = self.home.diff_view {
             if let Err(e) = diff_view.refresh_files() {
                 tracing::warn!(target: "tui.input", "Failed to refresh diff after edit: {}", e);
             }
         }
 
-        // Log any editor errors but don't fail
         if let Err(e) = status {
             tracing::warn!(target: "tui.input", "Editor '{}' returned error: {}", editor, e);
         }
@@ -2873,9 +3675,98 @@ impl App {
     }
 }
 
+fn spawn_background_tool(
+    session_id: &str,
+    tool_name: &str,
+    working_dir: &str,
+    command: &str,
+) -> Result<()> {
+    if command.trim().is_empty() {
+        anyhow::bail!("Tool '{}' has no command configured", tool_name);
+    }
+
+    let shell = crate::session::environment::user_shell();
+    let mut child_command = std::process::Command::new(&shell);
+    child_command
+        .arg("-c")
+        .arg(command)
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        child_command.process_group(0);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        child_command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = child_command.spawn().with_context(|| {
+        format!(
+            "spawn background tool '{}' with shell '{}'",
+            tool_name, shell
+        )
+    })?;
+    wait_for_background_tool(session_id, tool_name, child);
+    Ok(())
+}
+
+fn wait_for_background_tool(session_id: &str, tool_name: &str, mut child: std::process::Child) {
+    let session_id = session_id.to_string();
+    let tool_name = tool_name.to_string();
+    std::thread::spawn(move || match child.wait() {
+        Ok(status) if status.success() => {
+            tracing::debug!(
+                target: "tui.tools",
+                session_id = %session_id,
+                tool = %tool_name,
+                status = %status,
+                "background tool exited"
+            );
+        }
+        Ok(status) => {
+            tracing::warn!(
+                target: "tui.tools",
+                session_id = %session_id,
+                tool = %tool_name,
+                status = %status,
+                "background tool exited unsuccessfully"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "tui.tools",
+                session_id = %session_id,
+                tool = %tool_name,
+                error = %e,
+                "failed waiting for background tool"
+            );
+        }
+    });
+}
+
+pub(super) enum DashboardStopRequest {
+    OwnedLaunch,
+    Operation(crate::tui::dialogs::ServeStopRequest),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    StopDashboard,
+    /// Restart the connected, older Daemon from Connections.
+    RestartDaemon(crate::daemon::DaemonIncarnation),
     Quit,
+    RecheckAgents,
     AttachSession(String),
     AttachTerminal(String, TerminalMode),
     EditFile(PathBuf),
@@ -2883,70 +3774,2322 @@ pub enum Action {
     SetTheme(String),
     SpawnUpdate(crate::update::install::InstallMethod, String),
     SetTransientStatus(String),
-    /// Pull the sandbox image after the user accepts the "image update
-    /// available" banner's confirm. Deferred to `execute_action` so the loop
-    /// can show a "pulling…" status before the blocking pull starts.
+    /// Deferred so the loop can show "pulling…" first.
     SpawnImagePull(String),
-    /// Send a message to a session. Deferred to `execute_action` (rather
-    /// than handled inline in the dialog Submit branch) so the app loop
-    /// can render a "Reviving..." status before the potentially-slow
-    /// ensure_pane_ready call.
+    /// Deferred so the loop can show "Reviving..." before `ensure_pane_ready`.
     SendMessage(String, String),
-    /// Enter live-send mode on a session. Same revive-and-stage pattern
-    /// as `SendMessage`: the deferred action lets the app loop render the
-    /// "Reviving..." toast before `ensure_pane_ready` runs, then the home
-    /// view flips into the live-send capture state for subsequent keys.
     EnterLiveSend(String),
-    /// Attach to a session that was just created via the synchronous
-    /// create path (no sandbox, no hooks, no worktree). Routes through
-    /// the same `new_session_attach_mode` dispatch as the async path's
-    /// `apply_creation_results` so the user's "live mode by default"
-    /// setting applies in both cases. `AttachSession` deliberately
-    /// bypasses the setting because pressing Enter on a session row is
-    /// the user's explicit ask for a tmux attach.
-    AttachAfterCreate(String),
-    /// Attach to a tool session (lazygit, yazi, etc.) for the given agent
-    /// session. The tool_name indexes into Config.tools.
+    /// (session id, tool name indexing `Config.tools`).
     AttachToolSession(String, String),
-    /// Open the native acp view for `session_id`. The action handler
-    /// stashes the id in `pending_structured_view_open`; the main loop drains it
-    /// after `execute_action` returns and runs the async acp loop
-    /// against the borrowed terminal + event stream.
-    #[cfg(feature = "serve")]
+    /// Run a tool command detached in the session's workdir.
+    RunBackgroundToolSession(String, String),
+    // Stashed for the async loop.
     OpenStructuredView(String),
+    SwitchSessionView(String),
+
+    SmartRenameNow(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::home::PendingStructuredInput;
 
-    #[test]
-    fn image_banner_shows_only_when_it_owns_the_row() {
-        // The plain case: an image update is pending and nothing outranks it.
-        assert!(should_show_image_banner(true, false, false, false));
-        // No pending update: nothing to show.
-        assert!(!should_show_image_banner(false, false, false, false));
-        // The app-update banner and any transient toast both outrank it.
-        assert!(!should_show_image_banner(true, true, false, false));
-        assert!(!should_show_image_banner(true, false, true, false));
+    /// An app whose selected row is a previewable structured session, with the
+    /// row's id so a mount can name it.
+    fn app_on_a_structured_row() -> (App, crate::session::test_support::AppDirGuard, String) {
+        let (app, guard, ids) = app_on_two_structured_rows();
+        (app, guard, ids[0].clone())
+    }
+
+    /// Two structured rows, with the first selected.
+    fn app_on_two_structured_rows() -> (App, crate::session::test_support::AppDirGuard, Vec<String>)
+    {
+        use crate::session::{GroupTree, Instance, Storage, View};
+        let guard = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut rows = Vec::new();
+        for title in ["first", "second"] {
+            let cwd = std::env::temp_dir().join(title);
+            let mut inst = Instance::new(title, &cwd.to_string_lossy());
+            inst.view = View::Structured;
+            inst.source_profile = "test".into();
+            rows.push(inst);
+        }
+        Storage::new_unwatched("test")
+            .unwrap()
+            .update(|instances, groups| {
+                *instances = rows.clone();
+                *groups = GroupTree::new_with_groups(instances, &[]).get_all_groups();
+                Ok(())
+            })
+            .unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+
+        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Daemon;
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        app.home.selected_session = Some(ids[0].clone());
+        assert_eq!(
+            app.home.selected_structured_session(),
+            Some(ids[0].clone()),
+            "fixture must select a previewable structured row"
+        );
+        (app, guard, ids)
+    }
+
+    /// Seeking through the list must not wait on the preview: the connect runs
+    /// on its own task, and this poll installs it only once it lands on the row
+    /// that is still selected.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_structured_mount_lands_off_the_event_loop() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.home.structured_preview_pending = true;
+        assert!(!app.poll_structured_mount(), "still connecting");
+        assert!(app.structured_mount.is_some(), "the mount stays queued");
+        assert!(app.home.structured_preview.is_none());
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount(), "the landed mount redraws");
+        assert_eq!(
+            app.home.structured_preview.as_ref().map(|v| v.session_id()),
+            Some(id.as_str())
+        );
+        assert!(
+            !app.home.structured_preview_pending,
+            "the placeholder must clear once the transcript is mounted"
+        );
+    }
+
+    /// A completion for a row the user already left must not clear the
+    /// debounce and loading flag of the row they are on now.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_completion_leaves_the_new_rows_pending_mount_alone() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+        app.home.selected_session = Some(ids[1].clone());
+        app.preview_mount_pending = Some((ids[1].clone(), std::time::Instant::now()));
+        app.home.structured_preview_pending = true;
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
+        assert!(app.poll_structured_mount(), "the stale mount is consumed");
+
+        assert_eq!(
+            app.preview_mount_pending
+                .as_ref()
+                .map(|(pending, _)| pending.as_str()),
+            Some(ids[1].as_str()),
+            "the row now selected keeps its debounce"
+        );
+        assert!(
+            app.home.structured_preview_pending,
+            "and its loading placeholder"
+        );
+    }
+
+    /// Enter on a row whose mount is already connecting must not start a second
+    /// blocking connect: it hands the row over when that mount lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn enter_hands_over_an_in_flight_mount_instead_of_reconnecting() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+
+        app.open_structured_view(&id).await.unwrap();
+
+        assert!(
+            app.structured_mount.is_some(),
+            "the in-flight mount stays the only connect"
+        );
+        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        assert!(app.structured_mount_activate.is_none());
+        assert!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active()),
+            "the landed mount takes the screen Enter asked for"
+        );
+    }
+
+    /// Paste or dictation typed while a mount was connecting must reach the
+    /// composer once that mount hands the screen over.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn paste_buffered_for_enter_lands_when_the_mount_hands_over() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.home.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(Vec::new(), "typed while connecting".to_owned()),
+        );
+
+        app.open_structured_view(&id).await.unwrap();
+        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        assert_eq!(
+            app.structured_paste_drain.as_deref(),
+            Some(id.as_str()),
+            "the landed mount names its row for the run loop to drain"
+        );
+        app.drain_structured_paste().await;
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .map(|view| view.composer_text()),
+            Some("typed while connecting".to_owned()),
+            "the buffered paste reaches the view Enter opened"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Keys typed while the mount Enter asked for is still connecting belong to
+    /// the composer, not to Home: `q` must not quit.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn typing_while_enter_connects_is_held_for_the_composer() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+            },
+        )
+        .unwrap();
+
+        app.open_structured_view(&id).await.unwrap();
+        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+
+        for c in ['q', 'u', 'i', 't'] {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut terminal)
+                .await
+                .unwrap();
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        assert!(!app.should_quit, "`q` must be composer text, not Quit");
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount Enter asked for is on screen");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["quit".to_string()],
+            "the keys reach the view Enter opened, and Enter is not kept as a newline"
+        );
+        assert!(
+            view.toast_text().is_some(),
+            "the Enter submits the draft it restores instead of leaving it unsent"
+        );
+        // The fake daemon refuses, so the prompt is back in the composer.
+        assert_eq!(view.composer_text(), "quit");
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Text typed after Enter must not ride along on that submission: the Enter
+    /// sends what preceded it, and the rest waits in the composer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn text_typed_after_enter_waits_in_the_composer() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+
+        app.route_pasted_text("send this").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        app.route_pasted_text(" not this").await;
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount Enter asked for is on screen");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["send this".to_string()],
+            "only the text before Enter is submitted"
+        );
+        assert_eq!(
+            view.composer_text(),
+            "send this\n not this",
+            "the refused prompt and the later text wait in the composer, whitespace intact"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Two Enter presses while the mount connects are two submissions, not one
+    /// draft with the boundary lost.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn repeated_enter_presses_stay_separate_submissions() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+
+        for (text, enter) in [("first", true), ("second", true)] {
+            app.route_pasted_text(text).await;
+            if enter {
+                app.hold_key_for_pending_structured_view(&KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ));
+            }
+        }
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        // The fake daemon refuses every send and puts the prompt back in the
+        // composer. Replaying on that would paste "second" onto "first" and
+        // submit both, so the refused prompt is the last one this mount sends.
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount Enter asked for is on screen");
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(
+            view.composer_text(),
+            "first\nsecond",
+            "the refused prompt and the one behind it wait in the composer"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+
+        // Reopening the retained view has nothing buffered to replay.
+        app.open_structured_view(&id).await.unwrap();
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the retained view is still on screen");
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "first\nsecond");
+    }
+
+    /// Esc while a mount connects gives up the hold without handing the text to
+    /// Home, whose paste buffer feeds whichever row is selected next.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn esc_leaves_the_held_text_with_its_own_row() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+        app.open_structured_view(&ids[0]).await.unwrap();
+
+        app.route_pasted_text("typed for the first row").await;
+        assert!(!app.hold_key_for_pending_structured_view(&KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
+
+        assert!(
+            app.home.pending_paste.is_none(),
+            "Esc must not put one row's text in Home's paste buffer"
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get(&ids[0])
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("typed for the first row"),
+            "the text stays the first row's unsent draft"
+        );
+
+        // Selecting the other row and sending there drains the buffer that fed
+        // Send Message; with nothing in it, the text cannot follow the reader.
+        app.home.selected_session = Some(ids[1].clone());
+        assert!(
+            app.home.pending_paste.is_none(),
+            "Send Message on the second row finds nothing to prefill"
+        );
+
+        // The first row still gets its text back when its mount lands.
+        app.home.selected_session = Some(ids[0].clone());
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
+        assert!(app.poll_structured_mount());
+        // Esc dropped the activation request, so the drain belongs to the next
+        // Enter on this row, which replays the draft it kept.
+        app.drain_pending_paste_for_structured_view(&ids[0]).await;
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount is on screen");
+        assert_eq!(view.composer_text(), "typed for the first row");
+    }
+
+    /// Backspace after a buffered Enter edits only the draft that has not been
+    /// submitted: the frozen segment keeps its text, so no byte offset can ever
+    /// land inside a multibyte character.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn backspace_after_enter_leaves_the_frozen_segment_alone() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+
+        let hold = |app: &mut App, code| {
+            app.hold_key_for_pending_structured_view(&KeyEvent::new(code, KeyModifiers::NONE))
+        };
+        // Enter, then Backspace, then a multibyte character: with byte offsets
+        // into one flat string the Backspace shifts the draft under the frozen
+        // boundary and the replay slices inside 界.
+        app.route_pasted_text("éa").await;
+        hold(&mut app, KeyCode::Enter);
+        hold(&mut app, KeyCode::Backspace);
+        app.route_pasted_text("界").await;
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount Enter asked for is on screen");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["éa".to_string()],
+            "the segment frozen by Enter is submitted whole"
+        );
+        assert_eq!(
+            view.composer_text(),
+            "éa\n界",
+            "the refused segment and the multibyte draft both wait in the composer"
+        );
+    }
+
+    /// An accepted segment leaves the submit lock held, so the segment after it
+    /// waits. That wait belongs to this row's buffer alone: reopening after the
+    /// lock clears must replay it once, never onto a copy the composer kept.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_segment_after_an_accepted_one_replays_once_on_reopen() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+        for text in ["first", "second"] {
+            app.route_pasted_text(text).await;
+            assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+        }
+
+        let mut view = EmbeddedView::for_test(&id);
+        view.accept_submits_for_test(2);
+        assert!(tx.send(Ok(view)).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount is on screen");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["first".to_string()],
+            "the submit lock holds the second segment instead of sending it"
+        );
+        assert_eq!(
+            view.composer_text(),
+            "second",
+            "the held segment waits in the composer, its only owner"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+
+        // Reopening after the lock clears has nothing buffered, so the segment
+        // is not submitted behind the reader's back.
+        app.home
+            .structured_preview
+            .as_mut()
+            .expect("mounted")
+            .end_turn_for_test();
+        app.drain_pending_paste_for_structured_view(&id).await;
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "second");
+    }
+
+    /// Text the reader typed after the last frozen segment is theirs: a replay
+    /// must not paste onto it, and a blocked send must not take it away.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reader_text_in_the_composer_is_not_replayed_with_the_held_segment() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+        app.home.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec!["frozen".into()], String::new()),
+        );
+
+        // The reader typed in the mounted composer, and the submit lock is held,
+        // so the replay cannot send the frozen segment either.
+        let view = app.home.structured_preview.as_mut().expect("mounted");
+        view.paste_text_with_file_load("also do X").await;
+        view.accept_submits_for_test(0);
+        app.drain_pending_paste_for_structured_view(&id).await;
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .submitted_prompts(),
+            ["frozen".to_string()],
+            "the segment goes out alone rather than merged with the reader's text"
+        );
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "frozen\nalso do X",
+            "the reader's text follows the segment, on its own line"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// A landing mount for another row replaces the mounted preview; the
+    /// outgoing composer text must survive as that row's draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.home
+            .structured_preview
+            .as_mut()
+            .expect("mounted")
+            .paste_text_with_file_load("unsent for the first row")
+            .await;
+
+        app.home.selected_session = Some(ids[1].clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[1].clone(), rx));
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[1]))).is_ok());
+        assert!(app.poll_structured_mount());
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .map(|view| view.session_id().to_owned()),
+            Some(ids[1].clone())
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get(&ids[0])
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("unsent for the first row")
+        );
+    }
+
+    /// The held text is parked as the reader typed it: trimming would drop
+    /// their leading indent and fuse it to the draft that follows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn parked_reader_text_keeps_its_whitespace() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+        app.home.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec![], "  indented".into()),
+        );
+        app.home
+            .structured_preview
+            .as_mut()
+            .expect("mounted")
+            .paste_text_with_file_load("  held line\n")
+            .await;
+
+        app.drain_pending_paste_for_structured_view(&id).await;
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "  held line\n\n  indented",
+            "both sides keep their whitespace and the draft stays after the held text"
+        );
+    }
+
+    /// A pasted segment can open the composer's slash picker. The replay must
+    /// submit it anyway: an Enter that accepts a completion leaves the segment
+    /// in the buffer, so reopening would strand it and everything behind it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_segment_that_opens_a_picker_is_submitted_not_completed() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("/compact").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        app.route_pasted_text("then explain").await;
+
+        let mut view = EmbeddedView::for_test(&id);
+        view.offer_commands_for_test(&["compact", "clear"]);
+        view.accept_submits_for_test(1);
+        assert!(tx.send(Ok(view)).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        let view = app
+            .home
+            .structured_preview
+            .as_ref()
+            .expect("the mount is on screen");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["/compact".to_string()],
+            "the frozen segment goes out as typed, not as an accepted completion"
+        );
+        assert_eq!(
+            view.composer_text(),
+            "then explain",
+            "the input behind it is still in the composer, not stranded behind a picker"
+        );
+    }
+
+    /// A refused segment sits in the composer, and leaving the row keeps it as
+    /// the row's draft: returning shows it again without submitting it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_segment_survives_leaving_the_row() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+        app.open_structured_view(&ids[0]).await.unwrap();
+        app.route_pasted_text("refused").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[0]))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .submitted_prompts(),
+            ["refused".to_string()]
+        );
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "refused",
+            "the refused prompt waits in the composer"
+        );
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
+
+        // The selection moves to the other row, which drops this preview.
+        app.home.selected_session = Some(ids[1].clone());
+        assert!(app.home.close_structured_preview());
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get(&ids[0])
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("refused"),
+            "the refused prompt outlives the preview it failed in"
+        );
+
+        // Coming back shows it as a draft; nothing is submitted again.
+        app.home.selected_session = Some(ids[0].clone());
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.drain_pending_paste_for_structured_view(&ids[0]).await;
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(view.composer_text(), "refused");
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
+    }
+
+    /// Text edited after a refusal is the reader's draft, not the refused
+    /// segment: reopening must not submit it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn editing_a_refused_prompt_keeps_it_out_of_the_replay() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        use crossterm::event::Event;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+        app.home.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(Vec::new(), " typed later".into()),
+        );
+
+        // The reader submits from the mounted composer and the daemon refuses,
+        // restoring the prompt.
+        let view = app.home.structured_preview.as_mut().expect("mounted");
+        view.paste_text_with_file_load("refused").await;
+        view.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await
+        .unwrap();
+        assert!(view.last_submit_rejected());
+        // They edit it, then leave and reopen the row without pressing Enter.
+        view.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('!'),
+            KeyModifiers::NONE,
+        )))
+        .await
+        .unwrap();
+        assert_eq!(view.composer_text(), "refused!");
+
+        app.drain_pending_paste_for_structured_view(&id).await;
+
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(
+            view.submitted_prompts(),
+            ["refused".to_string()],
+            "the edit is a draft, so reopening submits nothing"
+        );
+        assert_eq!(
+            view.composer_text(),
+            "refused!\n typed later",
+            "the edit stays in the composer, unchanged, with the text typed after its Enter"
+        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// Whitespace-only edits to a refused prompt still make it a draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn whitespace_edits_to_a_refused_prompt_keep_it_a_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        use crossterm::event::Event;
+        for (suffix, expected) in [(" ", "refused "), ("\n", "refused\n")] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+            let view = app.home.structured_preview.as_mut().expect("mounted");
+            view.paste_text_with_file_load("refused").await;
+            view.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+            assert!(view.last_submit_rejected());
+            view.paste_text_with_file_load(suffix).await;
+            assert_eq!(view.composer_text(), expected);
+
+            app.home
+                .pending_paste_for_structured_view
+                .insert(id.clone(), PendingStructuredInput::default());
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(
+                view.submitted_prompts(),
+                ["refused".to_string()],
+                "{suffix:?}: the edit is a draft, so reopening submits nothing more"
+            );
+            assert_eq!(view.composer_text(), expected, "{suffix:?}");
+        }
+    }
+
+    /// A stopped replay leaves every unsent segment and the draft in the
+    /// composer, in order, whitespace intact, with nothing past the stop sent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_replay_shows_everything_unsent_in_the_composer() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        // Refused by the daemon, then held by the submit lock after an accept.
+        for (accepted, sent) in [(0, Vec::<String>::new()), (1, vec!["first".to_string()])] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let mut view = EmbeddedView::for_test(&id);
+            view.accept_submits_for_test(accepted);
+            app.home.structured_preview = Some(view);
+            let mut segments = vec!["blocked".to_string(), "later".to_string()];
+            if accepted == 1 {
+                segments.insert(0, "first".to_string());
+            }
+            app.home.pending_paste_for_structured_view.insert(
+                id.clone(),
+                PendingStructuredInput::from_parts(segments, "  draft \n".into()),
+            );
+
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(view.submitted_prompts().len(), sent.len() + 1 - accepted);
+            assert_eq!(&view.submitted_prompts()[..sent.len()], &sent[..]);
+            assert_eq!(
+                view.composer_text(),
+                "blocked\nlater\n  draft \n",
+                "accepted={accepted}"
+            );
+            assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+        }
+    }
+
+    /// A click can move the selection before the mount is reconciled, so the
+    /// next paste must not still be buffered for the row the user left.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_paste_after_clicking_another_row_does_not_use_the_old_owner() {
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+        app.open_structured_view(&ids[0]).await.unwrap();
+        assert_eq!(
+            app.structured_mount_activate.as_deref(),
+            Some(ids[0].as_str())
+        );
+
+        // The click lands before the event loop reconciles the mount target.
+        app.home.selected_session = Some(ids[1].clone());
+        app.route_pasted_text("pasted after the click").await;
+
+        assert!(
+            app.structured_mount_activate.is_none(),
+            "the row Enter asked for no longer owns new input"
+        );
+        assert!(
+            !app.home
+                .pending_paste_for_structured_view
+                .contains_key(&ids[0]),
+            "the paste must not be buffered for the row the user left"
+        );
+        assert!(
+            app.home.send_message_dialog.is_some()
+                || app.home.pending_paste.as_deref() == Some("pasted after the click"),
+            "the paste goes where Home's paste target is now"
+        );
+    }
+
+    /// A paste burst is replayed through the same owner check as a bracketed
+    /// paste: while a mount connects, neither may fall through to Home.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_paste_burst_while_enter_connects_stays_with_the_requested_row() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("pasted while connecting").await;
+
+        assert!(
+            app.home.pending_paste.is_none(),
+            "a burst must not fall through to Home's paste target"
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get(&id)
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("pasted while connecting")
+        );
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .map(|view| view.composer_text()),
+            Some("pasted while connecting".to_owned()),
+            "the burst reaches the view Enter opened"
+        );
+    }
+
+    /// The daemon connection can drop while its row stays selected, and a
+    /// completion from before the drop must not be installed on it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn losing_the_daemon_sidebar_drops_the_pending_mount() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.home.sidebar_source = crate::tui::session_feed::SidebarSource::Disconnected;
+
+        app.reconcile_structured_preview();
+
+        assert!(app.structured_mount.is_none(), "the mount is dropped");
+        assert!(tx.is_closed(), "the connect sees its receiver go away");
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount(), "the completion still redraws");
+        assert!(
+            app.home.structured_preview.is_none(),
+            "a connect from before the drop is not installed"
+        );
+        assert_eq!(
+            app.structured_mount_failed, None,
+            "and its failure is not cached against the row"
+        );
+    }
+
+    /// Selecting another row cuts the connect short instead of letting it
+    /// replay a whole transcript the poll would then throw away.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn selecting_another_row_cancels_the_mount_in_flight() {
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+
+        app.home.selected_session = Some(ids[1].clone());
+        app.reconcile_structured_preview();
+
+        assert!(
+            app.structured_mount.is_none(),
+            "a mount for a row the selection left is dropped"
+        );
+        assert!(tx.is_closed(), "the connect sees its receiver go away");
+    }
+
+    /// A connect that finishes after the user kept moving is dropped, not
+    /// painted over the row they are on now.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_structured_mount_for_a_row_left_behind_is_dropped() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.home.selected_session = None;
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount(), "the placeholder clears");
+        assert!(app.home.structured_preview.is_none());
+    }
+
+    /// A failed connect reports once and leaves the row on its "press Enter"
+    /// page instead of retrying the socket on every tick.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_structured_mount_is_not_retried_while_selected() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
+
+        assert!(app.poll_structured_mount(), "the error status is painted");
+        assert_eq!(app.structured_mount_failed.as_deref(), Some(id.as_str()));
+        assert!(app
+            .update_status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("ws connect failed")));
+        assert!(
+            !app.reconcile_structured_preview(),
+            "a row that already failed is not remounted"
+        );
+        assert!(app.structured_mount.is_none());
+        assert!(!app.home.structured_preview_pending);
+    }
+
+    /// Enter opens the same session while the preview connect is still running;
+    /// that opened view owns the keyboard and must survive the late arrival.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_mount_does_not_replace_the_open_view() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let mut opened = EmbeddedView::for_test(&id);
+        opened.activate();
+        app.home.structured_preview = Some(opened);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        assert!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|v| v.is_active()),
+            "the view the user opened keeps the keyboard"
+        );
+    }
+
+    /// Selecting a row may leave the list entirely. That path returns before
+    /// the mount retry, and it must still forget the old row's failure.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_structured_row_is_forgotten_after_selecting_nothing() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
+        assert!(app.poll_structured_mount());
+        assert_eq!(app.structured_mount_failed.as_deref(), Some(id.as_str()));
+
+        app.home.selected_session = None;
+        app.reconcile_structured_preview();
+        assert_eq!(
+            app.structured_mount_failed, None,
+            "a failure belongs to the row it happened on"
+        );
+    }
+
+    /// A failed row is retried once the user has been on another row, so one
+    /// bad connect does not disable the preview for the rest of the session.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_structured_row_is_retried_after_leaving_it() {
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[0].clone(), rx));
+        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
+        assert!(app.poll_structured_mount(), "the error status is painted");
+        assert_eq!(
+            app.structured_mount_failed.as_deref(),
+            Some(ids[0].as_str())
+        );
+
+        app.home.selected_session = Some(ids[1].clone());
+        app.reconcile_structured_preview();
+        assert_eq!(
+            app.structured_mount_failed, None,
+            "the failure is forgotten so returning to the row retries it"
+        );
+    }
+
+    /// Leaving a view the user typed into does not unmount it, so a duplicate
+    /// connect landing afterwards must not take its draft away.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_mount_does_not_replace_a_view_the_user_left() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+
+        assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(
+            app.poll_structured_mount(),
+            "the pending placeholder clears"
+        );
+        assert!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|v| v.session_id() == id),
+            "the mounted view is kept rather than rebuilt underneath the user"
+        );
+    }
+
+    /// An in-flight mount is not restarted by the next tick's reconcile.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_in_flight_structured_mount_is_not_started_twice() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id, rx));
+
+        assert!(!app.reconcile_structured_preview());
+        assert!(
+            app.structured_mount.is_some(),
+            "the running mount is kept, not replaced"
+        );
+    }
+
+    fn key_app() -> (App, Terminal<TuiBackend>) {
+        let app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+            },
+        )
+        .unwrap();
+        (app, terminal)
+    }
+
+    fn app_update() -> UpdateInfo {
+        UpdateInfo {
+            available: true,
+            current_version: "1.0.0".into(),
+            latest_version: "1.1.0".into(),
+        }
+    }
+
+    fn image_update() -> ImageUpdate {
+        ImageUpdate {
+            image: "ghcr.io/agent-of-empires/aoe-sandbox:latest".into(),
+            remote_digest: "sha256:abc".into(),
+        }
+    }
+
+    const CTRL_X: KeyEvent = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+    /// One frame, as the event loop draws before each key; returns the screen text.
+    fn draw(app: &mut App) -> String {
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        screen.draw(|f| app.render(f)).unwrap();
+        screen
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// #5747: each Ctrl+X acts on the line on screen, never one hidden behind it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dismiss_during_a_pull_hides_only_the_pull_line() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, mut terminal) = key_app();
+        app.update_info = Some(app_update());
+        app.image_update = Some(image_update());
+        app.update_status = Some(UpdateStatus::persistent(
+            "pulling the sandbox image…".into(),
+        ));
+        let (pull_done, pull_rx) = tokio::sync::oneshot::channel();
+        app.image_pull_rx = Some(pull_rx);
+        let dismissed = || AppStateConfig::load().unwrap().dismissed_update_version;
+
+        draw(&mut app);
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_status.is_none());
+        assert_eq!(app.update_info, Some(app_update()));
+        assert_eq!(app.dismissed_update_version, None);
+        assert_eq!(dismissed(), None);
+
+        pull_done.send(Ok(())).unwrap();
+        assert!(app.poll_image_pull_status());
+        assert!(app
+            .update_status
+            .as_ref()
+            .is_some_and(|s| s.text.starts_with("sandbox image updated")));
+
+        draw(&mut app);
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_status.is_none());
+        assert_eq!(app.update_info, Some(app_update()));
+
+        draw(&mut app);
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_info.is_none());
+        assert_eq!(dismissed(), Some("1.1.0".into()));
+    }
+
+    /// A status that expires after it was drawn is still the line on screen until the next
+    /// draw, so Ctrl+X dismisses it and not the AoE update it hid.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dismiss_acts_on_a_drawn_status_that_has_since_expired() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, mut terminal) = key_app();
+        app.update_info = Some(app_update());
+        app.update_status = Some(UpdateStatus::transient("restart failed".into()));
+        let drawn = draw(&mut app);
+        assert!(drawn.contains("restart failed") && !drawn.contains("update available"));
+
+        app.update_status.as_mut().unwrap().expires_at = Some(std::time::Instant::now());
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_status.is_none());
+        assert_eq!(app.update_info, Some(app_update()));
+        assert_eq!(app.dismissed_update_version, None);
+        assert_eq!(
+            AppStateConfig::load().unwrap().dismissed_update_version,
+            None
+        );
+    }
+
+    /// The store-move line has nothing to dismiss: Ctrl+X and the pull key leave the image
+    /// update behind it alone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keys_leave_the_image_update_behind_the_store_move_line() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, mut terminal) = key_app();
+        let _lane = app
+            .home
+            .session_feed
+            .show_sandbox_progress_for_test("copying files");
+        assert!(app.home.store_move_status_line().is_some());
+        app.image_update = Some(image_update());
+        assert!(draw(&mut app).contains("moving the agent store"));
+
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('u')), &mut terminal)
+            .await
+            .unwrap();
+        assert_eq!(app.image_update, Some(image_update()));
+        assert_eq!(app.dismissed_image_digest, None);
+        assert_eq!(AppStateConfig::load().unwrap().dismissed_image_digest, None);
+        assert!(app.home.confirm_dialog.is_none());
+    }
+
+    /// #5773: the store move finishes after its line is drawn and before the next frame. The
+    /// keys act on the line that was drawn, so they neither dismiss nor pull the image update
+    /// the finished move uncovered.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keys_act_on_the_drawn_store_move_line_after_the_move_finishes() {
+        let mut acted = Vec::new();
+        for (label, key) in [
+            ("Ctrl+X", CTRL_X),
+            ("pull key", KeyEvent::from(KeyCode::Char('u'))),
+        ] {
+            // Its own app dir, so one key's persisted dismissal can't show up under the other.
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::get_profile_dir("test").unwrap();
+            let (mut app, mut terminal) = key_app();
+            let _lane = app
+                .home
+                .session_feed
+                .show_sandbox_progress_for_test("copying files");
+            app.image_update = Some(image_update());
+            assert!(draw(&mut app).contains("moving the agent store"), "{label}");
+
+            app.home.session_feed.finish_sandbox_progress_for_test();
+            assert!(app.home.store_move_status_line().is_none(), "{label}");
+            app.handle_key(key, &mut terminal).await.unwrap();
+            let effects = [
+                (
+                    "cleared image_update",
+                    app.image_update != Some(image_update()),
+                ),
+                (
+                    "set dismissed_image_digest",
+                    app.dismissed_image_digest.is_some(),
+                ),
+                (
+                    "persisted dismissed_image_digest",
+                    AppStateConfig::load()
+                        .unwrap()
+                        .dismissed_image_digest
+                        .is_some(),
+                ),
+                ("opened the pull prompt", app.home.confirm_dialog.is_some()),
+            ];
+            for (effect, _) in effects.iter().filter(|(_, happened)| *happened) {
+                acted.push(format!("{label} {effect}"));
+            }
+        }
+        // Both keys are checked before failing, so each one's outcome shows.
+        assert!(acted.is_empty(), "acted on a line not on screen: {acted:?}");
+    }
+
+    /// A takeover view hides the update bar, so its keys have no line to act on until the
+    /// bar is drawn again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_takeover_view_clears_the_drawn_update_bar() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, _terminal) = key_app();
+        app.image_update = Some(image_update());
+        let on_screen = Some(DrawnBar::ImageUpdate {
+            digest: image_update().remote_digest,
+        });
+        draw(&mut app);
+        assert_eq!(app.drawn_bar, on_screen);
+
+        app.home.settings_view = Some(
+            crate::tui::settings::SettingsView::new(&app.home.config_profile(), None).unwrap(),
+        );
+        draw(&mut app);
+        assert_eq!(app.drawn_bar, None, "settings hides the bar");
+
+        app.home.settings_view = None;
+        draw(&mut app);
+        assert_eq!(app.drawn_bar, on_screen);
+    }
+
+    /// A terminal too small for the update bar's row shows no line, so its keys have nothing
+    /// to act on.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_terminal_too_small_for_the_update_bar_records_no_line() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, _terminal) = key_app();
+        app.image_update = Some(image_update());
+        for (width, height) in [(100, 1), (100, 0), (0, 30)] {
+            let mut screen =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            screen.draw(|f| app.render(f)).unwrap();
+            assert_eq!(app.drawn_bar, None, "{width}x{height}");
+        }
+        draw(&mut app);
+        assert!(app.drawn_bar.is_some(), "a full-size frame draws the bar");
+    }
+
+    /// The pull key is the registry's Update chord: bare `u`, or Ctrl+U under strict hotkeys.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn image_pull_key_follows_strict_hotkeys() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let bare_u = KeyEvent::from(KeyCode::Char('u'));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for (strict, key, opens) in [
+            (false, bare_u, true),
+            (true, bare_u, false),
+            (true, ctrl_u, true),
+        ] {
+            let (mut app, mut terminal) = key_app();
+            app.home.strict_hotkeys = strict;
+            app.image_update = Some(image_update());
+            draw(&mut app);
+            app.handle_key(key, &mut terminal).await.unwrap();
+            assert_eq!(
+                app.home.confirm_dialog.is_some(),
+                opens,
+                "strict={strict} key={key:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_onboarding_preserves_saved_state_during_config_edits() {
+        for readable_state in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = true;
+                state.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let state_path = crate::session::config::state_path().unwrap();
+            let saved = if readable_state {
+                format!(
+                    "{}\n# preserve this state file\n",
+                    std::fs::read_to_string(&state_path).unwrap()
+                )
+            } else {
+                "[state\n".to_string()
+            };
+            std::fs::write(&state_path, &saved).unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            assert!(!app.poll_tool_detection(), "detection is still pending");
+
+            std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+            assert!(Config::load().is_err());
+            let saved_state = AppStateConfig::load();
+            assert_eq!(saved_state.is_ok(), readable_state);
+            if let Ok(state) = saved_state {
+                assert!(state.has_seen_welcome);
+            }
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+
+            assert!(
+                !app.home.has_dialog(),
+                "a malformed global config must not onboard an initialized user"
+            );
+            assert_eq!(
+                std::fs::read_to_string(state_path).unwrap(),
+                saved,
+                "no spurious onboarding write may rewrite saved state"
+            );
+            assert!(!app.poll_tool_detection(), "startup completes only once");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    async fn forced_recheck_survives_an_in_flight_detection() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_ENV: &str = "AOE_RECHECK_TEST_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test thread");
+        if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new(test)) {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", test, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ENV, test)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(std::process::Stdio::null());
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                Duration::from_secs(30),
+            )
+            .unwrap()
+            .expect("isolated recheck test timed out");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, script) in [
+            ("which", "#!/bin/sh\n[ \"$1\" = claude ]\n"),
+            ("login-shell", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", bin.to_str().unwrap().to_string()),
+            (
+                "SHELL",
+                bin.join("login-shell").to_str().unwrap().to_string(),
+            ),
+        ]);
+
+        for deliver_result in [true, false] {
+            for agent in crate::agents::native_agents() {
+                memo.seed(agent.name, false);
+            }
+            assert!(
+                !AvailableTools::detect().any_available(),
+                "the ordinary probe uses cached negatives"
+            );
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            app.home.show_no_agents();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            let action = app
+                .home
+                .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), None)
+                .unwrap();
+            assert_eq!(action, Action::RecheckAgents);
+            app.spawn_tool_detection(true);
+            app.spawn_tool_detection(true);
+            assert!(
+                !app.poll_tool_detection(),
+                "Recheck must not wait for the active probe"
+            );
+
+            if deliver_result {
+                tx.send(DetectedTools {
+                    tools: AvailableTools::with_tools(&[]),
+                    detection: Default::default(),
+                })
+                .unwrap();
+            } else {
+                drop(tx);
+            }
+            assert!(app.poll_tool_detection());
+            assert!(
+                app.available_tools_rx.is_some(),
+                "the forced recheck must run after the current probe finishes or closes"
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while app.available_tools_rx.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "forced detection did not finish"
+                );
+                app.poll_tool_detection();
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(app.home.available_tools.available_list(), &["claude"]);
+            assert!(app.home.no_agents_dialog.is_none());
+            assert!(
+                !app.poll_tool_detection(),
+                "repeated requests coalesce into one forced probe"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    async fn startup_detection_shutdown_reaps_an_in_flight_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        let _memo = crate::tmux::AgentAvailabilityGuard::capture();
+        crate::tmux::invalidate_agent_availability();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gate = temp.path().join("gate");
+        nix::unistd::mkfifo(
+            &gate,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let pid_file = temp.path().join("probe-pid");
+        let probe = bin.join("vibe");
+        std::fs::write(
+            &probe,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nread gate < {}\n",
+                shell_words::quote(pid_file.to_str().unwrap()),
+                shell_words::quote(gate.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::EnvGuard::set(&[(
+            "PATH",
+            format!("{}:/usr/bin:/bin", bin.display()),
+        )]);
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.spawn_tool_detection(false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(value) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = value.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "probe did not reach its gate"
+            );
+            std::thread::yield_now();
+        };
+        app.home.show_no_agents();
+        assert_eq!(
+            app.home
+                .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), None),
+            Some(Action::RecheckAgents)
+        );
+        let worker_id = app
+            .tool_detection
+            .as_ref()
+            .unwrap()
+            .thread
+            .as_ref()
+            .unwrap()
+            .thread()
+            .id();
+        app.spawn_tool_detection(true);
+        assert_eq!(
+            app.tool_detection
+                .as_ref()
+                .unwrap()
+                .thread
+                .as_ref()
+                .unwrap()
+                .thread()
+                .id(),
+            worker_id
+        );
+        app.tool_detection = None;
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn current_version_update_result_refreshes_the_open_changelog() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.home.show_changelog(Some("1.18.0".into()));
+        let cache = serde_json::json!({
+            "checked_at": crate::time::Timestamp::now(),
+            "latest_version": "1.19.0",
+            "releases": [{"version": "1.19.0", "body": "### Performance\n- Faster startup", "published_at": null}]
+        });
+        std::fs::write(
+            crate::session::get_app_dir()
+                .unwrap()
+                .join("update_cache.json"),
+            cache.to_string(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.update_rx = Some(rx);
+        tx.send(Ok(UpdateInfo {
+            available: false,
+            current_version: "1.19.0".into(),
+            latest_version: "1.19.0".into(),
+        }))
+        .unwrap();
+        assert!(
+            app.poll_update_check(),
+            "new release notes require a redraw even without an update banner"
+        );
+        assert!(app.update_info.is_none());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 35)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.home
+                    .changelog_dialog
+                    .as_mut()
+                    .unwrap()
+                    .render(frame, frame.area(), &app.theme);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Faster startup"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_declares_no_agents_only_when_structured_view_is_off() {
+        for tools in [&[][..], &["claude"][..]] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            crate::session::get_profile_dir("test").unwrap();
+            crate::session::config::update_config(|config| {
+                config.acp.structured_view = crate::session::config::StructuredView::Off;
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            assert_eq!(
+                app.home.no_agents_dialog.is_some(),
+                tools.is_empty(),
+                "{tools:?}"
+            );
+            // The dead-end screen and the welcome never share the first run.
+            assert_eq!(app.home.welcome_dialog.is_none(), tools.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_asks_about_usage_counts_on_a_line_until_answered_unless_do_not_track() {
+        // (answered, DO_NOT_TRACK, upgraded, asks)
+        for (answered, dnt, upgraded, asks) in [
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _env = if dnt {
+                crate::session::test_support::EnvGuard::set(&[("DO_NOT_TRACK", "1")])
+            } else {
+                crate::session::test_support::EnvGuard::unset(&["DO_NOT_TRACK"])
+            };
+            crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = answered;
+                state.last_seen_version = Some(if upgraded {
+                    "0.0.1".to_string()
+                } else {
+                    env!("CARGO_PKG_VERSION").to_string()
+                });
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&["claude"]),
+                false,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&["claude"]),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            let case = (answered, dnt, upgraded);
+            assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
+            assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
+            assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_waits_for_full_detection_before_declaring_no_agents() {
+        for (initial_tools, tools, suppress) in [
+            (&[][..], &[][..], false),
+            (&[][..], &["claude"][..], false),
+            (&[][..], &[][..], true),
+            (&[][..], &["claude"][..], true),
+            (&["claude"][..], &[][..], false),
+            (&["claude"][..], &["claude"][..], false),
+            (&["claude"][..], &[][..], true),
+            (&["claude"][..], &["claude"][..], true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            crate::session::get_profile_dir("test").unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(initial_tools),
+                suppress,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            if suppress {
+                app.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                    "Configuration Warning",
+                    "fixture startup warning",
+                ));
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            assert!(!app.poll_tool_detection());
+            assert!(app.home.no_agents_dialog.is_none());
+            assert!(app.home.welcome_dialog.is_none());
+            assert!(!Config::load_or_warn().app_state.has_seen_welcome);
+
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(tools),
+                detection: Default::default(),
+            })
+            .unwrap();
+            assert!(app.poll_tool_detection());
+            if suppress {
+                assert!(
+                    app.home.no_agents_dialog.is_none(),
+                    "the startup warning keeps priority"
+                );
+                app.home.info_dialog = None;
+                assert!(
+                    !app.poll_tool_detection(),
+                    "the Structured view onboards instead of declaring no agents"
+                );
+            }
+            assert_eq!(app.home.available_tools.available_list().len(), tools.len());
+            // With the Structured view offered, no terminal agent is not a dead
+            // end: New Session can still offer the bundled adapter.
+            assert!(app.home.no_agents_dialog.is_none());
+            assert_eq!(app.home.welcome_dialog.is_some(), !suppress);
+            assert!(
+                !app.home.telemetry_ask,
+                "first run never asks about telemetry"
+            );
+            assert!(
+                !Config::load_or_warn().app_state.has_seen_welcome,
+                "answering the welcome marks it seen, not opening it"
+            );
+            assert!(
+                !app.poll_tool_detection(),
+                "completion is applied only once"
+            );
+        }
+    }
+
+    /// Read a signal's disposition; `sigaction` sets while reading, so restore it.
+    #[cfg(unix)]
+    fn current_disposition(signal: nix::sys::signal::Signal) -> nix::sys::signal::SigHandler {
+        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet};
+
+        let probe = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+        // SAFETY: SIG_DFL is async-signal-safe; this runs outside a signal handler.
+        let prev = unsafe { sigaction(signal, &probe) }.expect("sigaction query");
+        // SAFETY: restoring what was just read is likewise safe.
+        unsafe { sigaction(signal, &prev) }.expect("sigaction restore");
+        prev.handler()
+    }
+
+    #[cfg(unix)]
+    fn same_disposition(a: nix::sys::signal::SigHandler, b: nix::sys::signal::SigHandler) -> bool {
+        use nix::sys::signal::SigHandler;
+        match (a, b) {
+            (SigHandler::SigDfl, SigHandler::SigDfl) => true,
+            (SigHandler::SigIgn, SigHandler::SigIgn) => true,
+            (SigHandler::Handler(f1), SigHandler::Handler(f2)) => f1 as usize == f2 as usize,
+            (SigHandler::SigAction(f1), SigHandler::SigAction(f2)) => f1 as usize == f2 as usize,
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_reader_ctrl_c_quits_or_confirms_pending_creation() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut inst = crate::session::Instance::new("retained quit", "/tmp");
+        inst.trash();
+        inst.source_profile = "test".into();
+        crate::session::Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![inst.clone()];
+                Ok(())
+            })
+            .unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.home.selected_session = Some(inst.id.clone());
+        app.home.retained_focus = Some((inst.id.clone(), inst.lifecycle_generation));
+        assert!(app.home.retained_reader_focused());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+            },
+        )
+        .unwrap();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_c, &mut terminal).await.unwrap();
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.home.pending_creation = Some(crate::tui::home::PendingCreation {
+            request: crate::tui::home::CreationRequest {
+                data: Default::default(),
+                trust_hooks: None,
+                trust_review: None,
+                skip_on_create: false,
+            },
+            daemon_id: None,
+            request_key: "other-creation".into(),
+            origin_epoch: "test".into(),
+            cancel_requested: false,
+            cancel_sent: false,
+            outcome_unknown: false,
+            confirmation: None,
+            reload_retry_at: None,
+        });
+        app.handle_key(ctrl_c, &mut terminal).await.unwrap();
+        assert!(!app.should_quit);
+        assert!(app.home.confirm_dialog.is_some());
+        assert!(app.home.is_creation_pending());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_refresh_discards_captured_selection_without_resetting_reader() {
+        use crate::acp::state::Event as AcpEvent;
+        use axum::{routing::get, Router};
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        let mut inst = crate::session::Instance::new("retained selection", "/tmp");
+        inst.trash();
+        inst.source_profile = "test".into();
+        crate::session::Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, groups| {
+                *rows = vec![inst.clone()];
+                *groups = crate::session::GroupTree::new_with_groups(rows, &[]).get_all_groups();
+                Ok(())
+            })
+            .unwrap();
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        state
+            .acp_event_store
+            .record(
+                &id,
+                1,
+                &AcpEvent::AgentMessageChunk {
+                    text: "OLD-RETAINED\n\n".repeat(80),
+                    message_id: None,
+                },
+            )
+            .unwrap();
+        let router = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/replay",
+                get(crate::server::api::acp_replay),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            crate::daemon::Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let snapshot = state.runtime.publish(&state).await.unwrap().value.clone();
+        app.home.session_feed.publish_for_test(
+            crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)),
+        );
+        app.home.apply_session_feed();
+        app.home.selected_session = Some(id.clone());
+        app.home.retained_preview = Some(crate::tui::structured_view::embedded::RetainedView::new(
+            Some(endpoint),
+            &inst,
+        ));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
+        let theme = crate::tui::styles::Theme::default();
+        let mut ticker = tokio::time::interval(Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                ticker.tick().await;
+                app.reconcile_structured_preview();
+                terminal
+                    .draw(|frame| {
+                        app.home.render(frame, frame.area(), &theme, None);
+                    })
+                    .unwrap();
+                if app
+                    .home
+                    .retained_preview
+                    .as_ref()
+                    .unwrap()
+                    .rendered_text(app.home.preview_text_view.pane.width)
+                    .is_some_and(|text| text.to_string().contains("OLD-RETAINED"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        app.home.retained_focus = Some((id.clone(), inst.lifecycle_generation));
+        app.home.retained_scroll_offset = 7;
+        terminal
+            .draw(|frame| {
+                app.home.render(frame, frame.area(), &theme, None);
+            })
+            .unwrap();
+        let pane = app.home.preview_text_view.pane;
+        let (x, y) = (pane.y..pane.bottom())
+            .find_map(|y| {
+                let line: String = (pane.x..pane.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect();
+                line.find("OLD-RETAINED").map(|byte| {
+                    (
+                        pane.x + unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16,
+                        y,
+                    )
+                })
+            })
+            .expect("retained text must be painted before selecting it");
+        assert!(app.home.handle_drag_start(x, y));
+        assert!(app.home.handle_drag_move(x + 8, y));
+        app.home.handle_drag_end();
+        terminal
+            .draw(|frame| {
+                app.home.render(frame, frame.area(), &theme, None);
+            })
+            .unwrap();
+        assert!(app
+            .home
+            .preview_copy_text
+            .as_ref()
+            .is_some_and(|text| text.contains("OLD")));
+        terminal
+            .draw(|frame| {
+                app.home.render(frame, frame.area(), &theme, None);
+            })
+            .unwrap();
+        assert!(
+            app.home.preview_selection.is_some(),
+            "unchanged repaint keeps selection"
+        );
+        assert!(app.home.preview_copy_text.is_some());
+        for resize in [false, true] {
+            let changed_theme = crate::tui::styles::Theme {
+                text: ratatui::style::Color::Yellow,
+                ..theme.clone()
+            };
+            terminal = Terminal::new(ratatui::backend::TestBackend::new(
+                if resize { 180 } else { 200 },
+                40,
+            ))
+            .unwrap();
+            terminal
+                .draw(|frame| {
+                    app.home.render(
+                        frame,
+                        frame.area(),
+                        if resize { &theme } else { &changed_theme },
+                        None,
+                    );
+                })
+                .unwrap();
+            assert!(app.home.preview_selection.is_none());
+            assert!(!app.home.preview_copy_pending);
+            assert!(app.home.take_preview_copy_text().is_none());
+            assert!(app.home.retained_reader_focused());
+            assert_eq!(app.home.retained_scroll_offset, 7);
+            terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
+            terminal
+                .draw(|frame| {
+                    app.home.render(frame, frame.area(), &theme, None);
+                })
+                .unwrap();
+            assert!(app.home.handle_drag_start(x, y));
+            assert!(app.home.handle_drag_move(x + 8, y));
+            app.home.handle_drag_end();
+            terminal
+                .draw(|frame| {
+                    app.home.render(frame, frame.area(), &theme, None);
+                })
+                .unwrap();
+            assert!(app
+                .home
+                .preview_copy_text
+                .as_ref()
+                .is_some_and(|text| text.contains("OLD")));
+        }
+        state
+            .acp_event_store
+            .record(
+                &id,
+                2,
+                &AcpEvent::AgentMessageChunk {
+                    text: "NEW-RETAINED".into(),
+                    message_id: Some("next".into()),
+                },
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                ticker.tick().await;
+                app.reconcile_structured_preview();
+                terminal
+                    .draw(|frame| {
+                        app.home.render(frame, frame.area(), &theme, None);
+                    })
+                    .unwrap();
+                if app
+                    .home
+                    .retained_preview
+                    .as_ref()
+                    .unwrap()
+                    .rendered_text(app.home.preview_text_view.pane.width)
+                    .is_some_and(|text| text.to_string().contains("NEW-RETAINED"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(app.home.preview_selection.is_none());
+        assert!(!app.home.preview_copy_pending);
+        assert!(app.home.take_preview_copy_text().is_none());
+        assert!(app.home.retained_reader_focused());
+        assert_eq!(app.home.retained_scroll_offset, 7);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A failed replacement must not consume the previous view's draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn drain_paste_forwards_to_the_mounted_view_and_keeps_other_targets() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            crate::tmux::AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .expect("app");
+        app.home.pending_paste_for_structured_view.insert(
+            "s-1".into(),
+            PendingStructuredInput::from_parts(Vec::new(), "buffered draft".into()),
+        );
+        app.home.pending_paste_for_structured_view.insert(
+            "s-2".into(),
+            PendingStructuredInput::from_parts(Vec::new(), "other target".into()),
+        );
+        app.home.structured_preview =
+            Some(crate::tui::structured_view::embedded::EmbeddedView::for_test("s-1"));
+
+        // A failed attempt to mount s-2 can leave s-1 mounted.
+        app.drain_pending_paste_for_structured_view("s-2").await;
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .composer_text(),
+            ""
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get("s-1")
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("buffered draft"),
+        );
+
+        app.drain_pending_paste_for_structured_view("s-1").await;
+        app.drain_pending_paste_for_structured_view("s-1").await;
+
+        let preview = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(
+            preview.composer_text(),
+            "buffered draft",
+            "the captured buffer must land in the mounted composer"
+        );
+        assert!(
+            !app.home
+                .pending_paste_for_structured_view
+                .contains_key("s-1"),
+            "a forwarded buffer must be consumed"
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get("s-2")
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("other target"),
+            "another target's unsent draft must survive the drain"
+        );
     }
 
     #[test]
-    fn image_banner_stays_hidden_while_its_own_pull_runs() {
-        // #2072: once the user accepts the pull, the banner must stay down for
-        // the whole `docker pull`. Even after the "pulling…" toast clears
-        // (has_status = false) the in-flight pull keeps the banner hidden, so it
-        // can't redraw under the pull and re-arm `u` into "pull already in
-        // progress".
-        assert!(!should_show_image_banner(true, false, false, true));
-        assert!(!should_show_image_banner(true, false, true, true));
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn ignore_signals_guard_installs_sig_ign_and_restores_prior_disposition() {
+        use nix::sys::signal::{SigHandler, Signal};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let _interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+
+        let baseline_sigint = current_disposition(Signal::SIGINT);
+        let baseline_sigquit = current_disposition(Signal::SIGQUIT);
+
+        let guard = IgnoreSignalsGuard::new();
+        assert!(
+            same_disposition(current_disposition(Signal::SIGINT), SigHandler::SigIgn),
+            "SIGINT should be ignored while the guard is alive"
+        );
+        assert!(
+            same_disposition(current_disposition(Signal::SIGQUIT), SigHandler::SigIgn),
+            "SIGQUIT should be ignored while the guard is alive"
+        );
+
+        drop(guard);
+
+        assert!(
+            same_disposition(current_disposition(Signal::SIGINT), baseline_sigint),
+            "SIGINT disposition should be restored after the guard drops"
+        );
+        assert!(
+            same_disposition(current_disposition(Signal::SIGQUIT), baseline_sigquit),
+            "SIGQUIT disposition should be restored after the guard drops"
+        );
+    }
+
+    #[test]
+    fn theme_apply_needed_compares_name_and_palette_mode() {
+        assert!(
+            !theme_apply_needed(("empire", false), ("empire", false)),
+            "identical name + mode is a no-op (no redraw, no clear)"
+        );
+        assert!(
+            theme_apply_needed(("empire", false), ("zinc", false)),
+            "a different name must re-apply"
+        );
+        assert!(
+            theme_apply_needed(("empire", false), ("empire", true)),
+            "a different palette mode must re-apply even with the same name"
+        );
+    }
+
+    #[test]
+    fn skip_predraw_cursor_hide_only_in_live_send_without_overlay() {
+        assert!(
+            skip_predraw_cursor_hide(true, false),
+            "live-send with no overlay must skip the pre-draw Hide (the fix)"
+        );
+        assert!(
+            !skip_predraw_cursor_hide(true, true),
+            "live-send with an overlay open must keep the Hide for IME protection"
+        );
+        assert!(
+            !skip_predraw_cursor_hide(false, false),
+            "outside live-send the Hide must stay unchanged"
+        );
+        assert!(
+            !skip_predraw_cursor_hide(false, true),
+            "outside live-send with an overlay the Hide must stay unchanged"
+        );
     }
 
     #[test]
     fn ctrl_q_never_quits() {
-        // The whole point of #1569: Ctrl+Q is a live-mode-exit habit and
-        // must not close aoe from the home view, regardless of the other
-        // flags.
         for creation_pending in [false, true] {
             for confirm in [false, true] {
                 assert_eq!(
@@ -2975,8 +6118,6 @@ mod tests {
 
     #[test]
     fn creation_pending_confirms_before_anything_else() {
-        // Creation-in-progress takes precedence over the quit confirm so
-        // the user is warned the hook will be cancelled.
         assert_eq!(
             quit_intent(KeyModifiers::NONE, true, true),
             QuitIntent::ConfirmDuringCreation,
@@ -2991,17 +6132,17 @@ mod tests {
     fn heartbeat_wins_when_both_disk_paths_are_ready() {
         assert_eq!(
             decide_disk_refresh(true, true, true),
-            DiskRefreshDecision::Heartbeat,
+            DiskRefreshDecision::FullHeartbeat,
             "when live-idle and both heartbeat and watcher are ready, the full reload wins"
         );
         assert_eq!(
             decide_disk_refresh(true, true, false),
-            DiskRefreshDecision::Heartbeat,
+            DiskRefreshDecision::FullHeartbeat,
             "heartbeat fires even without a watcher kick"
         );
         assert_eq!(
             decide_disk_refresh(true, false, true),
-            DiskRefreshDecision::Watcher,
+            DiskRefreshDecision::StorageOnly,
             "watcher kick alone fires the storage-only path"
         );
         assert_eq!(
@@ -3012,38 +6153,51 @@ mod tests {
     }
 
     #[test]
-    fn live_send_blocks_every_decision_branch() {
-        // The pure helper must return None for every (heartbeat_due,
-        // dirty) combination when live-send is on. Latch preservation is
-        // the caller's responsibility (see
-        // `caller_gating_preserves_dirty_latch_during_live_send`).
+    fn live_send_uses_storage_only_for_watcher_and_heartbeat() {
+        assert_eq!(
+            decide_disk_refresh(false, false, false),
+            DiskRefreshDecision::None,
+            "live-send with no refresh input must remain idle"
+        );
+        assert_eq!(
+            decide_disk_refresh(false, true, false),
+            DiskRefreshDecision::StorageOnly,
+            "live-send must use a storage-only heartbeat fallback"
+        );
         for &heartbeat in &[false, true] {
-            for &dirty in &[false, true] {
-                assert_eq!(
-                    decide_disk_refresh(false, heartbeat, dirty),
-                    DiskRefreshDecision::None,
-                    "live_send must block refresh (heartbeat={heartbeat}, dirty={dirty})"
-                );
-            }
+            assert_eq!(
+                decide_disk_refresh(false, heartbeat, true),
+                DiskRefreshDecision::StorageOnly,
+                "live-send must allow the storage-only watcher path (heartbeat={heartbeat})"
+            );
         }
     }
 
     #[test]
-    fn caller_gating_preserves_dirty_latch_during_live_send() {
-        // Mirrors the gating logic in the tick loop: only consume the
-        // latch when live_idle is true. A watcher kick that arrived
-        // during live-send must remain observable on the next eligible
-        // tick.
+    fn full_heartbeat_deferred_during_live_send_runs_on_exit() {
+        let live_plan = plan_disk_refresh(false, true, false, false);
+        assert_eq!(live_plan.decision, DiskRefreshDecision::StorageOnly);
+        assert!(live_plan.full_heartbeat_deferred);
+
+        let idle_plan = plan_disk_refresh(true, false, false, live_plan.full_heartbeat_deferred);
+        assert_eq!(idle_plan.decision, DiskRefreshDecision::FullHeartbeat);
+        assert!(!idle_plan.full_heartbeat_deferred);
+    }
+
+    #[test]
+    fn caller_consumes_dirty_latch_during_live_send() {
         let dirty_atomic = std::sync::atomic::AtomicBool::new(true);
-        let live_idle = false;
-        let _dirty = if live_idle {
-            dirty_atomic.swap(false, std::sync::atomic::Ordering::Acquire)
-        } else {
-            false
-        };
+        let dirty = dirty_atomic.swap(false, std::sync::atomic::Ordering::Acquire);
+
+        assert!(dirty, "live-send must consume the watcher kick");
         assert!(
-            dirty_atomic.load(std::sync::atomic::Ordering::Acquire),
-            "live_send tick must NOT consume the dirty latch; it must persist for the next tick"
+            !dirty_atomic.load(std::sync::atomic::Ordering::Acquire),
+            "a consumed watcher kick must not remain latched"
+        );
+        assert_eq!(
+            decide_disk_refresh(false, true, dirty),
+            DiskRefreshDecision::StorageOnly,
+            "the consumed kick must choose storage-only refresh while the full heartbeat remains deferred"
         );
     }
 
@@ -3066,14 +6220,11 @@ mod tests {
         let disk_dirty = std::sync::atomic::AtomicBool::new(true);
 
         let config_kick = take_config_refresh_kick(true, &config_dirty);
-        // Mirrors the tick-loop gating: live_idle is true here, so the
-        // caller swaps the latch and passes the consumed value to the
-        // pure helper.
         let dirty = disk_dirty.swap(false, std::sync::atomic::Ordering::Acquire);
         let disk_decision = decide_disk_refresh(true, true, dirty);
 
         assert!(config_kick, "config refresh must be scheduled first");
-        assert_eq!(disk_decision, DiskRefreshDecision::Heartbeat);
+        assert_eq!(disk_decision, DiskRefreshDecision::FullHeartbeat);
         assert!(!config_dirty.load(std::sync::atomic::Ordering::Acquire));
         assert!(!disk_dirty.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -3106,7 +6257,6 @@ mod tests {
 
     #[test]
     fn test_poll_update_check_returns_true_when_update_available() {
-        // Create a oneshot channel and send an update notification
         let (tx, rx) = tokio::sync::oneshot::channel();
         let update_info = UpdateInfo {
             available: true,
@@ -3115,7 +6265,6 @@ mod tests {
         };
         tx.send(Ok(update_info)).unwrap();
 
-        // poll_update_receiver should return true when an update is available
         let (info, rx_out, received) = poll_update_receiver(Some(rx), None);
         assert!(received);
         assert!(info.is_some());
@@ -3133,7 +6282,6 @@ mod tests {
         };
         tx.send(Ok(update_info)).unwrap();
 
-        // poll_update_receiver should return false when no update available
         let (info, rx_out, received) = poll_update_receiver(Some(rx), None);
         assert!(!received);
         assert!(info.is_none());
@@ -3144,19 +6292,14 @@ mod tests {
     fn test_poll_update_check_returns_false_when_channel_empty() {
         let (_tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<UpdateInfo>>();
 
-        // poll_update_receiver should return false when channel is empty
         let (info, rx_out, received) = poll_update_receiver(Some(rx), None);
         assert!(!received);
         assert!(info.is_none());
-        // Receiver should be put back for next poll
         assert!(rx_out.is_some());
     }
 
     #[test]
     fn periodic_recheck_fires_after_interval_elapses() {
-        // The dominant bug (#1471): the original code spawned the update check
-        // only once at startup. After the configured interval has passed in a
-        // long-running TUI, the loop must spawn a fresh check.
         let interval = Duration::from_secs(24 * 3600);
         assert!(should_spawn_periodic_update_check(
             Some(interval + Duration::from_secs(1)),
@@ -3179,9 +6322,6 @@ mod tests {
 
     #[test]
     fn periodic_recheck_skips_when_in_flight() {
-        // Don't queue a second check while one is already running; the existing
-        // one will deliver its result on the oneshot channel and the next tick
-        // after that can fire normally.
         let interval = Duration::from_secs(24 * 3600);
         assert!(!should_spawn_periodic_update_check(
             Some(interval + Duration::from_secs(1)),
@@ -3193,8 +6333,6 @@ mod tests {
 
     #[test]
     fn periodic_recheck_skips_when_mode_disabled() {
-        // update_check_mode = "off" should suppress both startup and periodic
-        // checks. Mirror the gate at startup.
         let interval = Duration::from_secs(24 * 3600);
         assert!(!should_spawn_periodic_update_check(
             Some(interval + Duration::from_secs(1)),
@@ -3206,9 +6344,6 @@ mod tests {
 
     #[test]
     fn periodic_recheck_fires_immediately_when_never_checked_and_mode_enabled() {
-        // User started with mode=off, toggled to notify/auto mid-session. The
-        // first guard tick after toggle should fire without waiting another
-        // full `check_interval_hours` from process launch.
         let interval = Duration::from_secs(24 * 3600);
         assert!(should_spawn_periodic_update_check(
             None, interval, false, true,
@@ -3217,8 +6352,6 @@ mod tests {
 
     #[test]
     fn periodic_recheck_skips_when_never_checked_but_mode_disabled() {
-        // Symmetric: a None elapsed does not override the mode gate. Mode=off
-        // still wins.
         let interval = Duration::from_secs(24 * 3600);
         assert!(!should_spawn_periodic_update_check(
             None, interval, false, false,
@@ -3226,36 +6359,7 @@ mod tests {
     }
 
     #[test]
-    fn periodic_recheck_interval_honors_user_setting() {
-        assert_eq!(
-            periodic_recheck_interval(24),
-            Duration::from_secs(24 * 3600)
-        );
-        assert_eq!(
-            periodic_recheck_interval(168),
-            Duration::from_secs(168 * 3600)
-        );
-    }
-
-    #[test]
-    fn periodic_recheck_interval_floors_zero_to_minimum() {
-        // The settings TUI rejects 0, but a hand-edited config could land
-        // here. Without the floor, a 0-hour interval combined with the 0-hour
-        // cache TTL would hit GitHub on every throttle-gap tick (~60s).
-        assert_eq!(periodic_recheck_interval(0), MIN_PERIODIC_RECHECK_INTERVAL);
-    }
-
-    #[test]
-    fn periodic_recheck_interval_does_not_overflow() {
-        // `saturating_mul` keeps `u64::MAX` hours from wrapping. The result
-        // is "effectively never re-check" rather than a panic.
-        let _ = periodic_recheck_interval(u64::MAX);
-    }
-
-    #[test]
     fn periodic_recheck_fires_at_interval_boundary() {
-        // `>=`, not `>`. A user with `check_interval_hours = 1` should get the
-        // tick at the 1-hour mark, not 1h + epsilon.
         let interval = Duration::from_secs(3600);
         assert!(should_spawn_periodic_update_check(
             Some(interval),
@@ -3267,14 +6371,12 @@ mod tests {
 
     #[test]
     fn test_poll_update_check_preserves_existing_info() {
-        // If we already have update info and the channel is closed, preserve the existing info
         let existing_info = UpdateInfo {
             available: true,
             current_version: "0.4.0".to_string(),
             latest_version: "0.5.0".to_string(),
         };
 
-        // No receiver, just existing info
         let (info, rx_out, received) = poll_update_receiver(None, Some(existing_info));
         assert!(!received); // No new update received
         assert!(info.is_some()); // But existing info is preserved
@@ -3308,7 +6410,6 @@ mod tests {
 
     #[test]
     fn burst_candidate_rejects_modified_chords_and_nav_keys() {
-        // Ctrl/Alt chords are intentional shortcuts, never paste burst chars.
         assert!(!App::is_burst_candidate(&key(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
@@ -3317,7 +6418,6 @@ mod tests {
             KeyCode::Char('b'),
             KeyModifiers::ALT
         )));
-        // Navigation/control keys are not burst candidates.
         assert!(!App::is_burst_candidate(&key(
             KeyCode::Esc,
             KeyModifiers::NONE
@@ -3337,9 +6437,62 @@ mod tests {
     }
 
     #[test]
+    fn auto_repeat_burst_rejects_held_navigation_but_not_pasted_text() {
+        let cases = [
+            (
+                vec![
+                    key(KeyCode::Char('j'), KeyModifiers::NONE),
+                    key(KeyCode::Char('j'), KeyModifiers::NONE),
+                    key(KeyCode::Char('j'), KeyModifiers::NONE),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    key(KeyCode::Char('k'), KeyModifiers::NONE),
+                    key(KeyCode::Char('k'), KeyModifiers::NONE),
+                    key(KeyCode::Char('k'), KeyModifiers::NONE),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    KeyEvent::new_with_kind(
+                        KeyCode::Char('j'),
+                        KeyModifiers::NONE,
+                        KeyEventKind::Press,
+                    ),
+                    KeyEvent::new_with_kind(
+                        KeyCode::Char('j'),
+                        KeyModifiers::NONE,
+                        KeyEventKind::Repeat,
+                    ),
+                    KeyEvent::new_with_kind(
+                        KeyCode::Char('j'),
+                        KeyModifiers::NONE,
+                        KeyEventKind::Repeat,
+                    ),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    key(KeyCode::Char('p'), KeyModifiers::NONE),
+                    key(KeyCode::Char('a'), KeyModifiers::NONE),
+                    key(KeyCode::Char('s'), KeyModifiers::NONE),
+                    key(KeyCode::Char('t'), KeyModifiers::NONE),
+                    key(KeyCode::Char('e'), KeyModifiers::NONE),
+                ],
+                false,
+            ),
+        ];
+        for (keys, expected) in cases {
+            assert_eq!(App::is_auto_repeat_burst(&keys), expected, "{keys:?}");
+        }
+    }
+
+    #[test]
     fn burst_char_for_matches_is_burst_candidate_domain() {
-        // Contract: any key that passes is_burst_candidate must also yield
-        // Some from burst_char_for, otherwise the event-loop's expect() panics.
         let candidates = [
             key(KeyCode::Char('a'), KeyModifiers::NONE),
             key(KeyCode::Char(' '), KeyModifiers::NONE),
@@ -3364,11 +6517,6 @@ mod tests {
 
     #[test]
     fn split_trailing_enter_peels_terminating_enter() {
-        // Regression: typing "hi<Enter>" with <5ms key gaps used to land
-        // as a single burst whose string `"hi\n"` was forwarded to
-        // handle_paste, so the textarea inserted `\n` as data and the
-        // dialog's Submit branch never fired. Peel the trailing Enter
-        // so handle_paste sees `"hi"` and we replay Enter for Submit.
         let burst_keys = vec![
             key(KeyCode::Char('h'), KeyModifiers::NONE),
             key(KeyCode::Char('i'), KeyModifiers::NONE),
@@ -3382,9 +6530,6 @@ mod tests {
 
     #[test]
     fn split_trailing_enter_preserves_embedded_newlines() {
-        // Voice/dictation pastes with sentence breaks land embedded
-        // Enters in the burst. Those are data, not intent-to-submit.
-        // Only the trailing Enter is peeled.
         let burst_keys = vec![
             key(KeyCode::Char('a'), KeyModifiers::NONE),
             key(KeyCode::Enter, KeyModifiers::NONE),
@@ -3398,8 +6543,6 @@ mod tests {
 
     #[test]
     fn split_trailing_enter_keeps_mid_burst_enter_when_burst_ends_on_char() {
-        // Burst ends on a printable char, so there is no trailing Enter to peel.
-        // The embedded Enter stays in the paste text.
         let burst_keys = vec![
             key(KeyCode::Char('h'), KeyModifiers::NONE),
             key(KeyCode::Char('i'), KeyModifiers::NONE),
@@ -3429,9 +6572,6 @@ mod tests {
 
     #[test]
     fn split_trailing_enter_single_enter_yields_empty_paste() {
-        // Pathological: burst is just an Enter. paste_text is empty;
-        // caller skips handle_paste and only replays the Enter so
-        // Submit fires on whatever is in the textarea.
         let burst_keys = vec![key(KeyCode::Enter, KeyModifiers::NONE)];
         let (paste, enter) = App::split_trailing_enter("\n", &burst_keys);
         assert_eq!(paste, "");
@@ -3440,9 +6580,6 @@ mod tests {
 
     #[test]
     fn split_trailing_enter_consecutive_trailing_enters_only_peels_last() {
-        // Two trailing Enters: keep the first as data (the user's
-        // intentional blank-line break) and peel only the last for
-        // Submit.
         let burst_keys = vec![
             key(KeyCode::Char('h'), KeyModifiers::NONE),
             key(KeyCode::Char('i'), KeyModifiers::NONE),
@@ -3452,5 +6589,892 @@ mod tests {
         let (paste, enter) = App::split_trailing_enter("hi\n\n", &burst_keys);
         assert_eq!(paste, "hi\n");
         assert!(enter.is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_reloads_wait_for_a_daemon_restart_without_losing_their_trigger() {
+        use std::sync::atomic::Ordering;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let (_done, result) = tokio::sync::oneshot::channel();
+        let (_stage_sender, stage) = tokio::sync::watch::channel(String::new());
+        app.daemon_restart = Some(DaemonRestart { result, stage });
+        app.home.disk_watch.dirty.store(true, Ordering::Release);
+
+        for (heartbeat_due, deferred) in [(false, false), (true, false), (true, true)] {
+            let plan = app.plan_tick_disk_refresh(true, heartbeat_due, deferred);
+            assert_eq!(plan.decision, DiskRefreshDecision::None);
+            assert_eq!(plan.full_heartbeat_deferred, deferred);
+            assert!(app.home.disk_watch.dirty.load(Ordering::Acquire));
+        }
+
+        app.daemon_restart = None;
+        let plan = app.plan_tick_disk_refresh(true, false, false);
+        assert_eq!(plan.decision, DiskRefreshDecision::StorageOnly);
+        assert!(!app.home.disk_watch.dirty.load(Ordering::Acquire));
+        assert_eq!(
+            app.plan_tick_disk_refresh(true, true, false).decision,
+            DiskRefreshDecision::FullHeartbeat
+        );
+    }
+
+    /// #5766: the Serve key that opened Connections opens the Web dashboard from any row, in
+    /// either mode, but a held key stays in Connections. On the offline and outdated takeovers,
+    /// where only r and q act, it does nothing. Hold timing is `ConnectionsView`'s own test;
+    /// this one checks the hub is opened at the opening press's time.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_serve_key_in_connections_opens_the_web_dashboard_except_on_a_takeover() {
+        use crate::tui::dialogs::{ConnectionsView, DaemonAttention as A, DialogResult, WebState};
+        use crate::tui::session_feed::SidebarSource;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        for (strict, key) in [
+            (
+                false,
+                KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            ),
+            (
+                true,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            ),
+        ] {
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            app.home.strict_hotkeys = strict;
+            // A held key opens Connections, then never reaches the Serve screen, whose restart
+            // and reset use the same key. Times come from `before`, not the wall clock, so a
+            // stalled test can't make the hold look like a separate press.
+            let before = std::time::Instant::now();
+            app.home.handle_key(key, None);
+            let hub = app
+                .home
+                .connections_view
+                .as_mut()
+                .expect("the key opens Connections");
+            let later = |ms| before + std::time::Duration::from_millis(ms);
+            assert!(
+                matches!(
+                    hub.handle_key(key, strict, later(150)),
+                    DialogResult::Continue
+                ),
+                "strict={strict}: a repeat just after the opening press stays"
+            );
+            let repeat = KeyEvent::new_with_kind(key.code, key.modifiers, KeyEventKind::Repeat);
+            for _ in 0..30 {
+                app.home.handle_key(repeat, None);
+            }
+            assert!(app.home.connections_view.is_some(), "strict={strict}: held");
+            assert!(app.home.serve_view.is_none(), "strict={strict}: held");
+            // The Daemon row comes first and is selected, so Enter would do nothing here.
+            app.home.connections_view =
+                Some(ConnectionsView::new(Some(A::ReadOnly), WebState::Off));
+            app.home.handle_key(key, None);
+            assert!(app.home.connections_view.is_none(), "strict={strict}");
+            assert!(
+                app.home.serve_view.is_some(),
+                "strict={strict}: opens the Web dashboard"
+            );
+
+            for attention in [
+                A::Offline,
+                A::Outdated(crate::daemon::DaemonIncarnation::sample("old")),
+            ] {
+                let case = format!("strict={strict} {attention:?}");
+                app.home.serve_view = None;
+                app.home.sidebar_source = SidebarSource::Disconnected;
+                app.home.offline_attention = attention;
+                assert!(!app.handle_runtime_gate_key(key), "{case}");
+                assert!(app.home.serve_view.is_none(), "{case}");
+                assert!(app.home.connections_view.is_none(), "{case}");
+                assert!(app.daemon_restart.is_none(), "{case}");
+                assert_eq!(
+                    app.home.sidebar_source,
+                    SidebarSource::Disconnected,
+                    "{case}"
+                );
+                assert!(
+                    matches!(
+                        ConnectionsView::offline(attention, None, false).handle_key(
+                            key,
+                            strict,
+                            std::time::Instant::now()
+                        ),
+                        DialogResult::Continue
+                    ),
+                    "{case}: the takeover view ignores it"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn r_restarts_only_a_restartable_daemon_and_reports_the_outcome() {
+        use crate::migrations::progress::Event;
+        use crate::tui::dialogs::{test_render, DaemonAttention as A};
+        use crate::tui::session_feed::{SessionFeed, SessionFeedResult, SidebarSource};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let r = KeyEvent::from(KeyCode::Char('r'));
+        let q = KeyEvent::from(KeyCode::Char('q'));
+        let takeover = |app: &mut App| {
+            test_render::text(&test_render::draw(110, 40, |frame, theme| {
+                app.home.render(frame, frame.area(), theme, None)
+            }))
+        };
+        let mismatched = |app: &mut App, attention| {
+            app.home
+                .session_feed
+                .publish_for_test(SessionFeedResult::Mismatched {
+                    attention,
+                    summary: "Daemon protocol 3, this aoe 4".into(),
+                });
+            app.home.apply_session_feed();
+        };
+        // Drops the reconnect before it can run, so no test autostarts a Daemon.
+        let reconnecting = |app: &mut App| {
+            assert_eq!(app.home.sidebar_source, SidebarSource::Connecting);
+            app.home.session_feed = SessionFeed::new();
+        };
+
+        let outdated = A::Outdated(crate::daemon::DaemonIncarnation::sample("old"));
+        // A feed mismatch reaches the takeover, and r runs the real restart path. This isolated
+        // home has no Daemon, so the one classified is gone and r reconnects instead of failing.
+        mismatched(&mut app, outdated);
+        let screen = takeover(&mut app);
+        assert!(screen.contains("[ r Restart Daemon ]"), "{screen}");
+        assert!(!screen.contains("Not responding"), "{screen}");
+        assert!(!app.handle_runtime_gate_key(r));
+        assert!(app.daemon_restart.is_some());
+        assert_eq!(app.home.offline_attention, A::Restarting);
+        assert!(takeover(&mut app).contains("Starting restart"));
+        // While it runs, neither r nor q interrupts it.
+        assert!(!app.handle_runtime_gate_key(r));
+        assert!(!app.handle_runtime_gate_key(q));
+        assert!(app.daemon_restart.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while app.daemon_restart.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart never settled"
+            );
+            app.poll_daemon_restart();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reconnecting(&mut app);
+
+        // A failed restart shows why, and offers a re-check.
+        let (done, result) = tokio::sync::oneshot::channel();
+        let (_stage_sender, stage) = tokio::sync::watch::channel(String::new());
+        app.home.set_offline_attention(A::Restarting, None);
+        app.daemon_restart = Some(DaemonRestart { result, stage });
+        assert!(done.send(Err("bind failed".to_owned())).is_ok());
+        assert!(app.poll_daemon_restart());
+        assert_eq!(app.home.offline_attention, A::RestartFailed);
+        let screen = takeover(&mut app);
+        assert!(screen.contains("bind failed"), "{screen}");
+        assert!(screen.contains("[ r Reconnect ]"), "{screen}");
+        // A failed restart may have stopped the Daemon, so r re-checks rather than restarts.
+        assert!(!app.handle_runtime_gate_key(r));
+        assert!(app.daemon_restart.is_none());
+        reconnecting(&mut app);
+
+        // Progress is shown as it arrives; success reconnects without another key.
+        let (stage_sender, stage) = tokio::sync::watch::channel(String::new());
+        let (done, result) = tokio::sync::oneshot::channel();
+        app.home.set_offline_attention(A::Restarting, None);
+        app.daemon_restart = Some(DaemonRestart { result, stage });
+        stage_sender.send_replace(
+            restart_stage_line(Event::Started {
+                version: 33,
+                name: "isolate",
+                position: 1,
+                total: 2,
+            })
+            .unwrap(),
+        );
+        assert!(app.poll_daemon_restart());
+        assert!(takeover(&mut app).contains("Migrating data (1/2): isolate"));
+        assert!(!app.poll_daemon_restart(), "no new stage, no redraw");
+        assert!(done.send(Ok(())).is_ok());
+        assert!(app.poll_daemon_restart());
+        assert!(app.daemon_restart.is_none());
+        reconnecting(&mut app);
+
+        // Anything this aoe may not restart gets a re-check, never a restart.
+        for attention in [A::OutdatedCommand, A::OutdatedManual, A::DaemonNewer] {
+            mismatched(&mut app, attention);
+            assert!(!app.handle_runtime_gate_key(r));
+            assert!(app.daemon_restart.is_none(), "{attention:?}");
+            reconnecting(&mut app);
+        }
+
+        // A later connectivity failure replaces the mismatch instead of inheriting its action.
+        mismatched(&mut app, outdated);
+        app.home
+            .session_feed
+            .publish_for_test(SessionFeedResult::Unavailable("connection refused".into()));
+        app.home.apply_session_feed();
+        assert_eq!(app.home.offline_attention, A::Offline);
+        assert!(takeover(&mut app).contains("[ r Reconnect ]"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn r_in_connections_restarts_a_connected_daemon_on_another_version() {
+        use crate::tui::dialogs::{DaemonAttention as A, SkewRemedy};
+        use crate::tui::session_feed::{SidebarSource, VersionMismatch};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let daemon = crate::daemon::DaemonIncarnation::sample("old");
+        app.home
+            .session_feed
+            .set_version_mismatch_for_test(Some(VersionMismatch {
+                attention: A::VersionSkew(SkewRemedy::Restart(daemon)),
+                detail: "v1.0.0, AoE is v1.0.1".into(),
+            }));
+        app.home.set_sidebar_source(SidebarSource::Daemon, None);
+        assert_eq!(
+            app.home.daemon_attention(),
+            Some(A::VersionSkew(SkewRemedy::Restart(daemon)))
+        );
+        app.home
+            .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), None);
+        assert!(app.home.connections_view.is_some());
+        let action = app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Char('r')), None);
+        assert_eq!(action, Some(Action::RestartDaemon(daemon)));
+        assert!(app.home.connections_view.is_none());
+
+        // A snapshot buffered before the restart must not bring the Daemon state back.
+        app.home.session_feed.publish_for_test(
+            crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", "test", 1),
+            )),
+        );
+        app.restart_connected_daemon(daemon);
+        app.home.apply_session_feed();
+        assert!(app.daemon_restart.is_some());
+        assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
+        assert_eq!(app.home.offline_attention, A::Restarting);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while app.daemon_restart.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart never settled"
+            );
+            app.poll_daemon_restart();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.home.session_feed = crate::tui::session_feed::SessionFeed::new();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_hidden_with_esc_stays_visible_and_its_failure_is_shown_once() {
+        use crate::tui::dialogs::{test_render, DashboardLaunch};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        use crate::tui::session_feed::SidebarSource;
+        let enter = KeyEvent::from(KeyCode::Enter);
+        // The whole home screen as the user sees it, including a takeover.
+        let home = |app: &mut App| {
+            test_render::text(&test_render::draw(110, 40, |frame, theme| {
+                app.home.render(frame, frame.area(), theme, None)
+            }))
+        };
+        let screen = |app: &App| {
+            let view = app.home.serve_view.as_ref().expect("serve view open");
+            test_render::text(&test_render::draw(110, 40, |frame, theme| {
+                view.render(frame, frame.area(), theme)
+            }))
+        };
+        // 30s or a little more on a loaded run.
+        let elapsed = regex::Regex::new(r"Elapsed: 3\d+s").unwrap();
+        // Whether a view is open when the launch fails.
+        for view_open in [false, true] {
+            let started = std::time::Instant::now() - Duration::from_secs(30);
+            app.home.dashboard_launch = Some(DashboardLaunch::tunnel_for_test(started));
+            let (settle, launch) = tokio::sync::oneshot::channel();
+            app.dashboard_launch = Some(launch);
+            // As start_dashboard_launch leaves it: off the Daemon, behind the runtime gate.
+            app.home.set_sidebar_source(SidebarSource::Connecting, None);
+            assert!(home(&mut app).contains("Enter: back to the Web dashboard start"));
+
+            // Reopened mid-launch through the gate, it counts from the launch and leaves the bound
+            // to the App.
+            assert!(!app.handle_runtime_gate_key(enter));
+            app.home
+                .serve_view
+                .as_mut()
+                .expect("owned launch view")
+                .tick();
+            assert!(elapsed.is_match(&screen(&app)), "{}", screen(&app));
+            if !view_open {
+                app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+                assert!(app.home.serve_view.is_none());
+            }
+
+            let log = crate::cli::serve::stdio_redirect_path().unwrap();
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "[AOE_START_MARKER]\nbind failed on port 8081\n").unwrap();
+            let reason = "Dashboard start failed. Check `aoe logs`.";
+            assert!(settle
+                .send(Err(crate::tui::dialogs::ServeLaunchFailure::capture(
+                    reason.into()
+                )))
+                .is_ok());
+            assert!(app.poll_dashboard_launch());
+            if !view_open {
+                // Later Daemon activity mustn't stand in for this failure's log lines.
+                std::fs::write(&log, "[AOE_START_MARKER]\nlater daemon activity\n").unwrap();
+                // A dashboard that came up some other way outranks the stored failure.
+                use crate::tui::dialogs::WebState;
+                assert_eq!(app.home.connections_web_state(None), WebState::Failed);
+                app.home.serve_running = true;
+                assert_ne!(app.home.connections_web_state(None), WebState::Failed);
+                app.home.serve_running = false;
+                // The offline takeover says it didn't start, and Enter, through the gate, shows why.
+                assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
+                let takeover = home(&mut app);
+                assert!(
+                    takeover.contains("Didn't start \u{00B7} Enter shows why"),
+                    "{takeover}"
+                );
+                assert!(!app.handle_runtime_gate_key(enter));
+            }
+            let shown = screen(&app);
+            assert!(
+                shown.contains("Dashboard start failed."),
+                "{view_open}: {shown}"
+            );
+            assert!(
+                shown.contains("bind failed on port 8081")
+                    && !shown.contains("later daemon activity"),
+                "{view_open}: {shown}"
+            );
+            app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+            assert!(app.home.dashboard_launch.is_none(), "shown once");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dashboard_stop_waits_for_owned_launch_settlement_without_reconnect() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.home.pending_paste = Some("retained stop draft".into());
+        let transaction = crate::daemon::lifecycle::Transaction::acquire()
+            .await
+            .unwrap();
+        let (settle_launch, owned_launch) = tokio::sync::oneshot::channel();
+        app.dashboard_launch = Some(owned_launch);
+        app.home.dashboard_launch = Some(crate::tui::dialogs::DashboardLaunch::tunnel_for_test(
+            std::time::Instant::now(),
+        ));
+        app.home.open_serve();
+        assert_eq!(
+            app.home
+                .handle_key(KeyEvent::from(KeyCode::Char('S')), None),
+            Some(Action::StopDashboard),
+        );
+        app.request_dashboard_stop();
+        assert!(app.dashboard_stop_request.is_some());
+        assert!(
+            app.dashboard_stop.is_none(),
+            "Stop cannot acquire lifecycle while owned launch remains unsettled"
+        );
+        assert!(!app.poll_dashboard_launch());
+        assert_eq!(
+            app.home.pending_paste.as_deref(),
+            Some("retained stop draft")
+        );
+        assert!(app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Esc), None)
+            .is_none());
+        assert!(
+            app.home.serve_view.is_none(),
+            "input remains usable during deferred Stop"
+        );
+        // Reopen under free lifecycle exclusion while the launch remains unsettled.
+        drop(transaction);
+        app.home.serve_view = Some(crate::tui::dialogs::ServeView::settled(
+            &mut app.home.serve_jobs,
+        ));
+        let transaction = crate::daemon::lifecycle::Transaction::acquire()
+            .await
+            .unwrap();
+        assert!(app.dashboard_stop.is_none());
+        assert!(app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Enter), None)
+            .is_none());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.home.pending_dashboard_launch.is_none() {
+            app.home.tick_dialog();
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "launch preparation did not finish"
+            );
+            tokio::task::yield_now().await;
+        }
+        app.start_dashboard_launch();
+        assert!(
+            app.dashboard_launch.is_some(),
+            "only the original owned launch remains"
+        );
+        assert!(app.dashboard_stop.is_none());
+        assert!(
+            app.home.pending_dashboard_launch.is_none(),
+            "a start attempted during Stop is refused, not replayed later"
+        );
+        assert!(app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Esc), None)
+            .is_none());
+        drop(transaction);
+        assert!(settle_launch
+            .send(Err(crate::tui::dialogs::ServeLaunchFailure::capture(
+                "controlled failed startup".into()
+            )))
+            .is_ok());
+        assert!(app.poll_dashboard_launch());
+        assert!(
+            app.dashboard_stop.is_none(),
+            "missing receipt refuses without another stop"
+        );
+        assert!(app.dashboard_stop_request.is_none());
+        assert!(!app.home.session_feed.mutations_available());
+        assert_eq!(
+            app.home.pending_paste.as_deref(),
+            Some("retained stop draft")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dashboard_stop_preserves_the_observed_incarnation() {
+        use std::os::unix::process::CommandExt;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        nix::unistd::mkfifo(
+            &fixture.path().join("serve"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let spawn = || {
+            ChildGuard(
+                std::process::Command::new("cat")
+                    .arg0("aoe")
+                    .arg("serve")
+                    .current_dir(fixture.path())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        for state in [
+            "retry",
+            "retry-unchanged",
+            "active",
+            "starting",
+            "error",
+            "owned-failed",
+            "owned-unverified",
+            "owned-closed",
+            "active-unchanged",
+            "owned-failed-unchanged",
+            "owned-unverified-unchanged",
+        ] {
+            let mut original = spawn();
+            let pid = crate::session::get_app_dir().unwrap().join("serve.pid");
+            std::fs::write(&pid, original.0.id().to_string()).unwrap();
+            let observed = crate::cli::serve::wait_for_test_daemon(&mut original.0);
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            use crate::tui::dialogs::{DashboardLaunch, ServeLaunchFailure, ServeView};
+            let DashboardLaunch::Running { target, .. } =
+                DashboardLaunch::tunnel_for_test(std::time::Instant::now())
+            else {
+                unreachable!();
+            };
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(app_dir.join("serve.mode"), "local").unwrap();
+            let _ = std::fs::remove_file(app_dir.join("serve.url"));
+            let owned = state.starts_with("owned-");
+            let mut view = if owned {
+                app.home.dashboard_launch =
+                    Some(DashboardLaunch::tunnel_for_test(std::time::Instant::now()));
+                app.home.open_serve();
+                app.home.serve_view.take().unwrap()
+            } else if state.starts_with("retry") || state == "error" {
+                ServeView::for_launch(
+                    DashboardLaunch::Failed {
+                        target,
+                        failure: ServeLaunchFailure {
+                            message: "tailscale funnel failed".to_owned(),
+                            log_tail: Default::default(),
+                            target: None,
+                        },
+                    },
+                    &mut app.home.serve_jobs,
+                )
+            } else {
+                if state.starts_with("active") {
+                    std::fs::write(app_dir.join("serve.url"), "http://127.0.0.1:8081").unwrap();
+                }
+                ServeView::settled(&mut app.home.serve_jobs)
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            if state.starts_with("retry") || state == "error" {
+                while !view.tick() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+            app.home.serve_view = Some(view);
+            let settle_launch = owned.then(|| {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                app.dashboard_launch = Some(receiver);
+                sender
+            });
+            let transaction = crate::daemon::lifecycle::Transaction::acquire()
+                .await
+                .unwrap();
+            if state.starts_with("retry") {
+                assert!(app
+                    .home
+                    .handle_key(KeyEvent::from(KeyCode::Char('P')), None)
+                    .is_none());
+            }
+            let action = app
+                .home
+                .handle_key(KeyEvent::from(KeyCode::Char('S')), None)
+                .expect("S returns the App-owned stop");
+            assert_eq!(action, Action::StopDashboard);
+            app.request_dashboard_stop();
+            app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+            assert!(app.home.serve_view.is_none());
+            app.handle_runtime_gate_key(KeyEvent::from(KeyCode::Enter));
+            assert!(
+                app.home.serve_view.is_some(),
+                "an owned Stop cannot be reopened"
+            );
+            let replaced = !state.ends_with("-unchanged");
+            let mut successor = if replaced {
+                original.0.kill().unwrap();
+                original.0.wait().unwrap();
+                let mut successor = spawn();
+                std::fs::write(&pid, successor.0.id().to_string()).unwrap();
+                crate::cli::serve::wait_for_test_daemon(&mut successor.0);
+                Some(successor)
+            } else {
+                None
+            };
+            if let Some(settle) = settle_launch {
+                assert!(app.dashboard_stop.is_none());
+                if state == "owned-closed" {
+                    drop(settle);
+                } else {
+                    assert!(settle
+                        .send(Err(ServeLaunchFailure {
+                            message: "Client reconnect failed".to_owned(),
+                            log_tail: Default::default(),
+                            target: state.starts_with("owned-failed").then_some(observed),
+                        }))
+                        .is_ok());
+                }
+                assert!(app.poll_dashboard_launch());
+            }
+            drop(transaction);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while app.dashboard_stop.is_some() {
+                    app.poll_dashboard_stop();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("App stop did not settle");
+            let should_stop = !replaced && !state.contains("unverified");
+            if should_stop {
+                assert!(
+                    original.0.try_wait().unwrap().is_some(),
+                    "S from {state} must still stop its verified owner"
+                );
+                assert!(!pid.exists());
+            } else {
+                let survivor = successor.as_mut().unwrap_or(&mut original);
+                assert!(
+                    survivor.0.try_wait().unwrap().is_none(),
+                    "S from {state} must not redirect authority to an unowned Daemon"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&pid).unwrap(),
+                    survivor.0.id().to_string()
+                );
+            }
+            let view = app.home.serve_view.as_mut().unwrap();
+            let buffer = crate::tui::dialogs::test_render::draw(110, 40, |frame, theme| {
+                view.render(frame, frame.area(), theme)
+            });
+            let contents: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(
+                !contents.contains("Elapsed:"),
+                "S from {state} left a reopened view waiting for a settled launch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unowned_stop_refusal_preserves_connected_feed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        for (context, stale_owner) in [
+            ("pending", false),
+            ("closed", false),
+            ("preparation", false),
+            ("pending", true),
+            ("closed", true),
+            ("preparation", true),
+        ] {
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let _commands = app.home.session_feed.request_driver_for_test();
+            app.home
+                .set_sidebar_source(crate::tui::session_feed::SidebarSource::Daemon, None);
+            app.home.pending_paste = Some("connected draft".to_owned());
+            let crate::tui::dialogs::DashboardLaunch::Running { target, .. } =
+                crate::tui::dialogs::DashboardLaunch::tunnel_for_test(std::time::Instant::now())
+            else {
+                unreachable!();
+            };
+            let transaction = if context == "preparation" {
+                None
+            } else {
+                Some(
+                    crate::daemon::lifecycle::Transaction::acquire()
+                        .await
+                        .unwrap(),
+                )
+            };
+            let failed = || crate::tui::dialogs::DashboardLaunch::Failed {
+                target,
+                failure: crate::tui::dialogs::ServeLaunchFailure::capture(
+                    "tailscale funnel failed".to_owned(),
+                ),
+            };
+            let mut view = match context {
+                "preparation" => {
+                    let mut view =
+                        crate::tui::dialogs::ServeView::settled(&mut app.home.serve_jobs);
+                    view.handle_key(KeyEvent::from(KeyCode::Left));
+                    view.handle_key(KeyEvent::from(KeyCode::Enter));
+                    view
+                }
+                // A live worker could finish the context job before `S`, which verifies a target.
+                "closed" => crate::tui::dialogs::ServeView::for_launch_with_closed_worker(failed()),
+                _ => crate::tui::dialogs::ServeView::for_launch(failed(), &mut app.home.serve_jobs),
+            };
+            if context == "closed" {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !view.tick() {
+                    assert!(std::time::Instant::now() < deadline);
+                    tokio::task::yield_now().await;
+                }
+            }
+            app.home.serve_view = Some(view);
+            if stale_owner {
+                app.home.dashboard_launch = Some(
+                    crate::tui::dialogs::DashboardLaunch::tunnel_for_test(std::time::Instant::now()),
+                );
+            }
+            assert!(app.dashboard_launch.is_none());
+            assert_eq!(app.home.dashboard_launch.is_some(), stale_owner);
+            assert!(app.home.session_feed.mutations_available());
+            assert!(app.home.session_feed.native_interaction_available());
+            if let Some(Action::StopDashboard) = app
+                .home
+                .handle_key(KeyEvent::from(KeyCode::Char('S')), None)
+            {
+                app.request_dashboard_stop();
+            }
+            assert!(
+                app.home.session_feed.mutations_available(),
+                "{context} stale_owner={stale_owner}: a locally refused S revoked the connected feed"
+            );
+            assert!(app.home.session_feed.native_interaction_available());
+            assert_eq!(
+                app.home.sidebar_source,
+                crate::tui::session_feed::SidebarSource::Daemon
+            );
+            assert_eq!(app.home.pending_paste.as_deref(), Some("connected draft"));
+            assert!(app.dashboard_stop.is_none());
+            assert!(app.dashboard_stop_request.is_none());
+            app.request_dashboard_stop();
+            assert!(
+                app.home.session_feed.mutations_available(),
+                "{context} stale_owner={stale_owner}: empty handoff replayed Stop"
+            );
+            app.home.handle_key(KeyEvent::from(KeyCode::Enter), None);
+            assert!(
+                app.home.serve_view.is_none(),
+                "{context} stale_owner={stale_owner}: refusal left a preparation permanently pending"
+            );
+            app.home.tick_dialog();
+            assert!(app.home.pending_dashboard_launch.is_none());
+            drop(transaction);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn launch_control_stops_a_settled_launch_while_final_observation_is_held() {
+        use crate::tui::dialogs::{DashboardLaunch, ServeView};
+        use std::os::unix::process::CommandExt;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let fixture = tempfile::tempdir().unwrap();
+        nix::unistd::mkfifo(
+            &fixture.path().join("serve"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let mut daemon = ChildGuard(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .current_dir(fixture.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = crate::session::get_app_dir().unwrap().join("serve.pid");
+        std::fs::write(&pid, daemon.0.id().to_string()).unwrap();
+        let receipt = crate::cli::serve::wait_for_test_daemon(&mut daemon.0);
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let transaction = crate::daemon::lifecycle::Transaction::acquire()
+            .await
+            .unwrap();
+        let mut view = ServeView::for_launch(
+            DashboardLaunch::tunnel_for_test(std::time::Instant::now()),
+            &mut app.home.serve_jobs,
+        );
+        view.finish_launch(Ok(receipt), None);
+        app.home.serve_view = Some(view);
+        assert!(app.home.dashboard_launch.is_none());
+        let action = app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Char('S')), None);
+        assert!(matches!(action, Some(Action::StopDashboard)));
+        app.request_dashboard_stop();
+        assert!(app.dashboard_stop.is_some());
+        app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+        assert!(app.home.serve_view.is_none());
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        drop(transaction);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.poll_dashboard_stop() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settled launch Stop never completed"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(daemon.0.try_wait().unwrap().is_some());
+        assert!(!pid.exists());
+        assert!(app.home.dashboard_stop.is_none());
     }
 }

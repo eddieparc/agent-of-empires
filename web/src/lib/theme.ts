@@ -1,9 +1,4 @@
-// Resolved theme types + runtime applicator. The server (Rust) owns
-// the projection from canonical TUI Theme -> CSS variables; this file
-// just consumes the typed payload from /api/themes/:name and applies
-// it on the root element via document.documentElement.style.setProperty,
-// then mirrors the payload into localStorage so the next page load
-// can paint the right palette before the React app hydrates.
+// The resolved theme store: applies the server's CSS variable projection to <html>, caches it for the next cold paint, and notifies JS consumers.
 
 export type ThemeAppearance = "dark" | "light";
 
@@ -24,10 +19,14 @@ export interface ResolvedTheme {
 
 import { safeGetItem, safeSetItem } from "./safeStorage";
 
-const STORAGE_KEY = "aoe-resolved-theme";
+// Also read by public/theme-bootstrap.js, and its `storage` event syncs other windows.
+export const THEME_STORAGE_KEY = "aoe-resolved-theme";
 
 export function readCachedResolvedTheme(): ResolvedTheme | null {
-  const raw = safeGetItem(STORAGE_KEY);
+  return parseTheme(safeGetItem(THEME_STORAGE_KEY));
+}
+
+export function parseTheme(raw: string | null): ResolvedTheme | null {
   if (!raw) return null;
   try {
     return JSON.parse(raw) as ResolvedTheme;
@@ -36,33 +35,32 @@ export function readCachedResolvedTheme(): ResolvedTheme | null {
   }
 }
 
-function writeCachedResolvedTheme(theme: ResolvedTheme): void {
-  safeSetItem(STORAGE_KEY, JSON.stringify(theme));
+// The one source of truth for the active theme: <html> carries it as CSS variables, and JS
+// consumers (Shiki, plugin frames) subscribe here instead of reading the cache themselves.
+let current: ResolvedTheme | null | undefined;
+const listeners = new Set<() => void>();
+
+export function getResolvedTheme(): ResolvedTheme | null {
+  if (current === undefined) current = readCachedResolvedTheme();
+  return current;
 }
 
-// Apply the resolved theme to the document root. Uses setProperty
-// (not a dynamic <style> tag) so no CSP allowance is needed and
-// Tailwind v4 utilities that reference the same variable names
-// repaint immediately.
-export function applyResolvedTheme(theme: ResolvedTheme): void {
+export function subscribeTheme(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** Paints `theme` on <html> and notifies subscribers; `persist` is false when another window already cached it. */
+export function setResolvedTheme(theme: ResolvedTheme, persist = true): void {
+  // setProperty needs no CSP allowance and repaints Tailwind utilities immediately.
   const root = document.documentElement;
-  for (const [name, value] of Object.entries(theme.web.cssVars)) {
-    root.style.setProperty(name, value);
-  }
-  for (const [name, value] of Object.entries(theme.terminal.cssVars)) {
+  for (const [name, value] of Object.entries({ ...theme.web.cssVars, ...theme.terminal.cssVars })) {
     root.style.setProperty(name, value);
   }
   root.dataset.theme = theme.name;
   root.dataset.themeAppearance = theme.appearance;
   root.style.colorScheme = theme.appearance;
-  writeCachedResolvedTheme(theme);
-}
-
-// Notification key used by the theme hook to broadcast theme changes
-// across components (e.g. shiki call sites re-render against the new
-// syntax theme without needing to subscribe to a context).
-export const THEME_CHANGED_EVENT = "aoe:theme-changed";
-
-export function dispatchThemeChanged(theme: ResolvedTheme): void {
-  window.dispatchEvent(new CustomEvent<ResolvedTheme>(THEME_CHANGED_EVENT, { detail: theme }));
+  if (persist) safeSetItem(THEME_STORAGE_KEY, JSON.stringify(theme));
+  current = theme;
+  for (const listener of listeners) listener();
 }

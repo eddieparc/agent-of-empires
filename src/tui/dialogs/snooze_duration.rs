@@ -26,14 +26,13 @@ const ONE_WEEK: u32 = 7 * 24 * 60;
 
 pub struct SnoozeDurationDialog {
     title: String,
-    /// Hit rect per preset row, paired with the minutes it submits.
-    /// Captured during `render` so a click on a row produces the same
-    /// Submit as the matching digit key.
+    /// Hit rect per preset row with the minutes it submits, so a click
+    /// matches its digit key.
     row_rects: Vec<(u32, Rect)>,
-    /// Hover-tracked row index. Drives the row highlight without
-    /// changing semantics: a row hover doesn't itself submit, only a
-    /// click on the row does.
+    /// Hovered row. Drives the highlight only; a click submits.
     hovered_row: Option<usize>,
+    selected_minutes: Option<u32>,
+    error: Option<super::InfoDialog>,
 }
 
 impl SnoozeDurationDialog {
@@ -42,18 +41,25 @@ impl SnoozeDurationDialog {
             title: session_title.to_string(),
             row_rects: Vec::new(),
             hovered_row: None,
+            selected_minutes: None,
+            error: None,
         }
     }
 
-    pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<u32>> {
-        let pos = ratatui::layout::Position::from((col, row));
-        self.row_rects
-            .iter()
-            .find(|(_, rect)| rect.contains(pos))
-            .map(|(minutes, _)| DialogResult::Submit(*minutes))
+    pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<u32>> {
+        if let Some(error) = &self.error {
+            if error.handle_click(col, row).is_some() {
+                self.error = None;
+            }
+            return Some(DialogResult::Continue);
+        }
+        super::hit(&self.row_rects, col, row).map(DialogResult::Submit)
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
+        if let Some(error) = &mut self.error {
+            return error.handle_hover(col, row);
+        }
         let pos = ratatui::layout::Position::from((col, row));
         let new_hover = self
             .row_rects
@@ -67,6 +73,17 @@ impl SnoozeDurationDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<u32> {
+        if let Some(error) = &mut self.error {
+            if !matches!(error.handle_key(key), DialogResult::Continue) {
+                self.error = None;
+            }
+            return DialogResult::Continue;
+        }
+        if key.code == KeyCode::Enter {
+            return self
+                .selected_minutes
+                .map_or(DialogResult::Continue, DialogResult::Submit);
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => DialogResult::Cancel,
             KeyCode::Char('1') => DialogResult::Submit(ONE_HOUR),
@@ -80,21 +97,18 @@ impl SnoozeDurationDialog {
             _ => DialogResult::Continue,
         }
     }
+    pub(crate) fn reject(&mut self, minutes: u32, message: &str) {
+        self.selected_minutes = Some(minutes);
+        self.error = Some(super::InfoDialog::sized_to_fit(
+            "Snooze Not Changed",
+            message,
+        ));
+    }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.row_rects.clear();
-        let dialog_area = super::centered_rect(area, 52, 14);
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.waiting))
-            .title(" Snooze ")
-            .title_style(Style::default().fg(theme.waiting).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let block = super::toned_dialog_block(" Snooze ", theme.waiting, theme.waiting);
+        let (_, inner) = super::render_dialog_frame(frame, area, 52, 14, block);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -152,6 +166,9 @@ impl SnoozeDurationDialog {
             frame.render_widget(line, area);
             self.row_rects.push((*minutes, area));
         }
+        if let Some(error) = &mut self.error {
+            error.render(frame, area, theme);
+        }
     }
 }
 
@@ -165,63 +182,26 @@ mod tests {
     }
 
     #[test]
-    fn digit_presets() {
-        let cases: &[(char, u32)] = &[
-            ('1', 60),
-            ('2', 120),
-            ('3', 180),
-            ('4', 240),
-            ('5', 300),
-            ('6', 360),
-            ('8', 1440),
-            ('0', 10080),
+    fn keys_pick_a_preset_or_cancel() {
+        let cases = [
+            ('1', DialogResult::Submit(60)),
+            ('2', DialogResult::Submit(120)),
+            ('3', DialogResult::Submit(180)),
+            ('4', DialogResult::Submit(240)),
+            ('5', DialogResult::Submit(300)),
+            ('6', DialogResult::Submit(360)),
+            ('8', DialogResult::Submit(1440)),
+            ('0', DialogResult::Submit(10080)),
+            ('7', DialogResult::Continue),
+            ('9', DialogResult::Continue),
+            ('x', DialogResult::Continue),
+            ('q', DialogResult::Cancel),
         ];
-        for (digit, minutes) in cases {
+        for (ch, want) in cases {
             let mut d = SnoozeDurationDialog::new("sess");
-            match d.handle_key(k(KeyCode::Char(*digit))) {
-                DialogResult::Submit(m) => assert_eq!(m, *minutes, "digit {digit}"),
-                _ => panic!("expected Submit({minutes}) for digit {digit}"),
-            }
+            assert_eq!(d.handle_key(k(KeyCode::Char(ch))), want, "{ch}");
         }
-    }
-
-    #[test]
-    fn esc_cancels() {
         let mut d = SnoozeDurationDialog::new("sess");
-        assert!(matches!(
-            d.handle_key(k(KeyCode::Esc)),
-            DialogResult::Cancel
-        ));
-    }
-
-    #[test]
-    fn q_cancels() {
-        let mut d = SnoozeDurationDialog::new("sess");
-        assert!(matches!(
-            d.handle_key(k(KeyCode::Char('q'))),
-            DialogResult::Cancel
-        ));
-    }
-
-    #[test]
-    fn unknown_continues() {
-        let mut d = SnoozeDurationDialog::new("sess");
-        assert!(matches!(
-            d.handle_key(k(KeyCode::Char('x'))),
-            DialogResult::Continue
-        ));
-    }
-
-    #[test]
-    fn seven_and_nine_unbound() {
-        let mut d = SnoozeDurationDialog::new("sess");
-        assert!(matches!(
-            d.handle_key(k(KeyCode::Char('7'))),
-            DialogResult::Continue
-        ));
-        assert!(matches!(
-            d.handle_key(k(KeyCode::Char('9'))),
-            DialogResult::Continue
-        ));
+        assert_eq!(d.handle_key(k(KeyCode::Esc)), DialogResult::Cancel);
     }
 }

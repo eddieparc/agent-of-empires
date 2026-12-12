@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { BUTTON_DANGER_GHOST_SM, BUTTON_GHOST_SM } from "../../../lib/surfaces";
 import { CommentMarkdown } from "./CommentMarkdown";
 import { CommentForm } from "./CommentForm";
 import type { AnchoredComment } from "./types";
@@ -9,10 +10,7 @@ interface Props {
   onDelete: (id: string) => void;
 }
 
-/** Saved-comment view. Body is rendered as markdown via the existing
- *  structured view Markdown component. Switching to edit mode reuses
- *  CommentForm. Stale comments show a `[stale]` chip; they remain
- *  editable so the user can rewrite or delete them. */
+/** A saved comment; stale ones stay editable and show a `[stale]` chip. */
 export function CommentCard({ anchored, onSave, onDelete }: Props) {
   const [editing, setEditing] = useState(false);
   const { comment, status } = anchored;
@@ -40,8 +38,8 @@ export function CommentCard({ anchored, onSave, onDelete }: Props) {
 
   return (
     <div className="border-y border-surface-700/40 bg-surface-850 px-3 py-2">
-      <div className="flex items-center gap-2 mb-1.5 text-[11px] font-mono">
-        <span className="text-text-dim">
+      <div className="flex items-center gap-2 mb-1.5 text-[12px] md:text-meta font-mono">
+        <span className="text-text-secondary">
           {range} ({comment.side})
         </span>
         {status === "stale" && (
@@ -53,23 +51,15 @@ export function CommentCard({ anchored, onSave, onDelete }: Props) {
           </span>
         )}
         <div className="ml-auto flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setEditing(true)}
-            className="text-[10px] px-1.5 py-0.5 rounded text-text-dim hover:text-text-secondary hover:bg-surface-800 cursor-pointer transition-colors"
-          >
+          <button type="button" onClick={() => setEditing(true)} className={BUTTON_GHOST_SM}>
             Edit
           </button>
-          <button
-            type="button"
-            onClick={() => onDelete(comment.id)}
-            className="text-[10px] px-1.5 py-0.5 rounded text-text-dim hover:text-status-error hover:bg-surface-800 cursor-pointer transition-colors"
-          >
+          <button type="button" onClick={() => onDelete(comment.id)} className={BUTTON_DANGER_GHOST_SM}>
             Delete
           </button>
         </div>
       </div>
-      <div className="text-[13px] text-text-primary">
+      <div className="text-[13px] md:text-body text-text-primary">
         <CommentMarkdown text={comment.body} />
       </div>
     </div>

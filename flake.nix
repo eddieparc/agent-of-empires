@@ -9,7 +9,7 @@
 
   outputs = inputs @ { flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
-      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
 
       perSystem = { config, self', inputs', pkgs, system, ... }:
         let
@@ -29,7 +29,43 @@
           ];
 
           commonArgs = {
-            src = craneLib.cleanCargoSource ./.;
+            # Cargo source filtering keeps only *.rs, *.toml and Cargo.lock, so
+            # every other compile-time embedded asset has to be unioned in
+            # explicitly: the acp-worker/adapters manifests that
+            # src/acp/adapters.rs reads with include_bytes! (#3204), and
+            # assets/session, the identity extension that lets supported agents
+            # publish their own conversation id, and
+            # docker/Dockerfile, which the agent_compat test embeds to pin the
+            # sandbox npm floor, and acp-worker/aoe-agent (manifest, lock and
+            # sources), which src/acp/adapters.rs embeds to install the
+            # in-tree agent and the acp::node test reads to pin `engines.node`
+            # to the Node floor (the aoe-test and aoe-clippy checks compile
+            # test code, so they need these even though the packages do not).
+            # bundled_sounds holds the built-in sounds src/sound embeds.
+            # `scripts/check-nix-embedded-assets.py` fails CI if a new embedded
+            # asset lands without being added here.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                (craneLib.fileset.commonCargoSources ./.)
+                ./acp-worker/adapters
+                ./acp-worker/aoe-agent/package.json
+                ./acp-worker/aoe-agent/package-lock.json
+                ./acp-worker/aoe-agent/src
+                ./acp-worker/test-shim/shim.mjs
+                ./assets
+                ./bundled_sounds
+                ./docker
+                ./tests/fixtures/acp-events.jsonl
+                ./tests/fixtures/app-dirs
+                ./tests/fixtures/cli-read
+                ./tests/fixtures/input-line
+                ./tests/fixtures/persisted-shapes.json
+                ./tests/fixtures/pull-progress
+                ./tests/fixtures/pull-stderr
+                ./web/tests/helpers/fakeAcpAgent.mjs
+              ];
+            };
             strictDeps = true;
             inherit nativeBuildInputs buildInputs;
           };
@@ -59,7 +95,9 @@
                 Supports Claude Code, OpenCode, Mistral Vibe, Codex CLI, and Gemini CLI.
               '';
               homepage = "https://github.com/agent-of-empires/agent-of-empires";
-              license = licenses.mit;
+              # MIT throughout, plus Apache-2.0 for the herdr-derived state
+              # machine in src/tui/hyperlink.rs (see THIRD_PARTY_NOTICES.md).
+              license = with licenses; [ mit asl20 ];
               platforms = platforms.unix;
               mainProgram = "aoe";
             };
@@ -75,7 +113,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-//Lr+2JNhdD4MI0YMUdnK1GoncV7XJoFsK/o17mJ+Y8=";
+            npmDepsHash = "sha256-BzJullRVqn87n4S/vdfl+oCFk1XbjqkIk0xhcYZVZqg=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out
@@ -87,10 +125,10 @@
           # build.rs respects AOE_WEB_DIST to use the pre-built frontend.
           # buildDepsOnly uses a dummy crate source so AOE_WEB_DIST is irrelevant there.
           commonArgsWithWeb = commonArgs // {
-            cargoExtraArgs = "--package agent-of-empires --features serve";
+            cargoExtraArgs = "--package agent-of-empires --features web";
           };
 
-          # Rust dep cache compiled with --features serve (no npm involved).
+          # Rust dep cache compiled with --features web (no npm involved).
           cargoArtifactsWithWeb = craneLib.buildDepsOnly commonArgsWithWeb;
 
           aoeWithWeb = craneLib.buildPackage (commonArgsWithWeb // {
@@ -130,7 +168,10 @@
 
             aoe-clippy = craneLib.cargoClippy (commonArgs // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--package agent-of-empires --all-targets -- --deny warnings";
+              # e2e-tests keeps the gated e2e target inside the --all-targets
+              # sweep; without it the required-features gate would silently drop
+              # e2e from clippy's --deny warnings coverage.
+              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets --features e2e-tests -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {
@@ -139,9 +180,8 @@
 
             aoe-test = craneLib.cargoTest (commonArgs // {
               inherit cargoArtifacts;
-              cargoTestExtraArgs = "--package agent-of-empires";
-              # Some git:: unit tests invoke the git binary directly
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.git ];
+              cargoTestExtraArgs = "--package agent-of-empires --package aoe-daemon-client";
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.git pkgs.curl ];
             });
           };
 
@@ -150,7 +190,7 @@
             packages = with pkgs; [
               rust-analyzer
               tmux
-              nodejs # for web frontend development (--features serve)
+              nodejs # for web frontend development (--features web)
             ];
           };
         };

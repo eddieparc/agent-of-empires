@@ -1,34 +1,83 @@
-use std::collections::HashMap;
-
-use super::error::Result;
-
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeMount {
     pub host_path: String,
     pub container_path: String,
     pub read_only: bool,
 }
 
-/// A named Docker/Podman volume mounted at a specific container path.
-/// Used by `volume_ignores_strategy = "named"` to bypass VirtioFS shadowing on macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InspectedMount {
+    pub(crate) kind: String,
+    pub(crate) name: Option<String>,
+    pub(crate) source: Option<String>,
+    pub(crate) container_path: std::path::PathBuf,
+    pub(crate) read_only: bool,
+}
+
+/// Actual runtime state, never inferred from the desired create configuration.
+#[derive(Clone, Debug)]
+pub(crate) struct InspectedContainer {
+    pub(crate) id: String,
+    pub(crate) running: bool,
+    pub(crate) bind_mounts: Vec<VolumeMount>,
+    pub(crate) ordinary_mounts: Vec<InspectedMount>,
+    pub(crate) opaque_mounts: Vec<InspectedMount>,
+    /// Apple runtime plugin name; absence on Docker/Podman is not a plugin guess.
+    pub(crate) runtime_handler: Option<String>,
+}
+
+pub(crate) fn host_path_for_mounts<'a>(
+    volumes: &[VolumeMount],
+    shadow_mounts: impl Iterator<Item = &'a str>,
+    container_path: &std::path::Path,
+    writable: bool,
+) -> Option<std::path::PathBuf> {
+    if container_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let (volume, relative) = volumes
+        .iter()
+        .filter_map(|volume| {
+            container_path
+                .strip_prefix(std::path::Path::new(&volume.container_path))
+                .ok()
+                .map(|relative| (volume, relative))
+        })
+        .max_by_key(|(volume, _)| {
+            std::path::Path::new(&volume.container_path)
+                .components()
+                .count()
+        })?;
+    let bind_depth = std::path::Path::new(&volume.container_path)
+        .components()
+        .count();
+    let shadow_depth = shadow_mounts
+        .filter_map(|mounted| {
+            container_path
+                .strip_prefix(std::path::Path::new(mounted))
+                .ok()
+                .map(|_| std::path::Path::new(mounted).components().count())
+        })
+        .max();
+    if shadow_depth.is_some_and(|depth| depth >= bind_depth) || (writable && volume.read_only) {
+        return None;
+    }
+    Some(std::path::Path::new(&volume.host_path).join(relative))
+}
+
 pub struct NamedVolumeMount {
     pub volume_name: String,
     pub container_path: String,
 }
 
-/// An environment variable entry for a container.
-///
-/// `Inherit` entries use Docker's `-e KEY` form (no value in argv), which reads
-/// the value from the calling process's environment. This prevents secrets from
-/// leaking into `ps` output.
-///
-/// `Literal` entries use `-e KEY=VALUE` and are appropriate for non-secret,
-/// hard-coded values.
+/// `Inherit` holds a value read from the host and `Literal` one set by configuration; see
+/// [`docker_env_args`] for how each reaches the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvEntry {
-    /// Value inherited from host environment. Only the key appears in argv;
-    /// the value is passed to Docker via the process environment.
     Inherit { key: String, value: String },
-    /// Literal (non-secret) value. Both key and value appear in argv.
     Literal { key: String, value: String },
 }
 
@@ -46,44 +95,95 @@ impl EnvEntry {
     }
 }
 
-/// Translate env entries into docker `-e` argv flags plus an inherit list.
-///
-/// For each `Inherit` entry, pushes `-e KEY` to argv and `(KEY, value)` to the
-/// returned inherit list; the caller must apply the inherit pairs to the
-/// spawning process's environment via `Command::env(k, v)` so docker can
-/// resolve the bare `-e KEY` flag without the value ever appearing in argv
-/// or `ps` output. For each `Literal` entry, pushes `-e KEY=VALUE` to argv.
-///
-/// Both the create path (`docker run`) and every exec path (`docker exec` from
-/// tmux sessions, ACP agent spawn, and ACP `terminal/create`) share this
-/// translation. Keeping it in one place ensures they cannot drift.
-///
-/// Dedupes by key (first wins). `collect_environment` already dedupes its
-/// output, but the helper repeats the check so any caller that builds its
-/// own entry list cannot accidentally emit two `-e KEY` flags for the same
-/// key (which docker accepts but with last-write-wins semantics that aren't
-/// always intended).
-pub fn docker_env_args(entries: &[EnvEntry]) -> (Vec<String>, Vec<(String, String)>) {
+/// Read by the runtime CLI's own HTTP transport, so a container's value on the
+/// client's environment would redirect its connection to a TCP engine.
+const RUNTIME_PROXY_KEYS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"];
+
+pub struct RuntimeEnvArgs {
+    pub argv: Vec<String>,
+    /// Set these on the spawning `Command`; `-e KEY` reads them from there.
+    pub inherit: Vec<(String, String)>,
+    /// Deliver these through `TargetEnvFile`, which argv names as an env-file.
+    pub target_env: Vec<(String, String)>,
+}
+
+/// Argv carries only names. Configured literals target the container, so they never
+/// touch the client's environment, where `HOME`, `LD_PRELOAD` or `SSL_CERT_FILE`
+/// would change the runtime CLI itself. Dedupes by key, first wins.
+pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
     let mut argv = Vec::with_capacity(entries.len() * 2);
     let mut inherit = Vec::new();
+    let mut target_env = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for entry in entries {
         let key = entry.key();
         if !seen.insert(key) {
             continue;
         }
-        argv.push("-e".to_string());
-        match entry {
-            EnvEntry::Inherit { key, value } => {
-                argv.push(key.clone());
-                inherit.push((key.clone(), value.clone()));
-            }
-            EnvEntry::Literal { key, value } => {
-                argv.push(format!("{}={}", key, value));
-            }
+        let is_proxy = RUNTIME_PROXY_KEYS
+            .iter()
+            .any(|proxy| key.eq_ignore_ascii_case(proxy));
+        if matches!(entry, EnvEntry::Inherit { .. }) && !is_proxy {
+            argv.push("-e".to_string());
+            argv.push(key.to_string());
+            inherit.push((key.to_string(), entry.value().to_string()));
+        } else {
+            target_env.push((key.to_string(), entry.value().to_string()));
         }
     }
-    (argv, inherit)
+    if !target_env.is_empty() {
+        argv.push("--env-file".to_string());
+        argv.push(crate::session::environment::CONTAINER_EXEC_ENV_PATH.to_string());
+    }
+    RuntimeEnvArgs {
+        argv,
+        inherit,
+        target_env,
+    }
+}
+
+/// An unlinked mode-0600 env-file, so nothing remains to clean up after the runtime
+/// reads it from the inherited descriptor.
+pub(crate) struct TargetEnvFile(std::fs::File);
+
+impl TargetEnvFile {
+    pub(crate) fn create(entries: &[(String, String)]) -> std::io::Result<Option<Self>> {
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let file = crate::session::environment::container_env_file(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(Some(Self(file.into_file())))
+    }
+
+    pub(crate) fn attach(&self, command: &mut std::process::Command) -> std::io::Result<()> {
+        crate::process::inherit_file_at_fd(
+            command,
+            self.0.try_clone()?,
+            crate::session::environment::CONTAINER_EXEC_ENV_FD.into(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFlag {
+    Privileged,
+    CapAdd,
+    CapDrop,
+    SecurityOpt,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RunPolicy {
+    pub privileged: bool,
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
+    pub security_opt: Vec<String>,
+    pub extra_run_args: Vec<String>,
 }
 
 #[derive(Default)]
@@ -91,70 +191,107 @@ pub struct ContainerConfig {
     pub working_dir: String,
     pub volumes: Vec<VolumeMount>,
     pub anonymous_volumes: Vec<String>,
-    /// Named volumes for volume_ignores when strategy = "named". Cleaned up explicitly on session delete.
     pub named_ignore_volumes: Vec<NamedVolumeMount>,
+    /// False unless the paths come from the real project layout; gates volume reclaim.
+    pub named_ignore_volumes_authoritative: bool,
     pub environment: Vec<EnvEntry>,
     pub cpu_limit: Option<String>,
     pub memory_limit: Option<String>,
+    /// Systemd slice the container's cgroup is created under; `None` when scopes are unavailable.
+    pub cgroup_parent: Option<String>,
     pub port_mappings: Vec<String>,
-    /// Append the SELinux relabel flag (`:z`) to host bind mounts so the container
-    /// can access them on SELinux-enforcing hosts (Fedora, RHEL). Set from
-    /// `sandbox.selinux_relabel`; only emitted for runtimes that support it.
+    pub network: Option<String>,
     pub selinux_relabel: bool,
+    pub identity_publisher_installed: bool,
+    /// Labelled at create so a container built before a file was shared can be told apart.
+    pub shared_credential_mounts: Vec<String>,
+    /// Labelled at create so a container reused after a tool swap can be told apart.
+    pub agent_tool: String,
+    /// Labelled at create so the container carries the root it was built against
+    /// through an interrupted publication and any later adoption.
+    pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
+    pub run_policy: RunPolicy,
 }
 
-pub trait ContainerRuntimeInterface {
-    /// Check if the container runtime CLI is available
-    fn is_available(&self) -> bool;
+pub(crate) const SHARED_CREDENTIAL_MOUNTS_LABEL: &str =
+    "com.agent-of-empires.shared-credential-mounts";
 
-    /// Check if the container runtime daemon is running
-    fn is_daemon_running(&self) -> bool;
+pub(crate) const AGENT_TOOL_LABEL: &str = "com.agent-of-empires.agent-tool";
 
-    /// Get the container runtime version string
-    fn get_version(&self) -> Result<String>;
+/// The workspace root's `dev:ino` when the container was created.
+pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
 
-    fn pull_image(&self, image: &str) -> Result<()>;
+/// The systemd slice aoe passed as `--cgroup-parent`; read back to start the container the same way.
+pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";
 
-    fn ensure_image(&self, image: &str) -> Result<()>;
+impl ContainerConfig {
+    pub(crate) fn mount_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
 
-    fn default_sandbox_image(&self) -> &'static str;
+        let mut digest = Sha256::new();
+        // The plugin MCP mount holds no identity path and is checked on its own at launch.
+        let fingerprinted = self
+            .volumes
+            .iter()
+            .filter(|v| v.container_path != crate::server::plugin_mcp_socket::CONTAINER_DIR);
+        for volume in fingerprinted {
+            for value in [&volume.host_path, &volume.container_path] {
+                digest.update((value.len() as u64).to_le_bytes());
+                digest.update(value.as_bytes());
+            }
+            digest.update([u8::from(volume.read_only)]);
+        }
+        if let Some(home) = self.environment.iter().find(|entry| entry.key() == "HOME") {
+            digest.update(b"HOME");
+            digest.update((home.value().len() as u64).to_le_bytes());
+            digest.update(home.value().as_bytes());
+        } else {
+            digest.update(b"NO_HOME");
+        }
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 
-    fn effective_default_image(&self) -> String;
+    pub(crate) fn shared_credential_label(&self) -> String {
+        self.shared_credential_mounts.join(",")
+    }
 
-    fn image_exists_locally(&self, image: &str) -> bool;
+    pub(crate) fn host_path_for_container_path(
+        &self,
+        container_path: &std::path::Path,
+        writable: bool,
+    ) -> Option<std::path::PathBuf> {
+        host_path_for_mounts(
+            &self.volumes,
+            self.anonymous_volumes.iter().map(String::as_str).chain(
+                self.named_ignore_volumes
+                    .iter()
+                    .map(|volume| volume.container_path.as_str()),
+            ),
+            container_path,
+            writable,
+        )
+    }
 
-    /// The manifest digest (`sha256:...`) of the locally-stored image, read
-    /// from its repo digest. `None` when the image isn't present locally, was
-    /// built rather than pulled (no repo digest), or the runtime can't report
-    /// one. Used to compare against the registry to detect a stale sandbox
-    /// image; never pulls.
-    fn local_image_digest(&self, image: &str) -> Option<String>;
+    pub(crate) fn path_is_mounted(
+        &self,
+        host_path: &std::path::Path,
+        container_path: &std::path::Path,
+        writable: bool,
+    ) -> bool {
+        self.host_path_for_container_path(container_path, writable)
+            .is_some_and(|mapped| mapped == host_path)
+    }
 
-    // container management
-    fn does_container_exist(&self, name: &str) -> Result<bool>;
-
-    fn is_container_running(&self, name: &str) -> Result<bool>;
-
-    /// Build the docker run arguments from the container config.
-    /// Separated from `create` to enable unit testing.
-    fn build_create_args(&self, name: &str, image: &str, config: &ContainerConfig) -> Vec<String>;
-
-    fn create_container(&self, name: &str, image: &str, config: &ContainerConfig)
-        -> Result<String>;
-
-    fn start_container(&self, name: &str) -> Result<()>;
-
-    fn stop_container(&self, name: &str) -> Result<()>;
-
-    fn remove(&self, name: &str, force: bool) -> Result<()>;
-
-    fn exec_command(&self, name: &str, options: Option<&str>, cmd: &str) -> String;
-
-    fn exec(&self, name: &str, cmd: &[&str]) -> Result<std::process::Output>;
-
-    /// Check running state of all containers matching a name prefix in a single call.
-    /// Returns a map of container name -> is_running.
-    fn batch_running_states(&self, prefix: &str) -> HashMap<String, bool>;
+    pub(crate) fn uses_default_container_home(&self) -> bool {
+        self.environment
+            .iter()
+            .find(|entry| entry.key() == "HOME")
+            .is_some_and(|entry| entry.value() == "/root")
+    }
 }
 
 #[cfg(test)]
@@ -162,121 +299,216 @@ mod tests {
     use super::*;
 
     #[test]
-    fn docker_env_args_inherit_keeps_value_out_of_argv() {
-        let entries = vec![EnvEntry::Inherit {
-            key: "GH_TOKEN".to_string(),
-            value: "ghp_secret".to_string(),
-        }];
-        let (argv, inherit) = docker_env_args(&entries);
-        assert_eq!(argv, vec!["-e".to_string(), "GH_TOKEN".to_string()]);
-        assert_eq!(
-            inherit,
-            vec![("GH_TOKEN".to_string(), "ghp_secret".to_string())]
-        );
-        assert!(
-            !argv.iter().any(|a| a.contains("ghp_secret")),
-            "secret leaked into argv"
-        );
+    fn publisher_home_must_be_explicit_and_is_fingerprinted() {
+        let missing = ContainerConfig::default();
+        assert!(!missing.uses_default_container_home());
+
+        let mut root = ContainerConfig::default();
+        root.environment.push(EnvEntry::Literal {
+            key: "HOME".to_string(),
+            value: "/root".to_string(),
+        });
+        assert!(root.uses_default_container_home());
+
+        let mut alternate = ContainerConfig::default();
+        alternate.environment.push(EnvEntry::Literal {
+            key: "HOME".to_string(),
+            value: "/alternate".to_string(),
+        });
+        assert!(!alternate.uses_default_container_home());
+        assert_ne!(root.mount_fingerprint(), alternate.mount_fingerprint());
+        assert_ne!(missing.mount_fingerprint(), root.mount_fingerprint());
+    }
+
+    /// The plugin MCP mount carries no identity path and is tracked on its own, so adding it
+    /// (or failing to) never invalidates an existing container's fingerprint.
+    #[test]
+    fn the_plugin_mcp_mount_is_not_fingerprinted() {
+        let repo = VolumeMount {
+            host_path: "/repo".into(),
+            container_path: "/workspace/repo".into(),
+            read_only: false,
+        };
+        let mut without = ContainerConfig::default();
+        without.volumes.push(repo.clone());
+        let mut with = ContainerConfig::default();
+        with.volumes.push(repo);
+        with.volumes.push(VolumeMount {
+            host_path: "/app/plugin-mcp".into(),
+            container_path: crate::server::plugin_mcp_socket::CONTAINER_DIR.into(),
+            read_only: true,
+        });
+        assert_eq!(with.mount_fingerprint(), without.mount_fingerprint());
     }
 
     #[test]
-    fn docker_env_args_literal_emits_key_eq_value() {
-        let entries = vec![EnvEntry::Literal {
-            key: "TERM".to_string(),
-            value: "xterm-256color".to_string(),
-        }];
-        let (argv, inherit) = docker_env_args(&entries);
-        assert_eq!(
-            argv,
-            vec!["-e".to_string(), "TERM=xterm-256color".to_string()]
+    fn docker_env_args_keeps_order_hides_inherited_values_and_takes_the_first_key() {
+        let inherit = |key: &str, value: &str| EnvEntry::Inherit {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let literal = |key: &str, value: &str| EnvEntry::Literal {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        // (entries, expected argv, expected inherited pairs, expected env-file pairs,
+        // values that must not reach argv)
+        type EnvCase = (
+            Vec<EnvEntry>,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+            &'static [(&'static str, &'static str)],
+            &'static [&'static str],
         );
-        assert!(inherit.is_empty());
+        let cases: [EnvCase; 6] = [
+            (
+                vec![inherit("GH_TOKEN", "ghp_secret")],
+                &["-e", "GH_TOKEN"],
+                &[("GH_TOKEN", "ghp_secret")],
+                &[],
+                &["ghp_secret"],
+            ),
+            (
+                vec![literal("API_KEY", "sk-literal")],
+                &["--env-file", "/dev/fd/9"],
+                &[],
+                &[("API_KEY", "sk-literal")],
+                &["API_KEY", "sk-literal"],
+            ),
+            (
+                vec![literal("HOME", "/root")],
+                &["--env-file", "/dev/fd/9"],
+                &[],
+                &[("HOME", "/root")],
+                &["/root"],
+            ),
+            (
+                vec![
+                    inherit("SECRET", "s3cr3t"),
+                    literal("TERM", "xterm"),
+                    inherit("TOKEN", "tok"),
+                ],
+                &["-e", "SECRET", "-e", "TOKEN", "--env-file", "/dev/fd/9"],
+                &[("SECRET", "s3cr3t"), ("TOKEN", "tok")],
+                &[("TERM", "xterm")],
+                &["s3cr3t", "xterm"],
+            ),
+            (vec![], &[], &[], &[], &[]),
+            (
+                vec![
+                    inherit("GH_TOKEN", "ghp_first"),
+                    literal("GH_TOKEN", "literal_should_be_skipped"),
+                    inherit("OTHER", "kept"),
+                ],
+                &["-e", "GH_TOKEN", "-e", "OTHER"],
+                &[("GH_TOKEN", "ghp_first"), ("OTHER", "kept")],
+                &[],
+                &["literal_should_be_skipped"],
+            ),
+        ];
+        let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        for (entries, expected_argv, expected_inherit, expected_target, secrets) in cases {
+            let RuntimeEnvArgs {
+                argv,
+                inherit: inherited,
+                target_env,
+            } = docker_env_args(&entries);
+            assert_eq!(argv, expected_argv);
+            assert_eq!(inherited, owned(expected_inherit));
+            assert_eq!(target_env, owned(expected_target));
+            for secret in secrets {
+                assert!(
+                    !argv.iter().any(|a| a.contains(secret)),
+                    "{secret} leaked into argv"
+                );
+            }
+        }
     }
 
     #[test]
-    fn docker_env_args_mixed_preserves_order() {
-        let entries = vec![
+    fn docker_env_args_moves_target_proxies_off_the_client() {
+        let target = "http://user:pass@proxy.container.internal:3128";
+        let entries = [
+            EnvEntry::Literal {
+                key: "HTTP_PROXY".to_string(),
+                value: target.to_string(),
+            },
             EnvEntry::Inherit {
-                key: "SECRET".to_string(),
-                value: "s3cr3t".to_string(),
+                key: "https_proxy".to_string(),
+                value: target.to_string(),
             },
             EnvEntry::Literal {
-                key: "TERM".to_string(),
-                value: "xterm".to_string(),
+                key: "NO_PROXY".to_string(),
+                value: "container.internal".to_string(),
             },
             EnvEntry::Inherit {
-                key: "TOKEN".to_string(),
-                value: "tok".to_string(),
+                key: "GH_TOKEN".to_string(),
+                value: "ghp_secret".to_string(),
             },
         ];
-        let (argv, inherit) = docker_env_args(&entries);
+
+        let env = docker_env_args(&entries);
+
         assert_eq!(
-            argv,
-            vec![
-                "-e".to_string(),
-                "SECRET".to_string(),
-                "-e".to_string(),
-                "TERM=xterm".to_string(),
-                "-e".to_string(),
-                "TOKEN".to_string(),
-            ]
+            env.argv,
+            ["-e", "GH_TOKEN", "--env-file", "/dev/fd/9"].map(str::to_string)
         );
         assert_eq!(
-            inherit,
-            vec![
-                ("SECRET".to_string(), "s3cr3t".to_string()),
-                ("TOKEN".to_string(), "tok".to_string()),
+            env.inherit,
+            [("GH_TOKEN".to_string(), "ghp_secret".to_string())]
+        );
+        assert_eq!(
+            env.target_env,
+            [
+                ("HTTP_PROXY".to_string(), target.to_string()),
+                ("https_proxy".to_string(), target.to_string()),
+                ("NO_PROXY".to_string(), "container.internal".to_string()),
             ]
         );
     }
 
     #[test]
-    fn docker_env_args_empty() {
-        let (argv, inherit) = docker_env_args(&[]);
-        assert!(argv.is_empty());
-        assert!(inherit.is_empty());
-    }
+    fn container_path_mapping_respects_shadow_volumes() {
+        let mut config = ContainerConfig::default();
+        config.volumes.push(VolumeMount {
+            host_path: "/host/project".to_string(),
+            container_path: "/workspace/project".to_string(),
+            read_only: false,
+        });
+        let source = std::path::Path::new("/workspace/project/src/lib.rs");
+        assert_eq!(
+            config.host_path_for_container_path(source, false),
+            Some(std::path::PathBuf::from("/host/project/src/lib.rs"))
+        );
+        assert_eq!(
+            config.host_path_for_container_path(
+                std::path::Path::new("/workspace/project/../other/file.jsonl"),
+                false
+            ),
+            None,
+            "a traversal component must not resolve outside the matched bind"
+        );
 
-    #[test]
-    fn docker_env_args_dedupes_duplicate_keys_first_wins() {
-        // Guards against a caller that hand-builds entries and accidentally
-        // passes the same key twice. Docker accepts duplicate `-e` flags
-        // with last-write-wins, which is rarely what the caller meant.
-        let entries = vec![
-            EnvEntry::Inherit {
-                key: "GH_TOKEN".to_string(),
-                value: "ghp_first".to_string(),
-            },
-            EnvEntry::Literal {
-                key: "GH_TOKEN".to_string(),
-                value: "literal_should_be_skipped".to_string(),
-            },
-            EnvEntry::Inherit {
-                key: "OTHER".to_string(),
-                value: "kept".to_string(),
-            },
-        ];
-        let (argv, inherit) = docker_env_args(&entries);
-        // First GH_TOKEN entry wins; the literal duplicate is dropped.
+        let settings = std::path::Path::new("/workspace/project/.prime/agent/settings.json");
+        config
+            .anonymous_volumes
+            .push("/workspace/project/.prime".to_string());
+        assert_eq!(config.host_path_for_container_path(settings, false), None);
+
+        config.anonymous_volumes.clear();
+        config.named_ignore_volumes.push(NamedVolumeMount {
+            volume_name: "aoe-prime-shadow".to_string(),
+            container_path: "/workspace/project/.prime".to_string(),
+        });
+        assert_eq!(config.host_path_for_container_path(settings, false), None);
         assert_eq!(
-            argv,
-            vec![
-                "-e".to_string(),
-                "GH_TOKEN".to_string(),
-                "-e".to_string(),
-                "OTHER".to_string(),
-            ]
-        );
-        assert_eq!(
-            inherit,
-            vec![
-                ("GH_TOKEN".to_string(), "ghp_first".to_string()),
-                ("OTHER".to_string(), "kept".to_string()),
-            ]
-        );
-        assert!(
-            !argv.iter().any(|a| a.contains("literal_should_be_skipped")),
-            "duplicate key's value leaked into argv"
+            config.host_path_for_container_path(source, false),
+            Some(std::path::PathBuf::from("/host/project/src/lib.rs"))
         );
     }
 }

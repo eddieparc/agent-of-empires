@@ -1,13 +1,8 @@
-//! REST handlers for runtime log-level control.
-//!
-//! Two endpoints under `/api/log-level`:
-//!   - GET → current filter directive, reload availability
-//!   - PATCH → swap filter via `{level}` (expanded to known roots) or
-//!     `{filter}` (raw EnvFilter syntax with regex disabled)
-//!
-//! Backed by the process-global `FilterController` in `crate::logging`,
-//! not `AppState`. Same module is reused by the runner subprocess so
-//! a future runner-side IPC can swap filters with identical semantics.
+//! REST handlers for runtime log-level control, backed by the process-global
+//! `FilterController` in `crate::logging` rather than `AppState`. `PATCH` swaps
+//! the filter via `{level}` (expanded to known roots) or `{filter}` (raw
+//! EnvFilter syntax with regex disabled). The runner subprocess reuses this
+//! module so a future runner-side IPC gets identical semantics.
 
 use std::sync::Arc;
 
@@ -56,6 +51,13 @@ pub async fn patch_log_level(
     if state.read_only {
         return Err((StatusCode::FORBIDDEN, "Server is in read-only mode".into()));
     }
+    // Runtime log-verbosity is an ops control with no CityHall surface.
+    if state.cityhall_mode {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Disabled in CityHall client mode".into(),
+        ));
+    }
     let Json(req) = req.map_err(|rej| (rej.status(), rej.body_text()))?;
     let result = match (req.level.as_deref(), req.filter.as_deref()) {
         (Some(_), Some(_)) => {
@@ -84,7 +86,7 @@ pub async fn patch_log_level(
 
     match result {
         Ok(swap) => {
-            // Skip the log and persist on a no-op swap so an unchanged
+            // Skip the log and persist on a no-op swap, so an unchanged
             // directive cannot feed the file-watch loop (#1894).
             if swap.changed {
                 tracing::info!(

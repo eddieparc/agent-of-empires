@@ -1,6 +1,7 @@
 //! Rendering for the diff view
 
 use ratatui::{
+    buffer::CellWidth,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -11,58 +12,72 @@ use ratatui::{
     Frame,
 };
 use similar::ChangeTag;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::DiffView;
+use super::{BranchPickerMouse, DiffView};
 use crate::git::diff::FileStatus;
 use crate::tui::styles::Theme;
 
-/// Truncate a string from the left, adding an ellipsis prefix if it doesn't fit.
+/// Display width as the renderer measures it: per grapheme cluster, with graphemes
+/// containing control characters dropped.
+fn grapheme_width(g: &str) -> usize {
+    if g.contains(char::is_control) {
+        return 0;
+    }
+    g.cell_width() as usize
+}
+
+/// Truncate a string from the left by display width, adding an ellipsis prefix if it
+/// doesn't fit. Never splits a grapheme cluster.
 fn truncate_left(s: &str, max_width: usize) -> String {
-    if s.len() <= max_width {
+    if s.graphemes(true).map(grapheme_width).sum::<usize>() <= max_width {
         return s.to_string();
     }
     if max_width <= 1 {
         return ".".to_string();
     }
-    // "..." + tail of the string
-    let tail_len = max_width.saturating_sub(1);
-    let start = s.len() - tail_len;
-    format!("\u{2026}{}", &s[start..])
+    let budget = max_width - 1;
+    let mut used = 0;
+    let mut start = s.len();
+    for (idx, g) in s.grapheme_indices(true).rev() {
+        used += grapheme_width(g);
+        if used > budget {
+            break;
+        }
+        start = idx;
+    }
+    let skip = s[start..]
+        .graphemes(true)
+        .take_while(|g| grapheme_width(g) == 0)
+        .map(str::len)
+        .sum::<usize>();
+    let tail = &s[start + skip..];
+    format!("\u{2026}{tail}")
 }
 
 impl DiffView {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Clear the area
         frame.render_widget(Clear, area);
-
-        // If branch select dialog is open, render it
         if self.branch_select.is_some() {
             self.render_with_branch_dialog(frame, area, theme);
-            return;
+        } else {
+            let layout = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(10),
+                    Constraint::Length(3),
+                ])
+                .split(area);
+            self.render_header(frame, layout[0], theme);
+            self.render_content(frame, layout[1], theme);
+            self.render_footer(frame, layout[2], theme);
+            if self.show_help {
+                self.render_help(frame, area, theme);
+            }
         }
-
-        // Main layout: header, content, footer
-        let layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3), // Header
-                Constraint::Min(10),   // Content
-                Constraint::Length(3), // Footer
-            ])
-            .split(area);
-
-        self.render_header(frame, layout[0], theme);
-        self.render_content(frame, layout[1], theme);
-        self.render_footer(frame, layout[2], theme);
-
-        // Render help overlay if active
-        if self.show_help {
-            self.render_help(frame, area, theme);
-        }
-
-        // Render warning dialog on top of everything
-        if let Some(ref mut dialog) = self.warning_dialog {
+        if let Some(dialog) = &mut self.warning_dialog {
             dialog.render(frame, area, theme);
         }
     }
@@ -93,6 +108,20 @@ impl DiffView {
             ),
             Span::styled("vs ", Style::default().fg(theme.dimmed)),
             Span::styled(&self.base_branch, Style::default().fg(theme.accent)),
+            Span::styled(
+                if self.base_save.is_some()
+                    && self.base_save_branch.as_deref() != Some(self.base_branch.as_str())
+                {
+                    " [not saved; prior save pending]"
+                } else if self.base_save.is_some() {
+                    " [saving]"
+                } else if self.base_unsaved {
+                    " [not saved]"
+                } else {
+                    ""
+                },
+                Style::default().fg(theme.waiting),
+            ),
             Span::styled("  |  ", Style::default().fg(theme.border)),
             Span::styled(
                 format!("{} changed", file_count),
@@ -150,6 +179,10 @@ impl DiffView {
             return;
         }
 
+        self.ensure_selected_file_visible_in_list(inner.height as usize);
+        let start = self.file_list_scroll_offset;
+        let visible_rows = inner.height as usize;
+
         // Available width for the file path text (subtract borders, padding, prefix, status)
         let max_path_width = inner.width.saturating_sub(4) as usize; // "  M " = 4 chars
 
@@ -157,6 +190,8 @@ impl DiffView {
             .files
             .iter()
             .enumerate()
+            .skip(start)
+            .take(visible_rows)
             .map(|(i, file)| {
                 let is_selected = i == self.selected_file;
 
@@ -213,13 +248,13 @@ impl DiffView {
     /// Build one side of a split row: right-justified line number, a +/-/space
     /// marker, and content truncated to `content_w` columns. `None` renders an
     /// empty cell of the same width.
-    fn split_cell<'a>(
-        line: Option<&'a crate::git::diff::DiffLine>,
+    fn split_cell(
+        line: Option<&crate::git::diff::DiffLine>,
         is_left: bool,
         num_width: usize,
         content_w: usize,
         theme: &Theme,
-    ) -> Vec<Span<'a>> {
+    ) -> Vec<Span<'static>> {
         // Every cell occupies exactly this width (line number + space + marker
         // + padded content) so both columns line up and the divider draws as a
         // straight vertical line regardless of content length.
@@ -274,9 +309,19 @@ impl DiffView {
     }
 
     fn render_diff_content(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let markdown_mode = self
+            .markdown_available()
+            .then_some(if self.markdown_rendered {
+                "Rendered"
+            } else {
+                "Raw"
+            });
         let title = self
             .selected_file()
-            .map(|f| format!(" {} ", f.path.display()))
+            .map(|f| match markdown_mode {
+                Some(mode) => format!(" {} · {mode} ", f.path.display()),
+                None => format!(" {} ", f.path.display()),
+            })
             .unwrap_or_else(|| " Diff ".to_string());
 
         let block = Block::default()
@@ -287,6 +332,14 @@ impl DiffView {
 
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        let markdown_lines = self
+            .current_markdown_source()
+            .map(|source| crate::tui::markdown::render_wrapped(source, inner.width));
+        if let Some(lines) = markdown_lines {
+            self.render_scrollable_lines(frame, area, inner, lines);
+            return;
+        }
 
         if let Some(file) = self.files.get(self.selected_file) {
             if let Some(diff) = self.diff_cache.get(&file.path) {
@@ -367,7 +420,7 @@ impl DiffView {
                                     Style::default().fg(theme.dimmed),
                                 ),
                                 Span::styled(prefix, style),
-                                Span::styled(content, style),
+                                Span::styled(content.to_string(), style),
                             ]));
                         }
                     }
@@ -375,40 +428,7 @@ impl DiffView {
                     lines.push(Line::from(""));
                 }
 
-                // Update dimensions from actual content
-                let total_lines = lines.len();
-                let visible_lines = inner.height as usize;
-                self.total_lines = total_lines as u16;
-                self.visible_lines = visible_lines as u16;
-
-                // Clamp scroll offset to valid range
-                let max_scroll = total_lines.saturating_sub(visible_lines);
-                if (self.scroll_offset as usize) > max_scroll {
-                    self.scroll_offset = max_scroll as u16;
-                }
-
-                // Apply scrolling
-                let scroll = self.scroll_offset as usize;
-                let visible: Vec<Line> =
-                    lines.into_iter().skip(scroll).take(visible_lines).collect();
-
-                let paragraph = Paragraph::new(visible);
-                frame.render_widget(paragraph, inner);
-
-                // Render scrollbar
-                if total_lines > visible_lines {
-                    let scrollbar_area = Rect {
-                        x: area.x + area.width - 1,
-                        y: area.y + 1,
-                        width: 1,
-                        height: area.height.saturating_sub(2),
-                    };
-                    let mut scrollbar_state = ScrollbarState::new(max_scroll + 1).position(scroll);
-                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                        .begin_symbol(Some("↑"))
-                        .end_symbol(Some("↓"));
-                    frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
-                }
+                self.render_scrollable_lines(frame, area, inner, lines);
             } else {
                 let msg =
                     Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
@@ -417,6 +437,42 @@ impl DiffView {
         } else {
             let msg = Paragraph::new("No file selected").style(Style::default().fg(theme.dimmed));
             frame.render_widget(msg, inner);
+        }
+    }
+
+    fn render_scrollable_lines<'a>(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        inner: Rect,
+        lines: Vec<Line<'a>>,
+    ) {
+        let total_lines = lines.len();
+        let visible_lines = inner.height as usize;
+        self.total_lines = total_lines.min(u16::MAX as usize) as u16;
+        self.visible_lines = inner.height;
+
+        let max_scroll = total_lines.saturating_sub(visible_lines);
+        if (self.scroll_offset as usize) > max_scroll {
+            self.scroll_offset = max_scroll.min(u16::MAX as usize) as u16;
+        }
+
+        let scroll = self.scroll_offset as usize;
+        let visible: Vec<Line> = lines.into_iter().skip(scroll).take(visible_lines).collect();
+        frame.render_widget(Paragraph::new(visible), inner);
+
+        if total_lines > visible_lines {
+            let scrollbar_area = Rect {
+                x: area.x + area.width - 1,
+                y: area.y + 1,
+                width: 1,
+                height: area.height.saturating_sub(2),
+            };
+            let mut scrollbar_state = ScrollbarState::new(max_scroll + 1).position(scroll);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("↑"))
+                .end_symbol(Some("↓"));
+            frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
         }
     }
 
@@ -441,6 +497,22 @@ impl DiffView {
                 Span::styled(": resize  ", Style::default().fg(theme.dimmed)),
                 Span::styled("scroll", Style::default().fg(theme.accent)),
                 Span::styled(": diff  ", Style::default().fg(theme.dimmed)),
+                Span::styled(
+                    if self.markdown_available() { "m" } else { "" },
+                    Style::default().fg(theme.accent),
+                ),
+                Span::styled(
+                    if self.markdown_available() {
+                        if self.markdown_rendered {
+                            ": raw  "
+                        } else {
+                            ": rendered  "
+                        }
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(theme.dimmed),
+                ),
                 Span::styled("e/Enter", Style::default().fg(theme.accent)),
                 Span::styled(": edit  ", Style::default().fg(theme.dimmed)),
                 Span::styled("b", Style::default().fg(theme.accent)),
@@ -504,6 +576,11 @@ impl DiffView {
         };
 
         frame.render_widget(Clear, dialog_area);
+        let mut mouse = BranchPickerMouse {
+            dialog: dialog_area,
+            hover: std::mem::take(&mut self.branch_mouse.hover),
+            ..Default::default()
+        };
 
         let block = Block::default()
             .title(" Select Branch ")
@@ -523,7 +600,9 @@ impl DiffView {
 
         let mut lines: Vec<Line> = Vec::new();
 
+        let row_at = |line: usize| Rect::new(inner.x, inner.y + line as u16, inner.width, 1);
         if scroll.has_more_above {
+            mouse.more_above = row_at(lines.len());
             lines.push(Line::from(Span::styled(
                 format!("  [{} more above]", scroll.scroll_offset),
                 Style::default().fg(theme.dimmed),
@@ -551,6 +630,7 @@ impl DiffView {
             let prefix = if is_selected { "> " } else { "  " };
             let suffix = if is_current { " (current)" } else { "" };
 
+            mouse.rows.push((i, row_at(lines.len())));
             lines.push(Line::from(vec![
                 Span::styled(prefix, style),
                 Span::styled(branch.as_str(), style),
@@ -563,6 +643,7 @@ impl DiffView {
                 .branches
                 .len()
                 .saturating_sub(scroll.scroll_offset + scroll.list_visible);
+            mouse.more_below = row_at(lines.len());
             lines.push(Line::from(Span::styled(
                 format!("  [{} more below]", remaining),
                 Style::default().fg(theme.dimmed),
@@ -570,6 +651,10 @@ impl DiffView {
         }
 
         frame.render_widget(Paragraph::new(lines), inner);
+        if let Some(rect) = mouse.hover.current_in(&mouse.rects()) {
+            crate::tui::components::hover::paint_hover_bg(frame, rect, theme.selection);
+        }
+        self.branch_mouse = mouse;
 
         // Render scrollbar when branches overflow, matching the diff content pane style
         if state.branches.len() > inner.height as usize {
@@ -639,6 +724,7 @@ impl DiffView {
                     ("r", "Refresh diff"),
                     ("y", "Copy file path to clipboard"),
                     ("s", "Toggle side-by-side (split) layout"),
+                    ("m", "Toggle Markdown rendered/raw"),
                 ],
             ),
             (
@@ -673,228 +759,364 @@ impl DiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::diff::{DiffFile, DiffHunk, DiffLine, FileContents, FileDiff};
     use crate::tui::diff::BranchSelectState;
     use crate::tui::styles::load_theme;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::path::PathBuf;
 
-    fn make_view_with_branches(branches: Vec<String>, selected: usize) -> DiffView {
+    #[test]
+    fn truncate_left_cuts_on_display_width_and_char_boundaries() {
+        // (input, max_width, expected)
+        let cases = [
+            ("src/main.rs", 20, "src/main.rs"),
+            ("src/main.rs", 8, "\u{2026}main.rs"),
+            ("src/main.rs", 1, "."),
+            (
+                "\u{65e5}\u{672c}\u{8a9e}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}.rs",
+                8,
+                "\u{2026}\u{30a4}\u{30eb}.rs",
+            ),
+            (
+                "dir/\u{1f980}\u{1f980}\u{1f980}.rs",
+                6,
+                "\u{2026}\u{1f980}.rs",
+            ),
+            // A combining mark is never left orphaned at the cut.
+            ("abce\u{301}f", 2, "\u{2026}f"),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                4,
+                "\u{2026}e\u{301}e\u{301}e\u{301}",
+            ),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                3,
+                "\u{2026}e\u{301}e\u{301}",
+            ),
+            // A VS16 emoji sequence widens only as a whole.
+            ("dir/\u{2764}\u{fe0f}.rs", 5, "\u{2026}.rs"),
+            // Renderer counts each halfwidth voiced mark as a cell: fits by whole-string
+            // width (4) but needs 8 cells, so it must truncate.
+            (
+                "\u{ff76}\u{ff9e}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+                7,
+                "\u{2026}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+            ),
+            // Control characters are dropped by the renderer, so they measure as zero.
+            ("a\tb.rs", 8, "a\tb.rs"),
+            ("dir/long\tname.rs", 8, "\u{2026}name.rs"),
+            ("dir/\u{2d4f}\u{2d7f}\u{2d3e}.rs", 5, "\u{2026}\u{2d3e}.rs"),
+        ];
+        for (input, max, expected) in cases {
+            let got = truncate_left(input, max);
+            assert_eq!(got, expected, "{input:?} at {max}");
+            assert!(
+                got.graphemes(true).map(grapheme_width).sum::<usize>() <= max.max(1),
+                "{input:?} at {max}: {got:?}"
+            );
+        }
+    }
+
+    fn render_to_string(view: &mut DiffView, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let theme = load_theme("empire");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                view.render(f, area, &theme);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn branch_dialog(branches: Vec<String>) -> String {
         let mut view = DiffView::test_default();
-        view.branch_select = Some(BranchSelectState { branches, selected });
+        view.branch_select = Some(BranchSelectState {
+            branches,
+            selected: 0,
+        });
+        render_to_string(&mut view, 80, 24)
+    }
+
+    fn diff_file(path: &str) -> DiffFile {
+        DiffFile {
+            path: PathBuf::from(path),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 0,
+        }
+    }
+
+    /// A one-hunk diff over `lines`, each `(tag, old_line_num, new_line_num,
+    /// content)`; the trailing newline is added here.
+    fn file_diff(
+        file: DiffFile,
+        lines: Vec<(ChangeTag, Option<usize>, Option<usize>, &str)>,
+    ) -> FileDiff {
+        let old_lines = lines.iter().filter(|l| l.1.is_some()).count();
+        let new_lines = lines.iter().filter(|l| l.2.is_some()).count();
+        FileDiff {
+            file,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines,
+                new_start: 1,
+                new_lines,
+                lines: lines
+                    .into_iter()
+                    .map(|(tag, old_line_num, new_line_num, content)| DiffLine {
+                        tag,
+                        old_line_num,
+                        new_line_num,
+                        content: format!("{content}\n"),
+                    })
+                    .collect(),
+            }],
+            is_binary: false,
+        }
+    }
+
+    /// A view with `file` selected and its diff already cached.
+    fn view_showing(file: DiffFile, diff: FileDiff) -> DiffView {
+        let mut view = DiffView::test_default();
+        view.diff_cache.insert(file.path.clone(), diff);
+        view.files = vec![file];
+        view.selected_file = 0;
         view
     }
 
-    fn render_dialog_to_string(view: &mut DiffView) -> String {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let theme = load_theme("empire");
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                view.render(f, area, &theme);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
+    fn markdown_contents(path: &str, status: FileStatus, old: &str, new: &str) -> FileContents {
+        FileContents {
+            path: PathBuf::from(path),
+            old_path: None,
+            status,
+            old_content: old.to_string(),
+            new_content: new.to_string(),
+            patch: String::new(),
+            is_binary: false,
         }
-        out
     }
 
+    /// A branch list that fits shows no indicators; one that overflows shows
+    /// "more below" until the cursor walks down, and then "more above" with the
+    /// selection still on screen.
     #[test]
-    fn branch_select_shows_more_below_when_overflowing() {
-        let branches: Vec<String> = (0..40).map(|i| format!("branch-{:02}", i)).collect();
-        let mut view = make_view_with_branches(branches, 0);
-        let out = render_dialog_to_string(&mut view);
-        assert!(
-            out.contains("more below"),
-            "expected '[N more below]' indicator when branches overflow dialog, got:\n{out}"
-        );
+    fn branch_select_indicators_track_the_cursor() {
+        let out = branch_dialog((0..3).map(|i| format!("br-{i}")).collect());
+        assert!(!out.contains("more above") && !out.contains("more below"));
+        for want in ["br-0", "br-1", "br-2"] {
+            assert!(out.contains(want), "got:\n{out}");
+        }
+
+        let branches: Vec<String> = (0..40).map(|i| format!("branch-{i:02}")).collect();
+        let out = branch_dialog(branches.clone());
+        assert!(out.contains("more below"), "got:\n{out}");
         assert!(!out.contains("more above"));
-    }
 
-    #[test]
-    fn branch_select_shows_more_above_when_cursor_near_end() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let branches: Vec<String> = (0..40).map(|i| format!("branch-{:02}", i)).collect();
-        let mut view = make_view_with_branches(branches, 0);
-
-        // Walk cursor to the last branch.
+        let mut view = DiffView::test_default();
+        view.branch_select = Some(BranchSelectState {
+            branches,
+            selected: 0,
+        });
         for _ in 0..39 {
             view.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         }
-
-        let out = render_dialog_to_string(&mut view);
-        assert!(
-            out.contains("more above"),
-            "expected '[N more above]' indicator when cursor is near end, got:\n{out}"
-        );
+        let out = render_to_string(&mut view, 80, 24);
+        assert!(out.contains("more above"), "got:\n{out}");
         assert!(!out.contains("more below"));
-        // Selected branch (last one) must be visible.
         assert!(
             out.contains("branch-39"),
-            "selected branch must be rendered, got:\n{out}"
+            "selection must stay visible:\n{out}"
         );
     }
 
-    fn render_diff_to_string(view: &mut DiffView, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let theme = load_theme("empire");
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                view.render(f, area, &theme);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
+    #[test]
+    fn branch_picker_rows_indicators_and_outside_take_clicks() {
+        use crate::tui::dialogs::test_render::{draw, find};
+        let open = || {
+            let mut view = DiffView::test_default();
+            view.branch_select = Some(BranchSelectState {
+                branches: (0..40).map(|i| format!("branch-{i:02}")).collect(),
+                selected: 0,
+            });
+            view
+        };
+
+        let mut view = open();
+        let buf = draw(80, 24, |f, theme| view.render(f, f.area(), theme));
+        let (x, y) = find(&buf, "branch-02");
+        assert!(view.handle_hover(x, y));
+        assert_eq!(
+            view.branch_select.as_ref().unwrap().selected,
+            0,
+            "hover only tints"
+        );
+        view.handle_click(x, y);
+        assert!(view.branch_select.is_none());
+        assert_eq!(view.base_branch, "branch-02", "a row applies like Enter");
+
+        let mut view = open();
+        let buf = draw(80, 24, |f, theme| view.render(f, f.area(), theme));
+        let (x, y) = find(&buf, "more below");
+        view.handle_click(x, y);
+        assert_eq!(view.branch_select.as_ref().unwrap().selected, 1);
+        view.handle_click(0, 0);
+        assert!(view.branch_select.is_none(), "outside closes like Esc");
+        assert_eq!(view.base_branch, "main");
+    }
+
+    /// Markdown files render as prose by default, with the source markers gone,
+    /// and a deleted one falls back to its base content.
+    #[test]
+    fn markdown_files_render_formatted_by_default() {
+        let mut view = DiffView::test_default();
+        view.files = vec![diff_file("README.md")];
+        view.file_contents_cache.insert(
+            PathBuf::from("README.md"),
+            markdown_contents(
+                "README.md",
+                FileStatus::Modified,
+                "",
+                "# Preview\n\n- first item\n\n**bold** and `code`",
+            ),
+        );
+        let out = render_to_string(&mut view, 120, 24);
+        for want in [
+            "README.md \u{b7} Rendered",
+            "Preview",
+            "\u{2022} first item",
+        ] {
+            assert!(out.contains(want), "got:\n{out}");
         }
-        out
+        for leaked in ["# Preview", "**bold**", "`"] {
+            assert!(!out.contains(leaked), "{leaked} leaked:\n{out}");
+        }
+
+        let mut file = diff_file("removed.markdown");
+        file.status = FileStatus::Deleted;
+        let mut view = DiffView::test_default();
+        view.files = vec![file];
+        view.file_contents_cache.insert(
+            PathBuf::from("removed.markdown"),
+            markdown_contents(
+                "removed.markdown",
+                FileStatus::Deleted,
+                "# Before deletion",
+                "",
+            ),
+        );
+        let out = render_to_string(&mut view, 120, 24);
+        assert!(out.contains("Before deletion"), "got:\n{out}");
+        assert!(!out.contains("# Before deletion"), "got:\n{out}");
     }
 
     #[test]
-    fn split_view_renders_divider_and_both_sides() {
-        use crate::git::diff::{DiffFile, DiffHunk, DiffLine, FileDiff};
-        use std::path::PathBuf;
-
-        let path = PathBuf::from("example.txt");
-        let file = DiffFile {
-            path: path.clone(),
-            old_path: None,
-            status: FileStatus::Modified,
-            additions: 1,
-            deletions: 1,
-        };
-        let diff = FileDiff {
-            file: file.clone(),
-            hunks: vec![DiffHunk {
-                old_start: 1,
-                old_lines: 1,
-                new_start: 1,
-                new_lines: 1,
-                lines: vec![
-                    DiffLine {
-                        tag: ChangeTag::Delete,
-                        old_line_num: Some(1),
-                        new_line_num: None,
-                        content: "OLDCONTENT\n".to_string(),
-                    },
-                    DiffLine {
-                        tag: ChangeTag::Insert,
-                        old_line_num: None,
-                        new_line_num: Some(1),
-                        content: "NEWCONTENT\n".to_string(),
-                    },
-                ],
-            }],
-            is_binary: false,
-        };
-
-        let mut view = DiffView::test_default();
-        view.files = vec![file];
-        view.selected_file = 0;
-        view.diff_cache.insert(path, diff);
-        view.split_view = true;
-
-        let out = render_diff_to_string(&mut view, 120, 24);
-        assert!(
-            out.contains('\u{2502}'),
-            "expected the split divider, got:\n{out}"
+    fn raw_markdown_mode_renders_the_ordinary_diff() {
+        let file = diff_file("README.md");
+        let diff = file_diff(
+            file.clone(),
+            vec![(ChangeTag::Insert, None, Some(1), "# Raw heading")],
         );
-        assert!(
-            out.contains("OLDCONTENT"),
-            "expected old content on left side, got:\n{out}"
+        let mut view = view_showing(file, diff);
+        view.markdown_rendered = false;
+        view.file_contents_cache.insert(
+            PathBuf::from("README.md"),
+            markdown_contents("README.md", FileStatus::Modified, "", "# Raw heading"),
         );
-        assert!(
-            out.contains("NEWCONTENT"),
-            "expected new content on right side, got:\n{out}"
-        );
+
+        let out = render_to_string(&mut view, 120, 24);
+        for want in ["README.md \u{b7} Raw", "# Raw heading", "@@ -1,0 +1,1 @@"] {
+            assert!(out.contains(want), "got:\n{out}");
+        }
     }
 
     #[test]
-    fn split_view_aligns_divider_into_one_column() {
-        use crate::git::diff::{DiffFile, DiffHunk, DiffLine, FileDiff};
-        use std::path::PathBuf;
-
-        let path = PathBuf::from("a.txt");
-        let dl = |tag, o: Option<usize>, n: Option<usize>, c: &str| DiffLine {
-            tag,
-            old_line_num: o,
-            new_line_num: n,
-            content: format!("{c}\n"),
-        };
-        let file = DiffFile {
-            path: path.clone(),
-            old_path: None,
-            status: FileStatus::Modified,
-            additions: 1,
-            deletions: 1,
-        };
-        let diff = FileDiff {
-            file: file.clone(),
-            hunks: vec![DiffHunk {
-                old_start: 1,
-                old_lines: 3,
-                new_start: 1,
-                new_lines: 3,
-                lines: vec![
-                    // Deliberately varied left-content lengths: an unpadded
-                    // column would put the divider at different offsets.
-                    dl(ChangeTag::Equal, Some(1), Some(1), "short"),
-                    dl(
-                        ChangeTag::Delete,
-                        Some(2),
-                        None,
-                        "a considerably longer line of content",
-                    ),
-                    dl(ChangeTag::Insert, None, Some(2), "x"),
-                    dl(ChangeTag::Equal, Some(3), Some(3), "mid length"),
-                ],
-            }],
-            is_binary: false,
-        };
-
+    fn file_list_keeps_the_selected_file_visible_after_scroll() {
+        let selected = diff_file("src/file_14.rs");
+        let diff = file_diff(
+            selected.clone(),
+            vec![(
+                ChangeTag::Equal,
+                Some(1),
+                Some(1),
+                "selected file diff content",
+            )],
+        );
         let mut view = DiffView::test_default();
-        view.files = vec![file];
-        view.selected_file = 0;
-        view.diff_cache.insert(path, diff);
+        view.diff_cache.insert(selected.path.clone(), diff);
+        view.files = (0..20)
+            .map(|i| diff_file(&format!("src/file_{i:02}.rs")))
+            .collect();
+        view.selected_file = 14;
+
+        let out = render_to_string(&mut view, 100, 16);
+        assert!(out.contains("> M src/file_14.rs"), "got:\n{out}");
+        assert!(out.contains("selected file diff content"), "got:\n{out}");
+    }
+
+    #[test]
+    fn split_view_renders_both_sides_around_one_divider() {
+        let file = diff_file("example.txt");
+        let diff = file_diff(
+            file.clone(),
+            vec![
+                (ChangeTag::Delete, Some(1), None, "OLDCONTENT"),
+                (ChangeTag::Insert, None, Some(1), "NEWCONTENT"),
+            ],
+        );
+        let mut view = view_showing(file, diff);
         view.split_view = true;
 
-        let out = render_diff_to_string(&mut view, 200, 20);
-        // The split divider is rendered as " | " (space-pipe-space); panel
-        // borders never have spaces on both sides, so this finds only the
-        // split dividers. Every one must sit in the same column.
+        let out = render_to_string(&mut view, 120, 24);
+        for want in ["\u{2502}", "OLDCONTENT", "NEWCONTENT"] {
+            assert!(out.contains(want), "got:\n{out}");
+        }
+    }
+
+    /// Deliberately varied left-content lengths: an unpadded column would put
+    /// the divider at different offsets. The divider is " | " (spaces on both
+    /// sides), which panel borders never are, so the search finds only splits.
+    #[test]
+    fn split_view_aligns_every_divider_into_one_column() {
+        let file = diff_file("a.txt");
+        let diff = file_diff(
+            file.clone(),
+            vec![
+                (ChangeTag::Equal, Some(1), Some(1), "short"),
+                (
+                    ChangeTag::Delete,
+                    Some(2),
+                    None,
+                    "a considerably longer line of content",
+                ),
+                (ChangeTag::Insert, None, Some(2), "x"),
+                (ChangeTag::Equal, Some(3), Some(3), "mid length"),
+            ],
+        );
+        let mut view = view_showing(file, diff);
+        view.split_view = true;
+
+        let out = render_to_string(&mut view, 200, 20);
         let cols: Vec<usize> = out.lines().filter_map(|l| l.find(" \u{2502} ")).collect();
         assert!(
             cols.len() >= 3,
-            "expected a divider on each split row, got {cols:?}:\n{out}"
+            "expected a divider per split row: {cols:?}"
         );
         assert!(
             cols.iter().all(|&c| c == cols[0]),
-            "split divider must align into one column, got {cols:?}:\n{out}"
+            "dividers must align: {cols:?}\n{out}"
         );
-    }
-
-    #[test]
-    fn branch_select_no_indicators_when_fits() {
-        let branches: Vec<String> = (0..3).map(|i| format!("br-{i}")).collect();
-        let mut view = make_view_with_branches(branches, 0);
-        let out = render_dialog_to_string(&mut view);
-        assert!(!out.contains("more above"));
-        assert!(!out.contains("more below"));
-        assert!(out.contains("br-0"));
-        assert!(out.contains("br-1"));
-        assert!(out.contains("br-2"));
     }
 }

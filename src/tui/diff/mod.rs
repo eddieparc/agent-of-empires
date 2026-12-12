@@ -6,15 +6,13 @@ mod split;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use crate::file_watch::FileWatchService;
 use crate::git::diff::{
-    check_merge_base_status, compute_changed_files, compute_file_diff, get_default_base_ref,
-    list_branches, DiffFile, FileDiff,
+    check_merge_base_status, compute_changed_files, compute_file_contents, compute_file_diff,
+    get_default_base_ref, list_branches, DiffFile, FileContents, FileDiff, FileStatus,
 };
-use crate::session::config::{load_config, save_config};
-use crate::session::{load_profile_config, resolve_config_or_warn, save_profile_config, Config};
+use crate::session::config::{update_app_state, update_config};
+use crate::session::{resolve_config_or_warn, update_profile_config, Config};
 use crate::tui::dialogs::InfoDialog;
 
 pub use input::DiffAction;
@@ -26,9 +24,29 @@ pub struct BranchSelectState {
     pub selected: usize,
 }
 
-/// The diff view state
+/// The branch picker's click targets from the last frame.
+#[derive(Default)]
+pub(crate) struct BranchPickerMouse {
+    pub(crate) dialog: ratatui::layout::Rect,
+    /// `(branch index, rect)` per drawn branch row.
+    pub(crate) rows: Vec<(usize, ratatui::layout::Rect)>,
+    /// The `[N more above]` / `[N more below]` rows, zero-sized when absent.
+    pub(crate) more_above: ratatui::layout::Rect,
+    pub(crate) more_below: ratatui::layout::Rect,
+    /// Visual only: the list's scroll follows the selection, so moving it
+    /// on hover would slide rows out from under the pointer.
+    pub(crate) hover: crate::tui::components::hover::HoverState,
+}
+
+impl BranchPickerMouse {
+    pub(crate) fn rects(&self) -> Vec<ratatui::layout::Rect> {
+        let mut rects = crate::tui::dialogs::target_rects(&self.rows);
+        rects.extend([self.more_above, self.more_below]);
+        rects
+    }
+}
+
 pub struct DiffView {
-    /// Path to the repository root
     pub(crate) repo_path: PathBuf,
 
     /// Session id this diff view belongs to. None when opened in a
@@ -40,43 +58,40 @@ pub struct DiffView {
     /// persisting the base-branch override.
     pub(crate) profile: String,
 
-    /// Base branch to compare against
     pub(crate) base_branch: String,
 
-    /// List of changed files
     pub(crate) files: Vec<DiffFile>,
 
-    /// Currently selected file index
     pub(crate) selected_file: usize,
 
-    /// Cached file diffs
     pub(crate) diff_cache: HashMap<PathBuf, FileDiff>,
 
-    /// Scroll offset for the diff content
+    /// Cached old/new file bodies used by rendered Markdown mode.
+    pub(crate) file_contents_cache: HashMap<PathBuf, FileContents>,
+
+    /// Show Markdown files as rendered prose instead of their raw diff.
+    pub(crate) markdown_rendered: bool,
+
     pub(crate) scroll_offset: u16,
 
     /// Number of visible lines (set during render)
     pub(crate) visible_lines: u16,
 
-    /// Total lines in current diff
     pub(crate) total_lines: u16,
 
-    /// Branch selection dialog state
     pub(crate) branch_select: Option<BranchSelectState>,
 
-    /// Error message to display
+    pub(crate) branch_mouse: BranchPickerMouse,
+
     pub(crate) error_message: Option<String>,
 
-    /// Success message to display
     pub(crate) success_message: Option<String>,
 
-    /// Context lines for diff
     pub(crate) context_lines: usize,
 
     /// Render the selected file's diff side-by-side instead of unified.
     pub(crate) split_view: bool,
 
-    /// Show help overlay
     pub(crate) show_help: bool,
 
     /// Width of the file list panel (resizable with h/l)
@@ -85,23 +100,27 @@ pub struct DiffView {
     /// Warning dialog shown when merge-base can't be computed
     pub(crate) warning_dialog: Option<InfoDialog>,
 
-    /// Override that has been persisted to disk but not yet propagated
-    /// back to HomeView's in-memory `Instance.base_branch_override`.
-    /// HomeView consumes this after each key event via
-    /// `take_pending_override` and applies it to its cache; without
-    /// this hand-off, HomeView's next `commit` would overwrite the
-    /// disk value with its stale memory copy. See #1175.
+    /// Staged for HomeView to submit through the runtime after keyboard or mouse input.
     pub(crate) pending_override: Option<(String, Option<String>)>,
+    pub(crate) saved_base_branch: String,
+    pub(crate) base_save_epoch: Option<String>,
+    pub(crate) base_save_branch: Option<String>,
+    pub(crate) base_save: Option<
+        tokio::sync::oneshot::Receiver<
+            Result<crate::daemon::RuntimeCursor, crate::tui::session_feed::CommandFailure>,
+        >,
+    >,
+    pub(crate) base_unsaved: bool,
 
     /// Inner rect of the file-list panel, captured during `render`.
     /// Lets a click on a file row select it and a hover highlight it
     /// the same way `j`/`k` would.
     pub(crate) file_list_inner: ratatui::layout::Rect,
 
-    /// Process-wide file-watch primitive, threaded through to per-session
-    /// `Storage` writes so the local in-process Local fast path fires when
-    /// the diff view persists a `base_branch_override`.
-    pub(crate) file_watch: Arc<FileWatchService>,
+    /// First file index currently rendered in the file-list panel.
+    /// Keeps keyboard selection and mouse clicks aligned when the file list is
+    /// taller than the visible panel.
+    pub(crate) file_list_scroll_offset: usize,
 }
 
 impl DiffView {
@@ -109,23 +128,21 @@ impl DiffView {
     /// branch through the picker only mutates in-memory state. Callers
     /// that have a session id should use `new_for_session` so the
     /// override persists.
-    pub fn new(repo_path: PathBuf, file_watch: Arc<FileWatchService>) -> anyhow::Result<Self> {
-        Self::new_for_session(repo_path, None, String::new(), None, None, file_watch)
+    pub fn new(repo_path: PathBuf) -> anyhow::Result<Self> {
+        Self::new_for_session(repo_path, None, String::new(), None, None)
     }
 
     /// Create a diff view bound to a session. `base_override` (the
     /// session's persisted `base_branch_override`) wins over the
     /// worktree's recorded base branch (`worktree_base`), which wins
-    /// over the profile default and auto-detection. Subsequent calls
-    /// to `select_branch` persist the new ref back to the session
-    /// record.
+    /// over the profile default and auto-detection. A later
+    /// `select_branch` stages the new ref for the owner to persist.
     pub fn new_for_session(
         repo_path: PathBuf,
         session_id: Option<String>,
         profile: String,
         base_override: Option<String>,
         worktree_base: Option<String>,
-        file_watch: Arc<FileWatchService>,
     ) -> anyhow::Result<Self> {
         // Use the profile-merged config so a per-profile Diff override (e.g.
         // split_view) is honored on open. The session-agnostic path (empty
@@ -162,14 +179,17 @@ impl DiffView {
             repo_path,
             session_id,
             profile,
-            base_branch,
+            base_branch: base_branch.clone(),
             files: Vec::new(),
             selected_file: 0,
             diff_cache: HashMap::new(),
+            file_contents_cache: HashMap::new(),
+            markdown_rendered: true,
             scroll_offset: 0,
             visible_lines: 20,
             total_lines: 0,
             branch_select: None,
+            branch_mouse: BranchPickerMouse::default(),
             error_message: None,
             success_message: None,
             context_lines,
@@ -178,26 +198,37 @@ impl DiffView {
             file_list_width: config.app_state.diff_file_list_width.unwrap_or(35),
             warning_dialog,
             pending_override: None,
+            saved_base_branch: base_branch,
+            base_save_epoch: None,
+            base_save_branch: None,
+            base_save: None,
+            base_unsaved: false,
             file_list_inner: ratatui::layout::Rect::default(),
-            file_watch,
+            file_list_scroll_offset: 0,
         };
 
         view.refresh_files()?;
         Ok(view)
     }
 
-    /// Refresh the list of changed files
     pub fn refresh_files(&mut self) -> anyhow::Result<()> {
         self.files = compute_changed_files(&self.repo_path, &self.base_branch)?;
         self.diff_cache.clear();
+        self.file_contents_cache.clear();
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
+        }
+        if self.files.is_empty() {
+            self.file_list_scroll_offset = 0;
+        } else {
+            self.file_list_scroll_offset = self
+                .file_list_scroll_offset
+                .min(self.files.len().saturating_sub(1));
         }
         self.scroll_offset = 0;
         Ok(())
     }
 
-    /// Get the currently selected file
     pub fn selected_file(&self) -> Option<&DiffFile> {
         self.files.get(self.selected_file)
     }
@@ -217,7 +248,6 @@ impl DiffView {
         }
     }
 
-    /// Get or compute the diff for the selected file
     pub fn get_current_diff(&mut self) -> Option<&FileDiff> {
         let file = self.files.get(self.selected_file)?;
         let path = file.path.clone();
@@ -242,7 +272,73 @@ impl DiffView {
         self.diff_cache.get(&path)
     }
 
-    /// Open the branch selection dialog
+    /// Get or compute the old/new bodies for the selected Markdown file.
+    pub fn get_current_file_contents(&mut self) -> Option<&FileContents> {
+        let file = self.files.get(self.selected_file)?;
+        if !Self::is_markdown_path(&file.path) {
+            return None;
+        }
+        let path = file.path.clone();
+
+        if !self.file_contents_cache.contains_key(&path) {
+            match compute_file_contents(&self.repo_path, &path, &self.base_branch) {
+                Ok(contents) => {
+                    self.file_contents_cache.insert(path.clone(), contents);
+                }
+                Err(e) => {
+                    self.error_message = Some(format!("Failed to read file contents: {e}"));
+                    return None;
+                }
+            }
+        }
+
+        self.file_contents_cache.get(&path)
+    }
+
+    pub(crate) fn selected_file_is_markdown(&self) -> bool {
+        self.selected_file()
+            .is_some_and(|file| Self::is_markdown_path(&file.path))
+    }
+
+    pub(crate) fn markdown_available(&self) -> bool {
+        let Some(file) = self.selected_file() else {
+            return false;
+        };
+        Self::is_markdown_path(&file.path)
+            && self
+                .file_contents_cache
+                .get(&file.path)
+                .is_some_and(|contents| !contents.is_binary)
+    }
+
+    pub(crate) fn current_markdown_source(&self) -> Option<&str> {
+        if !self.markdown_rendered || !self.markdown_available() {
+            return None;
+        }
+        let file = self.selected_file()?;
+        let contents = self.file_contents_cache.get(&file.path)?;
+        Some(if contents.status == FileStatus::Deleted {
+            contents.old_content.as_str()
+        } else {
+            contents.new_content.as_str()
+        })
+    }
+
+    pub(crate) fn toggle_markdown_rendering(&mut self) {
+        if self.markdown_available() {
+            self.markdown_rendered = !self.markdown_rendered;
+            self.scroll_offset = 0;
+        }
+    }
+
+    fn is_markdown_path(path: &std::path::Path) -> bool {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+            })
+    }
+
     pub fn open_branch_select(&mut self) {
         match list_branches(&self.repo_path) {
             Ok(branches) => {
@@ -264,45 +360,83 @@ impl DiffView {
     /// comparison. Persistence failures only surface as a soft error
     /// message; the in-memory switch still applies. See #970.
     pub fn select_branch(&mut self, branch: String) {
+        self.base_unsaved = self.session_id.is_some();
         self.base_branch = branch;
         self.branch_select = None;
         self.warning_dialog = check_merge_base_status(&self.repo_path, &self.base_branch)
             .map(|msg| InfoDialog::new("Warning", &msg));
-        if let Err(e) = self.persist_base_override() {
-            self.error_message = Some(format!("Failed to persist base branch: {e}"));
+        if let Err(e) = self.stage_base_override() {
+            self.error_message = Some(format!("Failed to stage base branch: {e}"));
         }
         if let Err(e) = self.refresh_files() {
             self.error_message = Some(format!("Failed to refresh: {}", e));
         }
     }
 
-    fn persist_base_override(&mut self) -> anyhow::Result<()> {
+    /// Stage a base branch for HomeView; this view never writes session storage.
+    fn stage_base_override(&mut self) -> anyhow::Result<()> {
         let Some(session_id) = self.session_id.clone() else {
             return Ok(());
         };
-        let storage = crate::session::Storage::new(&self.profile, self.file_watch.clone())?;
-        let new_override = Some(self.base_branch.clone());
-        let id_for_closure = session_id.clone();
-        let new_override_for_closure = new_override.clone();
-        storage.update(|instances, _groups| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == id_for_closure) {
-                inst.base_branch_override = new_override_for_closure;
-            }
-            Ok(())
-        })?;
-        self.pending_override = Some((session_id, new_override));
+        self.pending_override = Some((session_id, Some(self.base_branch.clone())));
         Ok(())
     }
 
-    /// Drain a pending base-branch override that was just persisted to
-    /// disk. HomeView calls this after each key event so its in-memory
-    /// `Instance.base_branch_override` stays consistent with disk;
-    /// otherwise its next `commit` would overwrite the persisted value.
+    /// Consume the staged override exactly once for runtime submission.
     pub fn take_pending_override(&mut self) -> Option<(String, Option<String>)> {
         self.pending_override.take()
     }
+    pub(crate) fn base_not_saved(&mut self, message: &str) {
+        self.base_unsaved = true;
+        self.warning_dialog = Some(InfoDialog::sized_to_fit(
+            "Diff Base Not Saved",
+            &format!("{message}\n\nComparison remains an unsaved draft. Choose the branch again to save after resolving the refusal."),
+        ));
+    }
 
-    /// Navigate to next file
+    pub(crate) fn poll_base_save(
+        &mut self,
+        epoch: Option<&str>,
+        canonical_base: Option<&str>,
+    ) -> bool {
+        let Some(receiver) = &mut self.base_save else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(
+                crate::tui::session_feed::CommandFailure::Unknown("Save interrupted; outcome unknown. Resolve the row quarantine before submitting again.".into()),
+            ),
+        };
+        self.base_save = None;
+        match result {
+            Ok(cursor)
+                if self.base_save_epoch.as_deref() == Some(cursor.epoch.as_str())
+                    && epoch == Some(cursor.epoch.as_str()) =>
+            {
+                if let Some(branch) = self.base_save_branch.take() {
+                    self.saved_base_branch = branch;
+                }
+                self.base_unsaved = self.base_branch != self.saved_base_branch
+                    || canonical_base != Some(self.saved_base_branch.as_str());
+            }
+            Ok(_) => {
+                self.base_not_saved("Runtime epoch changed; save confirmation cannot be used.")
+            }
+            Err(
+                crate::tui::session_feed::CommandFailure::Rejected(message)
+                | crate::tui::session_feed::CommandFailure::CreateHookFailed(message),
+            ) => self.base_not_saved(&message),
+            Err(crate::tui::session_feed::CommandFailure::Unknown(message)) => {
+                self.base_not_saved(&format!("Outcome unknown: {message}"))
+            }
+        }
+        self.base_save_epoch = None;
+        self.base_save_branch = None;
+        true
+    }
+
     pub fn next_file(&mut self) {
         if self.selected_file < self.files.len().saturating_sub(1) {
             self.selected_file += 1;
@@ -310,7 +444,6 @@ impl DiffView {
         }
     }
 
-    /// Navigate to previous file
     pub fn prev_file(&mut self) {
         if self.selected_file > 0 {
             self.selected_file -= 1;
@@ -318,54 +451,65 @@ impl DiffView {
         }
     }
 
-    /// Scroll diff content down
+    /// Keep the selected file within the visible file-list rows.
+    pub(crate) fn ensure_selected_file_visible_in_list(&mut self, visible_rows: usize) {
+        if self.files.is_empty() || visible_rows == 0 {
+            self.file_list_scroll_offset = 0;
+            return;
+        }
+
+        let selected = self.selected_file.min(self.files.len().saturating_sub(1));
+        let max_offset = self.files.len().saturating_sub(visible_rows);
+        self.file_list_scroll_offset = self.file_list_scroll_offset.min(max_offset);
+
+        if selected < self.file_list_scroll_offset {
+            self.file_list_scroll_offset = selected;
+        } else if selected >= self.file_list_scroll_offset + visible_rows {
+            self.file_list_scroll_offset = selected + 1 - visible_rows;
+        }
+
+        self.file_list_scroll_offset = self.file_list_scroll_offset.min(max_offset);
+    }
+
     pub fn scroll_down(&mut self, amount: u16) {
         let max_scroll = self.total_lines.saturating_sub(self.visible_lines);
         self.scroll_offset = (self.scroll_offset + amount).min(max_scroll);
     }
 
-    /// Scroll diff content up
     pub fn scroll_up(&mut self, amount: u16) {
         self.scroll_offset = self.scroll_offset.saturating_sub(amount);
     }
 
-    /// Page down in diff content
     pub fn page_down(&mut self) {
         self.scroll_down(self.visible_lines.saturating_sub(2));
     }
 
-    /// Page up in diff content
     pub fn page_up(&mut self) {
         self.scroll_up(self.visible_lines.saturating_sub(2));
     }
 
-    /// Half-page down in diff content
     pub fn half_page_down(&mut self) {
         self.scroll_down(self.visible_lines / 2);
     }
 
-    /// Half-page up in diff content
     pub fn half_page_up(&mut self) {
         self.scroll_up(self.visible_lines / 2);
     }
 
-    /// Shrink the file list panel
     pub fn shrink_file_list(&mut self) {
         self.file_list_width = self.file_list_width.saturating_sub(5).max(5);
         self.save_file_list_width();
     }
 
-    /// Grow the file list panel
     pub fn grow_file_list(&mut self) {
         self.file_list_width = (self.file_list_width + 5).min(80);
         self.save_file_list_width();
     }
 
     fn save_file_list_width(&self) {
-        if let Ok(mut config) = load_config().map(|c| c.unwrap_or_default()) {
-            config.app_state.diff_file_list_width = Some(self.file_list_width);
-            let _ = save_config(&config);
-        }
+        let _ = update_app_state(|state| {
+            state.diff_file_list_width = Some(self.file_list_width);
+        });
     }
 
     /// Persist the current `split_view` choice so it survives restarts and
@@ -374,35 +518,32 @@ impl DiffView {
     /// global default.
     pub(crate) fn persist_split_view(&self) {
         if self.profile.is_empty() {
-            if let Ok(mut config) = load_config().map(|c| c.unwrap_or_default()) {
-                config.diff.split_view = self.split_view;
-                if let Err(e) = save_config(&config) {
-                    tracing::warn!("failed to persist diff split_view: {e}");
-                }
+            let split_view = self.split_view;
+            if let Err(e) = update_config(|config| {
+                config.diff.split_view = split_view;
+            }) {
+                tracing::warn!("failed to persist diff split_view: {e}");
             }
             return;
         }
-        match load_profile_config(&self.profile) {
-            Ok(mut profile_config) => {
-                // Overrides are sparse JSON (#1692): set diff.split_view in the
-                // generic override map rather than a typed DiffConfigOverride.
-                let diff = profile_config
-                    .overrides
-                    .entry("diff".to_string())
-                    .or_insert_with(|| serde_json::json!({}));
-                if let Some(obj) = diff.as_object_mut() {
-                    obj.insert("split_view".to_string(), serde_json::json!(self.split_view));
-                }
-                if let Err(e) = save_profile_config(&self.profile, &profile_config) {
-                    tracing::warn!(
-                        "failed to persist diff split_view for profile {}: {e}",
-                        self.profile
-                    );
-                }
+        let split_view = self.split_view;
+        let saved = update_profile_config(&self.profile, |profile_config| {
+            // Overrides are sparse JSON (#1692): set diff.split_view in the
+            // generic override map rather than a typed DiffConfigOverride.
+            let diff = profile_config
+                .overrides
+                .entry("diff".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = diff.as_object_mut() {
+                obj.insert("split_view".to_string(), serde_json::json!(split_view));
             }
-            Err(e) => {
-                tracing::warn!("failed to load profile config {}: {e}", self.profile);
-            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            tracing::warn!(
+                "failed to persist diff split_view for profile {}: {e}",
+                self.profile
+            );
         }
     }
 
@@ -418,10 +559,13 @@ impl DiffView {
             files: Vec::new(),
             selected_file: 0,
             diff_cache: HashMap::new(),
+            file_contents_cache: HashMap::new(),
+            markdown_rendered: true,
             scroll_offset: 0,
             visible_lines: 20,
             total_lines: 0,
             branch_select: None,
+            branch_mouse: BranchPickerMouse::default(),
             error_message: None,
             success_message: None,
             context_lines: 3,
@@ -430,8 +574,13 @@ impl DiffView {
             file_list_width: 35,
             warning_dialog: None,
             pending_override: None,
+            saved_base_branch: "main".to_string(),
+            base_save_epoch: None,
+            base_save_branch: None,
+            base_save: None,
+            base_unsaved: false,
             file_list_inner: ratatui::layout::Rect::default(),
-            file_watch: FileWatchService::noop(),
+            file_list_scroll_offset: 0,
         }
     }
 }

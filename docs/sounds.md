@@ -1,107 +1,39 @@
 # Sound Effects
 
-Agent of Empires plays sound effects when agent sessions change state (start, running, waiting, idle, error). The structured view also plays a browser-side chime when a pending approval lands.
-
-## Quick Start
-
-1. Install sounds:
-   ```bash
-   aoe sounds install
-   ```
-   This downloads CC0 (public domain) fantasy/RPG sounds to your config directory. Requires internet for the initial download.
-2. Enable sounds: launch `aoe`, press `s` for Settings, select the Sound category, enable sounds.
-3. Start an agent session and listen for the transition sounds.
-
-## Available Sounds
-
-`aoe sounds install` ships ~10 CC0 RPG sound effects (from the [80 CC0 RPG SFX](https://opengameart.org/content/80-cc0-rpg-sfx) pack by SubspaceAudio) into:
-
-- Linux: `~/.config/agent-of-empires/sounds/`
-- macOS: `~/.agent-of-empires/sounds/`
-
-Defaults cover `start`, `running`, `waiting`, `idle`, and `error`, plus extra variety sounds. Add your own `.wav`/`.ogg` files to the same directory.
-
-### Useful Commands
-
-```bash
-aoe sounds list          # check installed sounds
-aoe sounds test start    # test a sound
-```
-
-## Sound Modes
-
-- **Random** (default): picks a random sound from your sounds directory for each transition.
-- **Specific**: always plays the same sound file, for one signature sound across all transitions.
-
-## Configuration
-
-Configure via the TUI (press `s`, select Sound), or edit TOML directly. Toggle the scope to "Profile" (top-right in Settings) to override per profile.
-
-- Enabled: turn sounds on/off
-- Mode: Random or Specific
-- Per-transition overrides: set a specific sound for each state
-
-**Global**: `~/.config/agent-of-empires/config.toml` (Linux) or `~/.agent-of-empires/config.toml` (macOS)
+AoE can play a sound when a session changes state (start, running, waiting, idle, error), on the machine running aoe, in the web dashboard, or both. The structured view also plays a chime in the browser when a pending approval or question lands. The sounds are built into aoe, so there is nothing to install. Turn them on in Settings (Sound) in the TUI or the dashboard, or in `config.toml`:
 
 ```toml
 [sound]
-enabled = true
-mode = "random"
-on_error = "error"          # specific sound for errors
-on_approval = "approval"    # structured view only; browser-side chime
+enabled = true            # off by default
+server_enabled = true     # play status sounds on the machine running aoe
+browser_enabled = true    # play status sounds in the web dashboard
+server_volume = 1.0       # 0.1 to 1.5
+browser_volume = 1.0      # 0.1 to 1.5
+browser_scope = "all"     # all, other_sessions or hidden_tab
+server_idle_enabled = true    # also server_{start,running,waiting,error}_enabled
+browser_idle_enabled = true   # also browser_{approval,waiting,error}_enabled
 ```
 
-**Profile**: `~/.config/agent-of-empires/profiles/<profile>/config.toml`
-
-```toml
-[sound]
-enabled = true
-on_start = "spell"
-on_running = "metal"
-on_error = "error"
-```
-
-## Custom Sounds
-
-Add `.wav` or `.ogg` files to `~/.config/agent-of-empires/sounds/`, then reference them by filename without extension:
+A profile's `[sound]` section overrides the global one.
 
 ```bash
-cp ~/Downloads/wololo.wav ~/.config/agent-of-empires/sounds/
-# Then in settings, set "On Start" to "wololo"
+aoe sounds test           # play the idle sound on this machine
+aoe sounds test error     # or start, running, waiting, approval
 ```
 
-## Audio Playback
+## Playback
 
-Status transition sounds play on the **server host** using platform-native players:
+Status sounds play in two places, each with its own switch under the master `enabled`:
 
-- **macOS**: `afplay`
-- **Linux**: `aplay` (ALSA) or `paplay` (PulseAudio)
+- **Server** (`server_enabled`): the aoe daemon plays them on its own machine, through `afplay` on macOS and `aplay` or `paplay` on Linux (`apt install alsa-utils pulseaudio-utils`). They play whether you use the TUI, the dashboard, or neither, and use the `[sound]` settings of each session's profile. A TUI connected to a daemon on another machine plays nothing locally; the sounds play on that machine, so use a dashboard tab to hear them where you sit. Audio does not work over SSH.
+- **Browser** (`browser_enabled`): any open dashboard tab plays the waiting, idle and error sounds for every session, terminal or structured. Use this when `aoe serve` runs on a remote box. Start and running stay server-only. A tab ignores statuses that were already there when it loaded.
 
-The `on_approval` sound is the exception: it plays in the **browser** where the dashboard is open, not on the host. Browsers enforce an autoplay policy, so the first approval after a fresh page load may stay silent until you interact with the structured view tab; the OS push notification still surfaces the approval.
+A waiting, idle or error status has to hold for a moment (5s for waiting, 2s for idle and error) before it sounds, on both targets, so a flapping session stays quiet. Sessions that are archived, snoozed, ignored or trashed stay silent, and so do sessions you have muted for push notifications (`notify_on_*` set to false). Waiting, idle or error sounds that come due together play once per profile. A waiting sound in the browser is skipped right after the approval chime for the same session.
 
-If sounds don't play, ensure audio tools are installed:
+Each event has an on/off switch per target (under Advanced in settings), all on by default. `browser_scope` limits which sessions sound in the browser: `other_sessions` stays silent for the session open in that tab, and `hidden_tab` sounds only while the tab is hidden. Both apply to the approval chime too. The browser uses the settings of the profile `aoe serve` runs under.
 
-```bash
-# Debian/Ubuntu
-sudo apt install alsa-utils pulseaudio-utils
+If the dashboard runs on the same machine as aoe, both targets play each sound; turn off `server_enabled` or `browser_enabled`. The server pushes sound cues to the dashboard over a WebSocket, so a hidden tab sounds on time even though browsers slow its timers. Browsers only play sound once you have clicked or typed in the page, so after a reload the dashboard asks for a click if a sound comes first; the push notification still fires when no dashboard is in the foreground.
 
-# Arch Linux
-sudo pacman -S alsa-utils pulseaudio
-```
+If nothing plays on the server, run `aoe sounds test` there. The daemon logs its first playback failure as a warning in `aoe logs`; `aoe log-level debug` logs every one.
 
-## Troubleshooting
-
-**Sounds not playing?**
-- **SSH session**: audio doesn't work over SSH; you need a local terminal with speakers/headphones.
-- Check that sound files exist in `~/.config/agent-of-empires/sounds/`.
-- Verify sounds are enabled in Settings.
-- Test audio directly: `aplay ~/.config/agent-of-empires/sounds/start.wav` (Linux).
-- Check logs: `AGENT_OF_EMPIRES_DEBUG=1 aoe`, then `aoe logs`.
-
-**Custom sounds aren't listed?**
-- Ensure files have a `.wav` or `.ogg` extension and are readable.
-- Restart the TUI to refresh the sound list.
-
-## License
-
-Bundled sounds are CC0 1.0 Universal (Public Domain); no attribution required. Source: [OpenGameArt.org - 80 CC0 RPG SFX](https://opengameart.org/content/80-cc0-rpg-sfx) by SubspaceAudio.
+The sounds are from the CC0 [80 CC0 RPG SFX](https://opengameart.org/content/80-cc0-rpg-sfx) pack by SubspaceAudio (public domain; no attribution required).

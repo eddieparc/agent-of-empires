@@ -1,112 +1,144 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
-import type { AnsiSegment, AnsiStyle } from "../lib/ansi";
-import { ansiToLines, wrapLine } from "../lib/liveTermLines";
-import type { LiveFrame } from "../hooks/useLiveTerminal";
+import type { AnsiSegment } from "../lib/ansi";
+import {
+  LineParseCache,
+  linkifyLine,
+  linkifyWrappedRuns,
+  lineText,
+  textWidth,
+  wrapLine,
+  type WrappedRunCache,
+} from "../lib/liveTermLines";
+import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
+import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
 import { useWebSettings } from "../hooks/useWebSettings";
+import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
+import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
+import { useSelectionHold } from "../hooks/useSelectionHold";
+import {
+  anchoredScrollTop,
+  FrameTimingProbe,
+  mountedBlocks,
+  scrollAnchor,
+  type RowLayout,
+} from "./live-terminal/pacing";
+import { FORWARD_TOUCH_GAIN, useForwardInput } from "./live-terminal/useForwardInput";
+import { ForwardScrollbar } from "./live-terminal/ForwardScrollbar";
+import { FORWARD_SCROLLBAR_WIDTH_PX, forwardPageNotches } from "../lib/forwardScrollbar";
+import { Row } from "./live-terminal/TermRow";
+import { rowHeight } from "./live-terminal/rowHeight";
+import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from "../lib/terminalFonts";
+import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
+import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
+import { StrokeIcon } from "./icons";
 
-// Mobile rendering of a tmux agent pane, mirroring the TUI's live mode:
-// the server streams `capture-pane` snapshots (src/server/live_ws.rs)
-// and this component renders them as real DOM text inside a NATIVELY
-// scrolling container. There is no tmux copy-mode, no wheel synthesis,
-// no momentum re-implementation, and the agent keeps running while the
-// user reads.
-//
-// Reading model (mirrors the TUI's "capture window follows the scroll
-// offset", adapted for a network hop):
-//
-//   live    — pinned to the live edge. The capture window is just the
-//             screen, so frames are small and fast.
-//   reading — the user scrolled up. One window request covers the
-//             ENTIRE history; the spacer (sized from tmux's
-//             #{history_size}) already made the area scrollable, so a
-//             flick lands wherever it lands and the content fills in
-//             underneath it in one round trip. The stream keeps flowing
-//             at idle cadence (the agent runs on, like the TUI); there
-//             is no hold/freeze.
-//
-// The reading position is stable without a freeze because above-viewport
-// pixels are invariant by construction: spacer rows convert into real
-// rows 1:1 as content arrives, and when the agent appends k lines the
-// spacer grows by k while the capture window slides down by k, which
-// cancels. The browser-preserved scrollTop keeps the same lines in view
-// with no compensation.
-//
-// The soft keyboard never resizes tmux. Rows are derived from the
-// LARGEST container height seen for the current width (the no-keyboard
-// size); a keyboard cycle only shrinks the visible part of the scroller.
-// While the keyboard has the container shrunk below that latched height,
-// the live-edge scroll target anchors the CURSOR near the viewport
-// bottom (see liveScrollTarget) so the agent's prompt stays in view; at
-// full height the target is the literal bottom and the whole screen is
-// visible, exactly like a terminal.
+// Renders a tmux pane from streamed `capture-pane` frames (src/server/live_ws.rs) as DOM text in a natively
+// scrolling container.
 
 const MIN_FONT_SIZE = 6;
 const MAX_FONT_SIZE = 28;
-const LINE_RATIO = 1.2;
-/** Resize debounce: one tmux resize per settled layout. */
 const RESIZE_DEBOUNCE_MS = 150;
+/** How long the trimmed row count must stay lower before shrinking; outlasts a stalled stream's spinner gaps. */
+const SHRINK_DELAY_MS = 1500;
+/** Release velocities (px/ms): below the minimum a drag stops dead; the cap keeps a flick a small continuation. */
+const FLICK_MIN_VELOCITY = 0.3;
+const FLICK_MAX_VELOCITY = 1.5;
+/** A lift this long (ms) after the last move does not coast. */
+const FLICK_MAX_PAUSE_MS = 80;
+const FLICK_VELOCITY_WINDOW_MS = 100;
+/** A forward-mode touch that stays within this travel (px) and time (ms) is a click, not a swipe. */
+const TAP_SLOP_PX = 8;
+const TAP_MAX_MS = 350;
+
+// `?livedebug=1` shows the geometry and wire stats the view is working from.
+const LIVE_DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
 
 export interface MobileLiveTerminalProps {
+  readOnly: boolean;
   frame: LiveFrame | null;
+  /** Wire counters for the `?livedebug=1` overlay. */
+  liveStats?: LiveStats;
+  transport?: "grid" | "snapshot" | null;
+  /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
+  armAgentClipboard?: () => void;
   connected: boolean;
   active: boolean;
-  /** True while the user reads scrollback (off the live edge); the
-   *  capture window is widened and the jump-to-latest button shows.
-   *  The frame keeps streaming either way. */
+  /** Off the live edge: the capture window is widened and the jump-to-latest button shows. */
   reading: boolean;
   sendResize: (cols: number, rows: number) => void;
   setWindow: (lines: number) => void;
   setCadence: (fast: boolean) => void;
   enterReading: (rows: number) => void;
   returnToLive: (rows: number) => void;
-  sendData: (data: string) => void;
+  /** Returns whether the pane will receive the data. */
+  sendData: (data: string) => boolean;
+  sendPaste: (text: string, submit: boolean) => boolean;
+  /** Uploads a pasted image and resolves to a path the pane can read, or null. */
+  uploadPastedImage: (file: File, canWrite: () => boolean) => Promise<string | null>;
+  /** Captures this gesture's policy/terminal identity before any asynchronous work. */
+  captureWriteAdmission: () => () => boolean;
+  /** Takes a plain Tab from either input instead of the pane when it returns true. */
+  onTabEscape?: () => boolean;
+  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
+  forwardButton: (
+    baseButton: number,
+    release: boolean,
+    motion: boolean,
+    sgr: boolean,
+    col: number,
+    row: number,
+  ) => void;
   /** Virtual Ctrl modifier from the mobile toolbar. */
   ctrlActiveRef: RefObject<boolean>;
   clearCtrl: () => void;
-  /** Hidden input element, exposed so the keyboard FAB / toolbar can
-   *  focus and blur it. */
   inputRef: RefObject<HTMLTextAreaElement | null>;
-  /** Focus tracking for the chrome: on touch devices focus == soft
-   *  keyboard visible, the deterministic alternative to occlusion
-   *  heuristics. */
+  /** On touch devices input focus means the soft keyboard is up. */
   onInputFocusChange: (focused: boolean) => void;
+  /** An agent's chat: a short screen bottom-aligns and a sent line puts the soft keyboard away. A paired shell
+   *  behaves like a normal terminal, keeping the keyboard up until the user closes it. */
+  chatStyle: boolean;
+  /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
+  keyboardOpen: boolean;
+  /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
+   *  so showing or hiding the row never changes what tmux gets. */
+  transientRowHeight?: number;
+  /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
+  onProxyFocusChange?: (focused: boolean) => void;
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
+  inputDescription?: string;
 }
 
-function segStyle(style: AnsiStyle): CSSProperties | undefined {
-  const css: CSSProperties = {};
-  let fg = style.fg;
-  let bg = style.bg;
-  if (style.inverse) {
-    [fg, bg] = [bg ?? "var(--term-bg, #1c1c1f)", fg ?? "var(--term-fg, #e4e4e7)"];
-  }
-  if (fg) css.color = fg;
-  if (bg) css.backgroundColor = bg;
-  if (style.bold) css.fontWeight = 700;
-  if (style.dim) css.opacity = 0.6;
-  if (style.italic) css.fontStyle = "italic";
-  if (style.underline) css.textDecoration = "underline";
-  return Object.keys(css).length ? css : undefined;
+/** Heights behind the iOS standalone bottom band: the app root should reach `screen` in portrait. */
+function viewportDebugLine(): string {
+  const html = document.documentElement;
+  const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
+  const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
+  return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
-const Row = memo(function Row({ segs }: { segs: AnsiSegment[] }) {
-  if (segs.length === 0) {
-    // Keep empty rows at full line height.
-    return <div> </div>;
-  }
-  return (
-    <div>
-      {segs.map((seg, i) => (
-        <span key={i} style={segStyle(seg.style)}>
-          {seg.text}
-        </span>
-      ))}
-    </div>
-  );
-});
+/** A frame's rows; `lines` is authoritative when present, and `content` ends with a newline that is not a row. */
+function frameLines(frame: LiveFrame): string[] {
+  if (frame.lines) return frame.lines;
+  const content = frame.content.endsWith("\n") ? frame.content.slice(0, -1) : frame.content;
+  return content.split("\n");
+}
+
+type FlickSample = { x: number; y: number; t: number };
+
+function pushFlickSample(samples: FlickSample[], sample: FlickSample) {
+  samples.push(sample);
+  while (samples.length > 1 && sample.t - samples[0]!.t > FLICK_VELOCITY_WINDOW_MS) samples.shift();
+}
 
 export function MobileLiveTerminal({
-  frame,
+  readOnly,
+  frame: streamFrame,
+  liveStats,
+  transport,
+  armAgentClipboard,
   connected,
   active,
   reading,
@@ -115,260 +147,464 @@ export function MobileLiveTerminal({
   setCadence,
   enterReading,
   returnToLive,
-  sendData,
+  sendData: sendDataRaw,
+  sendPaste,
+  uploadPastedImage,
+  captureWriteAdmission,
+  onTabEscape,
+  forwardWheel,
+  forwardButton,
   ctrlActiveRef,
   clearCtrl,
   inputRef,
   onInputFocusChange,
+  chatStyle,
+  keyboardOpen,
+  transientRowHeight = 0,
+  onProxyFocusChange,
+  inputDescription,
 }: MobileLiveTerminalProps) {
+  const inputDescriptionId = useId();
   const { settings, update } = useWebSettings();
-  const [fontSize, setFontSize] = useState(() => settings.mobileFontSize);
+  const coarse = useIsCoarsePointer();
+  const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
+  const configuredFontSize = settings[fontKey];
+  const fontFamily = terminalFontStack(settings.terminalFontFamily);
+  const [focused, setFocused] = useState(false);
+  const [fontSize, setFontSize] = useState(() => configuredFontSize);
+  // Adopt a changed setting during render; a pinch drives fontSize live without touching the setting.
+  const [lastConfiguredFontSize, setLastConfiguredFontSize] = useState(configuredFontSize);
+  if (configuredFontSize !== lastConfiguredFontSize) {
+    setLastConfiguredFontSize(configuredFontSize);
+    setFontSize(configuredFontSize);
+  }
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const measureRef = useRef<HTMLSpanElement>(null);
 
-  const lineH = fontSize * LINE_RATIO;
-  // Real rendered glyph advance, measured off a hidden span INSIDE the
-  // scroller so it reflects whatever font is actually in effect right
-  // now. A canvas measurement at mount ran before the webfont loaded on
-  // a cold boot, so the cursor overlay and the cols shipped to tmux were
-  // both computed from fallback metrics: the cursor sat off the cells
-  // and claude drew its box at the wrong width. Re-measured when
-  // `document.fonts.ready` resolves and whenever the font size changes.
+  // A selection holds the painted frame.
+  const absorbExposedHistory = useCallback(
+    (held: LiveFrame | null, next: LiveFrame | null) => {
+      if (!reading || !held || !next) return null;
+      const heldLines = frameLines(held);
+      const nextLines = frameLines(next);
+      const older = held.history - heldLines.length - (next.history - nextLines.length);
+      // A frame too short for the whole prefix (scrollback cleared mid-selection) would refold forever.
+      if (older <= 0 || older > nextLines.length) return null;
+      const wrapped = (next.wrapped ?? []).filter((i) => i < older).concat((held.wrapped ?? []).map((i) => i + older));
+      return { ...held, lines: nextLines.slice(0, older).concat(heldLines), wrapped };
+    },
+    [reading],
+  );
+  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+
+  const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
+  // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
+  const measureRef = useRef<HTMLSpanElement>(null);
   const [charW, setCharW] = useState(() => fontSize * 0.6);
   const remeasure = useCallback(() => {
-    const el = measureRef.current;
-    if (!el) return;
-    const w = el.getBoundingClientRect().width / 20;
-    if (w > 0) {
-      setCharW((prev) => (Math.abs(prev - w) > 0.01 ? w : prev));
-    }
+    const w = (measureRef.current?.getBoundingClientRect().width ?? 0) / 20;
+    if (w > 0) setCharW((prev) => (Math.abs(prev - w) > 0.01 ? w : prev));
   }, []);
   useLayoutEffect(() => {
     remeasure();
-  }, [remeasure, fontSize]);
+  }, [remeasure, fontSize, fontFamily]);
   useEffect(() => {
-    const fonts = (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts;
-    fonts?.ready
-      ?.then(() => remeasure())
-      .catch(() => {
-        // No FontFaceSet (headless/jsdom); the layout-effect measure stands.
-      });
-  }, [remeasure]);
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    // No FontFaceSet in jsdom; the layout-effect measure stands. A bundled face only starts loading once used, after
+    // the layout-effect measure, so wait for that face rather than `ready`, which may already have settled.
+    if (!fonts?.load) return;
+    let live = true;
+    const family = settings.terminalFontFamily || DEFAULT_TERMINAL_FONT_NAME;
+    void fonts
+      .load(`16px "${family}"`)
+      // A failed face still renders the fallback, which needs measuring too.
+      .catch(() => undefined)
+      .then(() => fonts.ready)
+      .then(() => {
+        if (live) remeasure();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [remeasure, settings.terminalFontFamily]);
 
-  // --- frame geometry -------------------------------------------------------
-  // `frame` always tracks the live stream; reading scrollback just widens
-  // the capture window (the hook owns that). Nothing is frozen.
   const rowsRef = useRef(0);
   const readingRef = useRef(reading);
   useEffect(() => {
     readingRef.current = reading;
   }, [reading]);
-  // No pinning (and no live-edge re-entry) while a finger is down: a
-  // programmatic scrollTop during an active touch cancels the native
-  // gesture on iOS.
-  const touchActiveRef = useRef(false);
-  // Geometry from BEFORE the current DOM mutation. Pinning decisions use
-  // "was the user at the bottom before this content/size change", the
-  // classic chat-scroll algorithm: it reads the user's position straight
-  // from the DOM (scrollTop is current the instant a drag moves, ahead
-  // of any scroll EVENT), so an arriving frame can never pin the
-  // scroller back under a starting gesture, while appended output still
-  // follows the live tail.
-  //
-  // The scrollTop comparison covers the gap touchActiveRef can't: a
-  // flick lifts the finger immediately, and on a busy session a live
-  // frame can land in the first ~50ms of momentum while the scroller
-  // is still inside the at-bottom threshold. Pinning there snaps the
-  // view back AND cancels iOS momentum, making scroll-up nearly
-  // impossible to start. Upward motion since the last mutation means
-  // the user is heading into scrollback; never pin against it.
-  //
-  // The live-edge scroll target is the literal bottom, with ONE
-  // exception: while the soft keyboard has the container shrunk below
-  // the latched no-keyboard height, the screen is taller than the
-  // viewport and a fresh agent's literal bottom is blank rows with the
-  // prompt scrolled off the top. The target then anchors the CURSOR
-  // near the viewport bottom instead. The cursor (parked in the agent's
-  // input box) is the stable choice of anchor: pinning to the last
-  // non-blank row was tried and reverted, because capture-pane catches
-  // mid-repaint states whose lowest non-blank row jumps around
-  // (spinner / footer redraws), and every flutter moved the viewport.
-  const latchRef = useRef<{ width: number; maxHeight: number }>({ width: 0, maxHeight: 0 });
-  // Pixel top of the cursor row. Sticky across frames that momentarily
-  // hide the cursor (mid-redraw captures) so the target cannot flap.
-  const cursorAnchorRef = useRef<number | null>(null);
-  // The anchor is in pixels at the current line height; a font-scale
-  // change while the cursor is hidden would leave it in the old scale,
-  // so invalidate and wait for the next cursor-bearing frame.
-  useEffect(() => {
-    cursorAnchorRef.current = null;
-  }, [lineH]);
-  const liveScrollTarget = useCallback(
-    (el: HTMLDivElement) => {
-      const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
-      const shrunken = latchRef.current.maxHeight - el.clientHeight > lineH * 1.5;
-      const anchor = cursorAnchorRef.current;
-      if (!shrunken || anchor == null) return bottom;
-      // One spare line under the cursor row keeps the input box border
-      // visible beneath it.
-      return Math.min(bottom, Math.max(0, anchor + 2 * lineH - el.clientHeight));
-    },
-    [lineH],
-  );
-  const geomRef = useRef({ target: -1, clientHeight: 0, scrollTop: 0 });
-  // A height change observed while pinning was suppressed (finger down,
-  // gesture in flight) would otherwise be consumed without effect and
-  // the cursor anchor never applied; latch it until a pin actually runs.
-  const pendingHeightPinRef = useRef(false);
-  const pinIfWasAtBottom = useCallback(() => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    const prev = geomRef.current;
-    const target = liveScrollTarget(el);
-    const wasAtLive = prev.target < 0 || el.scrollTop >= prev.target - lineH * 1.5;
-    const movingUp = prev.target >= 0 && el.scrollTop < prev.scrollTop - 0.5;
-    // Pin downward freely (following appended output); pin upward only
-    // when the viewport height changed (keyboard transition). An upward
-    // pin at constant height would yank a user who deliberately
-    // scrolled below the cursor anchor.
-    if (prev.target >= 0 && Math.abs(el.clientHeight - prev.clientHeight) > 1) {
-      pendingHeightPinRef.current = true;
-    }
-    if (!wasAtLive) {
-      // The user is reading scrollback; a keyboard transition there
-      // must not yank them later.
-      pendingHeightPinRef.current = false;
-    } else if (
-      !movingUp &&
-      !touchActiveRef.current &&
-      (prev.target < 0 || pendingHeightPinRef.current || target > el.scrollTop)
-    ) {
-      el.scrollTop = target;
-      pendingHeightPinRef.current = false;
-    }
-    geomRef.current = { target, clientHeight: el.clientHeight, scrollTop: el.scrollTop };
-  }, [lineH, liveScrollTarget]);
-  const lines = useMemo(() => (frame ? ansiToLines(frame.content) : []), [frame]);
-  // Columns this viewer renders at. Normally the pane is exactly this
-  // wide and wrapping is the identity; when another writer resizes the
-  // window wider (see the server-side drift re-assert), wrapping keeps
-  // the frame readable instead of clipping at the right edge.
+  // Unchanged lines keep their parse and wrap identity across frames, so memoized rows skip them.
+  const [parseCache] = useState(() => new LineParseCache());
+  const lines = useMemo(() => (frame ? parseCache.lines(frame.lines ?? frame.content) : []), [frame, parseCache]);
+  // Columns rendered at; wrapping keeps a frame readable when another client widened the window.
   const [renderCols, setRenderCols] = useState(0);
+  const [wrapCache] = useState(
+    () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
+  );
+  const [runCache] = useState((): WrappedRunCache => new WeakMap());
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];
-    // Visual row index where each pane line starts (for cursor math).
     const lineStartRow: number[] = new Array(lines.length);
+    const keys: string[] = new Array(lines.length);
+    const source: Array<{ line: number; wrap: number }> = [];
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const run = runs.get(i);
+      const unwrapped = run ?? line;
+      let wrapped = wrapCache.get(unwrapped);
+      if (!wrapped || wrapped.cols !== cols) {
+        // Plain text, so the anchor matches a line whichever producer encoded its style.
+        wrapped = { cols, rows: wrapLine(run ?? linkifyLine(line), cols), key: lineText(line).trimEnd() };
+        wrapCache.set(unwrapped, wrapped);
+      }
       lineStartRow[i] = rows.length;
-      for (const row of wrapLine(lines[i]!, cols)) rows.push(row);
+      keys[i] = wrapped.key;
+      wrapped.rows.forEach((row, wrap) => {
+        rows.push(row);
+        source.push({ line: i, wrap });
+      });
     }
-    return { rows, lineStartRow };
-  }, [lines, renderCols]);
+    const screenStart = Math.max(0, lines.length - (frame?.rows ?? 0));
+    return { keys, rows, lineStartRow, source, screenStart };
+  }, [lines, frame?.rows, frame?.wrapped, renderCols, wrapCache, runCache]);
   const screenRows = frame?.rows ?? 0;
-  const history = frame?.history ?? 0;
-  const fetchedHistory = Math.max(0, lines.length - screenRows);
-  const spacerLines = Math.max(0, history - fetchedHistory);
+  const spacerLines = Math.max(0, (frame?.history ?? 0) - Math.max(0, lines.length - screenRows));
+  // A full-screen mouse app's scrollback is not capturable: no spacer, no native scroll, wheels go to the app.
+  const altScreen = frame?.altScreen ?? false;
+  const forwardMode = !readOnly && altScreen && (frame?.mouse ?? false);
+  const effectiveSpacerLines = forwardMode ? 0 : spacerLines;
+  // Gestures yield to a selection so WebKit can drag its handles; the layout keeps `forwardMode` so row keys hold.
+  const { forwardModeRef, mouseSgrRef } = useTerminalGestureBoundary({
+    scrollerRef,
+    forwardMode: forwardMode && !selectionHeld,
+    mouseSgr: frame?.mouseSgr ?? false,
+  });
+  const forwardGestures = forwardMode && !selectionHeld;
+  // Reserved on `forwardMode`, not `forwardGestures`, so a selection never resizes the pane.
+  const showScrollbar = settings.showForwardScrollbar && forwardMode && !coarse;
+  const touchForwardYRef = useRef<number | null>(null);
+  // WebKit may synthesize a click after a custom forward-mode drag; a moved touch must not raise the keyboard.
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const suppressTouchClickRef = useRef(false);
   useEffect(() => {
     rowsRef.current = screenRows || rowsRef.current;
   }, [screenRows]);
 
-  // Cursor cell -> visual overlay position. Shown only at the live edge;
-  // reading scrollback hides it. The pinning layout effect also feeds
-  // this position into cursorAnchorRef for the keyboard-shrunk target.
-  const live = useMemo(() => {
-    const cursor = !reading ? (frame?.cursor ?? null) : null;
-    let cursorTop = 0;
-    let cursorLeft = 0;
-    if (cursor) {
-      const lineIdx = Math.max(0, lines.length - screenRows) + cursor.y;
-      const baseRow = visual.lineStartRow[lineIdx] ?? visual.rows.length;
-      const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
-      const wrapOffset = Number.isFinite(cols) ? Math.floor(cursor.x / cols) : 0;
-      cursorTop = (spacerLines + baseRow + wrapOffset) * lineH;
-      cursorLeft = (Number.isFinite(cols) ? cursor.x % cols : cursor.x) * charW;
+  const lastNonBlankRow = useMemo(() => {
+    for (let i = visual.rows.length - 1; i >= 0; i--) {
+      if (visual.rows[i]!.some((s) => s.text.trim() !== "")) return i;
     }
-    return { cursor, cursorTop, cursorLeft };
-  }, [reading, frame, lines.length, screenRows, visual, renderCols, charW, spacerLines, lineH]);
+    return -1;
+  }, [visual]);
 
-  const atBottom = useCallback(() => {
-    const el = scrollerRef.current;
-    if (!el) return true;
-    // At (or below) the live-edge target counts as live: scrolling down
-    // past a keyboard-shrunk cursor anchor into the screen's tail must
-    // not enter reading mode.
-    return el.scrollTop >= liveScrollTarget(el) - lineH * 1.5;
-  }, [lineH, liveScrollTarget]);
-
-  const onScroll = useCallback(() => {
-    if (!atBottom()) {
-      enterReading(rowsRef.current);
-    } else if (!touchActiveRef.current) {
-      // Mid-gesture passes over the bottom edge are settled on touchend;
-      // re-entering live here would let the next frame pin against the
-      // user's finger.
-      returnToLive(rowsRef.current);
-    }
-  }, [atBottom, enterReading, returnToLive]);
-
-  const jumpToLatest = useCallback(() => {
-    const el = scrollerRef.current;
-    if (el) el.scrollTop = liveScrollTarget(el);
-    returnToLive(rowsRef.current);
-  }, [returnToLive, liveScrollTarget]);
-
-  // --- pinch zoom (two-finger) ---------------------------------------------
-  const pinchRef = useRef<{ startDist: number; startSize: number; changed: boolean } | null>(null);
-  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onTouchStart = useCallback(
-    (e: React.TouchEvent) => {
-      touchActiveRef.current = true;
-      if (e.touches.length === 2) {
-        const [a, b] = [e.touches[0]!, e.touches[1]!];
-        pinchRef.current = {
-          startDist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
-          startSize: fontSize,
-          changed: false,
-        };
+  // Rows to render at the live edge: grows at once, shrinks only after SHRINK_DELAY_MS, so trimming trailing
+  // blanks for bottom alignment does not bounce with a spinner on the last row.
+  const [renderRowCount, setRenderRowCount] = useState(0);
+  const shrinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rowTargetRef = useRef(0);
+  useEffect(() => {
+    const target = Math.max(0, lastNonBlankRow + 1);
+    rowTargetRef.current = target;
+    setRenderRowCount((current) => {
+      if (target >= current) {
+        if (shrinkTimerRef.current) clearTimeout(shrinkTimerRef.current);
+        shrinkTimerRef.current = null;
+        return target;
       }
+      shrinkTimerRef.current ??= setTimeout(() => {
+        shrinkTimerRef.current = null;
+        // Rows may have arrived since this was scheduled; trim to the rows there now.
+        setRenderRowCount(rowTargetRef.current);
+      }, SHRINK_DELAY_MS);
+      return current;
+    });
+  }, [lastNonBlankRow]);
+  useEffect(
+    () => () => {
+      if (shrinkTimerRef.current) clearTimeout(shrinkTimerRef.current);
     },
-    [fontSize],
+    [],
   );
-  const onTouchMove = useCallback((e: React.TouchEvent) => {
+
+  // Scroller position driving row virtualization.
+  const [view, setView] = useState({ top: 0, height: 0 });
+  const syncView = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    if (el.scrollLeft !== 0) el.scrollLeft = 0;
+    setView((prev) =>
+      prev.top === el.scrollTop && prev.height === el.clientHeight
+        ? prev
+        : { top: el.scrollTop, height: el.clientHeight },
+    );
+  }, []);
+
+  // The cursor's visual row and column at the live edge, and its pixel top for the keyboard anchor.
+  const live = useMemo(() => {
+    const none = { row: -1, col: -1, top: null as number | null };
+    const cursor = !reading ? (frame?.cursor ?? null) : null;
+    if (!cursor) return none;
+    const lineIdx = cursorLineIndex(lines.length, screenRows, cursor.y);
+    const baseRow = lineIdx < 0 || lineIdx >= lines.length ? -1 : (visual.lineStartRow[lineIdx] ?? -1);
+    if (baseRow < 0) return none;
+    const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
+    const row = baseRow + (Number.isFinite(cols) ? Math.floor(cursor.x / cols) : 0);
+    // An agent may park the hardware cursor in blank rows below its UI; its own caret stays visible instead.
+    if (row > lastNonBlankRow) return none;
+    const col = Number.isFinite(cols) ? cursor.x % cols : cursor.x;
+    return { row, col, top: (effectiveSpacerLines + row) * lineH };
+  }, [reading, frame, lines.length, screenRows, visual, renderCols, effectiveSpacerLines, lineH, lastNonBlankRow]);
+
+  // One view sync per painted frame; scroll events fire per pixel.
+  const viewSyncRafRef = useRef(0);
+  const scheduleViewSync = useCallback(() => {
+    if (viewSyncRafRef.current !== 0) return;
+    viewSyncRafRef.current = requestAnimationFrame(() => {
+      viewSyncRafRef.current = 0;
+      syncView();
+    });
+  }, [syncView]);
+  useEffect(() => () => cancelAnimationFrame(viewSyncRafRef.current), []);
+
+  const {
+    touchActiveRef,
+    latchRef,
+    cursorAnchorRef,
+    liveDetachedRef,
+    forceLiveRef,
+    liveScrollTarget,
+    pinIfWasAtBottom,
+    atBottom,
+    onScroll,
+    jumpToLatest,
+  } = useLiveEdgeScroll({
+    scrollerRef,
+    lineH,
+    rowsRef,
+    reading,
+    enterReading,
+    returnToLive,
+    forwardModeRef,
+    scheduleViewSync,
+  });
+
+  // A tap raises the keyboard; focus() must stay synchronous for iOS. A click ending a selection is left alone.
+  const focusInputOnTap = useCallback(() => {
+    if (readOnly) return;
+    if (suppressTouchClickRef.current) {
+      suppressTouchClickRef.current = false;
+      return;
+    }
+    if (document.activeElement === inputRef.current) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    inputRef.current?.focus();
+  }, [inputRef, readOnly]);
+
+  // A viewport point as a 1-based pane-0 cell, measured from the (possibly bottom-aligned) rendered content.
+  const pointerCell = useCallback(
+    (clientX: number, clientY: number) => {
+      const el = scrollerRef.current;
+      if (!el || charW <= 0 || lineH <= 0) return { col: 1, row: 1 };
+      const r = el.getBoundingClientRect();
+      const gridTop = el.querySelector<HTMLElement>("[data-live-content]")?.getBoundingClientRect().top ?? r.top;
+      // An unsplit frame sends no width, and the pane may be wider than the wrapped render, so columns go unclamped.
+      const pane0 = frame?.pane0 ?? {
+        cols: Number.POSITIVE_INFINITY,
+        rows: Math.max(1, screenRows || rowsRef.current),
+      };
+      const visualCol = Math.floor((clientX - r.left) / charW) + 1;
+      const visualRow = Math.floor((clientY - gridTop) / lineH) - effectiveSpacerLines;
+      const rowWidth = (i: number) => visual.rows[i]!.reduce((n, s) => n + textWidth(s.text), 0);
+      const screenTopLine = Math.max(0, lines.length - screenRows);
+      const { compositeRow, compositeCol } = unwrapPointer(
+        visualRow,
+        visualCol,
+        visual.source,
+        rowWidth,
+        screenTopLine,
+      );
+      return pointerPaneCell(compositeCol, compositeRow, pane0);
+    },
+    [charW, lineH, screenRows, effectiveSpacerLines, lines.length, visual, frame?.pane0],
+  );
+  // Touch wheels report at pane 0's middle row: position-aware apps ignore wheels over their input box.
+  const inputPaneMiddleRow = useCallback(
+    () => Math.max(1, Math.round((frame?.pane0?.rows ?? rowsRef.current) / 2)),
+    [frame?.pane0?.rows],
+  );
+
+  const inputPaneMiddleCol = useCallback(
+    () => Math.max(1, Math.round((frame?.pane0?.cols ?? renderCols) / 2)),
+    [frame?.pane0?.cols, renderCols],
+  );
+
+  const forward = useForwardInput({
+    streamFrame,
+    lineH,
+    rowsRef,
+    forwardModeRef,
+    mouseSgrRef,
+    pointerCell,
+    inputPaneMiddleRow,
+    inputPaneMiddleCol,
+    forwardWheel,
+    forwardButton,
+    inputRef,
+    armAgentClipboard,
+  });
+  const { wheelAccumRef, enqueueTouchWheelDelta, cancelTouchWheelQueue, startMomentum, stopMomentum } = forward;
+  const pageNotches = useCallback(
+    () => forwardPageNotches(frame?.pane0?.rows ?? rowsRef.current),
+    [frame?.pane0?.rows],
+  );
+  // Recent drag samples for the release velocity.
+  const flickSamplesRef = useRef<FlickSample[]>([]);
+  // Every input path funnels through here, so typing interrupts a coast instead of queueing behind it.
+  const sendData = useCallback(
+    (data: string) => {
+      stopMomentum();
+      cancelTouchWheelQueue();
+      return sendDataRaw(data);
+    },
+    [sendDataRaw, stopMomentum, cancelTouchWheelQueue],
+  );
+
+  const pinchRef = useRef<{ startDist: number; startSize: number; changed: boolean } | null>(null);
+  // Bumped when a font-changing pinch ends, so the resize commits once at gesture end.
+  const [pinchGeneration, setPinchGeneration] = useState(0);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchScrollStartYRef = useRef<number | null>(null);
+  const resetTouch = () => {
+    touchForwardYRef.current = null;
+    touchScrollStartYRef.current = null;
+    touchStartRef.current = null;
+  };
+  const endPinch = () => {
+    const changed = pinchRef.current?.changed;
+    pinchRef.current = null;
+    if (!changed) return;
+    setPinchGeneration((g) => g + 1);
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(() => update({ [fontKey]: fontSize }), 400);
+  };
+  // Records forward-mode finger travel as queued wheel notches; returns false for a zero move.
+  const trackForwardDrag = (touch: { clientX: number; clientY: number }) => {
+    const dy = touch.clientY - touchForwardYRef.current!;
+    const start = touchStartRef.current;
+    if (start && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > TAP_SLOP_PX) {
+      suppressTouchClickRef.current = true;
+    }
+    touchForwardYRef.current = touch.clientY;
+    pushFlickSample(flickSamplesRef.current, { x: touch.clientX, y: touch.clientY, t: performance.now() });
+    // Finger down reveals older content, a wheel up, hence the negation.
+    enqueueTouchWheelDelta(-dy * FORWARD_TOUCH_GAIN, touch.clientX, touch.clientY);
+  };
+
+  const onTouchStart = (e: React.TouchEvent) => {
+    touchActiveRef.current = true;
+    stopMomentum();
+    cancelTouchWheelQueue();
+    flickSamplesRef.current = [];
+    const [a, b] = [e.touches[0]!, e.touches[1]!];
+    if (e.touches.length === 2) {
+      pinchRef.current = {
+        startDist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+        startSize: fontSize,
+        changed: false,
+      };
+      resetTouch();
+      return;
+    }
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = { x: a.clientX, y: a.clientY, t: performance.now() };
+    suppressTouchClickRef.current = false;
+    if (forwardModeRef.current) {
+      touchForwardYRef.current = a.clientY;
+      wheelAccumRef.current = 0;
+      flickSamplesRef.current = [{ x: a.clientX, y: a.clientY, t: performance.now() }];
+    } else {
+      // Detach now: iOS fires touchcancel when promoting the drag to a native scroll, finger still down.
+      liveDetachedRef.current = true;
+      touchScrollStartYRef.current = a.clientY;
+    }
+  };
+  const onTouchMove = (e: React.TouchEvent) => {
+    const t0 = e.touches[0]!;
     if (e.touches.length === 2 && pinchRef.current) {
       e.preventDefault();
-      const [a, b] = [e.touches[0]!, e.touches[1]!];
-      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const dist = Math.hypot(t0.clientX - e.touches[1]!.clientX, t0.clientY - e.touches[1]!.clientY);
       const { startDist, startSize } = pinchRef.current;
       if (startDist > 0) {
         const next = Math.round(Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, startSize * (dist / startDist))));
         if (next !== startSize) pinchRef.current.changed = true;
         setFontSize(next);
       }
+    } else if (e.touches.length === 1 && forwardModeRef.current && touchForwardYRef.current != null) {
+      // Page pan is blocked by touch-action on the scroller; React's touch listeners are passive.
+      trackForwardDrag(t0);
+    } else if (e.touches.length === 1 && !forwardModeRef.current && touchScrollStartYRef.current != null) {
+      // A real scroll (past 8px) enters reading mode at once, so live appends stop sliding rows under the finger.
+      if (Math.abs(t0.clientY - touchScrollStartYRef.current) > 8) {
+        suppressTouchClickRef.current = true;
+        enterReading(rowsRef.current);
+      }
     }
-  }, []);
-  const onTouchEnd = useCallback(
-    (e: React.TouchEvent) => {
-      if (e.touches.length === 0) {
-        touchActiveRef.current = false;
-        // Settle the live-edge decision deferred by onScroll; momentum
-        // scroll events after this keep re-evaluating via onScroll.
-        if (atBottom()) {
-          returnToLive(rowsRef.current);
+  };
+  const onTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length === 0) {
+      const finalTouch = e.changedTouches[0];
+      const start = touchStartRef.current;
+      // A link keeps its native tap.
+      const tap =
+        finalTouch &&
+        start &&
+        forwardModeRef.current &&
+        touchForwardYRef.current != null &&
+        !suppressTouchClickRef.current &&
+        Math.hypot(finalTouch.clientX - start.x, finalTouch.clientY - start.y) <= TAP_SLOP_PX &&
+        performance.now() - start.t < TAP_MAX_MS &&
+        !(e.target as Element | null)?.closest?.("a[href]")
+          ? finalTouch
+          : null;
+      if (tap) {
+        // Cancelling touchend stops the compatibility mouse events and click that would raise the keyboard.
+        e.preventDefault();
+        suppressTouchClickRef.current = true;
+        forward.forwardTap(tap.clientX, tap.clientY);
+      } else if (forwardModeRef.current && touchForwardYRef.current != null) {
+        // A quick iOS swipe can coalesce every move into touchend.
+        if (finalTouch && finalTouch.clientY !== touchForwardYRef.current) trackForwardDrag(finalTouch);
+        const samples = flickSamplesRef.current;
+        const first = samples[0];
+        const last = samples[samples.length - 1];
+        if (first && last && last.t > first.t && performance.now() - last.t <= FLICK_MAX_PAUSE_MS) {
+          const raw = (last.y - first.y) / (last.t - first.t);
+          const v = Math.max(-FLICK_MAX_VELOCITY, Math.min(FLICK_MAX_VELOCITY, raw));
+          if (Math.abs(v) >= FLICK_MIN_VELOCITY) startMomentum(v, last.x, last.y);
         }
       }
-      if (e.touches.length < 2 && pinchRef.current) {
-        const changed = pinchRef.current.changed;
-        pinchRef.current = null;
-        if (!changed) return;
-        if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = setTimeout(() => {
-          update({ mobileFontSize: fontSize });
-        }, 400);
+      flickSamplesRef.current = [];
+      touchActiveRef.current = false;
+      resetTouch();
+      // Ending at the bottom (a tap, or a scroll back down) re-attaches, undoing touchstart's detach.
+      if (atBottom()) {
+        liveDetachedRef.current = false;
+        returnToLive(rowsRef.current * LIVE_WINDOW_SCREENS);
       }
-    },
-    [fontSize, update, returnToLive, atBottom],
-  );
+    }
+    if (e.touches.length < 2 && pinchRef.current) endPinch();
+  };
+  // touchcancel fires with the finger often still down (iOS native scroll promotion): stop tracking, never settle.
+  const onTouchCancel = () => {
+    touchActiveRef.current = false;
+    resetTouch();
+    flickSamplesRef.current = [];
+    endPinch();
+  };
   useEffect(
     () => () => {
       if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
@@ -376,45 +612,38 @@ export function MobileLiveTerminal({
     [],
   );
 
-  // --- grid sizing -----------------------------------------------------------
-  // Rows come from the LATCHED maximum container height for the current
-  // width, so a soft-keyboard cycle (which shrinks the container) never
-  // resizes tmux; the scroller just shows fewer rows of an unchanged
-  // screen, anchored at the cursor (see liveScrollTarget). The latch
-  // resets when the width changes (rotation, sidebar) or the font scale
-  // changes the grid anyway. Resizing tmux on every keyboard cycle was
-  // tried and reverted: on the capture+network path it flashed the pane
-  // (blank-then-redraw) and clipped scrollback.
+  // Grid sizing from the latched maximum height; the latch resets when the width changes.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el || !active) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const compute = () => {
       const width = el.clientWidth;
-      const height = el.clientHeight;
-      if (width <= 0 || height <= 0) return;
+      if (width <= 0 || el.clientHeight <= 0) return;
+      const height = el.clientHeight + transientRowHeight;
+      const cols = Math.floor(width / charW);
       const latch = latchRef.current;
-      if (Math.abs(width - latch.width) > 1) {
+      const widthChanged = Math.abs(width - latch.width) > 1;
+      // Mid-pinch, or with the keyboard up before a latch exists, only the render width may change.
+      if (pinchRef.current || (keyboardOpen && (widthChanged || latch.maxHeight === 0))) {
+        if (cols >= 20) setRenderCols(cols);
+        return;
+      }
+      if (widthChanged) {
         latch.width = width;
         latch.maxHeight = height;
       } else if (height > latch.maxHeight) {
         latch.maxHeight = height;
       }
-      const cols = Math.floor(width / charW);
       const rows = Math.floor(latch.maxHeight / lineH);
-      // Implausibly small means a hidden/mid-transition container; never
-      // ship that to tmux.
+      // Implausibly small means a hidden or transitioning container.
       if (cols < 20 || rows < 5) return;
       rowsRef.current = rows;
       setRenderCols(cols);
       sendResize(cols, rows);
-      if (!readingRef.current) {
-        setWindow(rows);
-      }
+      if (!readingRef.current) setWindow(rows * LIVE_WINDOW_SCREENS);
     };
     const ro = new ResizeObserver(() => {
-      // Keep the live edge pinned through layout changes (keyboard
-      // open/close, toolbar mount) immediately, then settle the grid.
       pinIfWasAtBottom();
       if (timer) clearTimeout(timer);
       timer = setTimeout(compute, RESIZE_DEBOUNCE_MS);
@@ -424,11 +653,35 @@ export function MobileLiveTerminal({
       ro.disconnect();
       if (timer) clearTimeout(timer);
     };
-  }, [active, charW, lineH, sendResize, setWindow, pinIfWasAtBottom]);
+  }, [
+    active,
+    charW,
+    lineH,
+    latchRef,
+    sendResize,
+    setWindow,
+    pinIfWasAtBottom,
+    keyboardOpen,
+    pinchGeneration,
+    transientRowHeight,
+  ]);
 
-  // Cadence: fast only while this pane is the active, visible surface AND
-  // at the live edge. Reading scrollback drops to idle: the window is
-  // wide (big frames), and the reader is not watching the live tail.
+  // Opening the keyboard means typing: return to the live prompt before the viewport shrinks.
+  useEffect(() => {
+    if (!keyboardOpen && !focused) return;
+    const id = requestAnimationFrame(() => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      forceLiveRef.current = true;
+      liveDetachedRef.current = false;
+      returnToLive(rowsRef.current * LIVE_WINDOW_SCREENS);
+      el.scrollTop = liveScrollTarget(el);
+      syncView();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [focused, keyboardOpen, forceLiveRef, liveDetachedRef, liveScrollTarget, returnToLive, syncView]);
+
+  // Fast cadence only for the visible, active pane at the live edge.
   useEffect(() => {
     const sync = () => setCadence(active && document.visibilityState === "visible" && !reading);
     sync();
@@ -436,168 +689,124 @@ export function MobileLiveTerminal({
     return () => document.removeEventListener("visibilitychange", sync);
   }, [active, reading, setCadence]);
 
-  // --- bottom pinning ---------------------------------------------------------
+  const [frameTiming] = useState(() => new FrameTimingProbe());
   useLayoutEffect(() => {
-    // Refresh the cursor anchor before pinning so this commit pins
-    // against the current frame's cursor. Sticky on purpose: a
-    // mid-redraw capture that momentarily hides the cursor keeps the
-    // last known anchor instead of flapping the target to the literal
-    // bottom and back.
-    if (live.cursor) cursorAnchorRef.current = live.cursorTop;
+    if (LIVE_DEBUG && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
+  }, [streamFrame, frameTiming]);
+
+  // Loaded lines wrap to more rows than the spacer rows they replace, and trimming the oldest scrollback removes
+  // rows, so either would move a detached reader's text; restore the line they were reading.
+  const anchorLayoutRef = useRef<{ spacer: number; layout: RowLayout; lineH: number; top: number } | null>(null);
+  const onScrollerScroll = useCallback(() => {
+    if (anchorLayoutRef.current && scrollerRef.current) anchorLayoutRef.current.top = scrollerRef.current.scrollTop;
+    onScroll();
+  }, [onScroll]);
+  useLayoutEffect(() => {
+    if (live.top != null) cursorAnchorRef.current = live.top;
     pinIfWasAtBottom();
-    // When not pinned, scrollTop is left alone. Above-viewport height is
-    // invariant (spacer rows convert to content rows 1:1; appends only
-    // extend the bottom), so the browser-preserved offset keeps the
-    // same lines in view.
-  }, [lines, spacerLines, lineH, live, pinIfWasAtBottom]);
+    const el = scrollerRef.current;
+    const prev = anchorLayoutRef.current;
+    if (el && prev && liveDetachedRef.current && !forwardMode && prev.lineH === lineH) {
+      // Shrunken content has already clamped scrollTop to the bottom; the last known position predates that.
+      const clamped = el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+      const from = clamped ? Math.max(el.scrollTop, prev.top) : el.scrollTop;
+      const anchor = scrollAnchor(from, el.clientHeight, prev.spacer, prev.layout, lineH);
+      const top = anchor && anchoredScrollTop(anchor, effectiveSpacerLines, visual, lineH);
+      if (top != null && Math.abs(top - el.scrollTop) >= 1) el.scrollTop = top;
+    }
+    anchorLayoutRef.current = { spacer: effectiveSpacerLines, layout: visual, lineH, top: el?.scrollTop ?? 0 };
+    // Match the virtualization window to the pinned position before paint.
+    syncView();
+    // `renderRowCount` changes the content height at the live edge, which must re-pin.
+  }, [
+    visual,
+    effectiveSpacerLines,
+    forwardMode,
+    lineH,
+    live,
+    renderRowCount,
+    cursorAnchorRef,
+    liveDetachedRef,
+    pinIfWasAtBottom,
+    syncView,
+  ]);
 
-  // --- keyboard input -----------------------------------------------------------
-  const composingRef = useRef(false);
-  const sendKeys = useCallback(
-    (data: string) => {
-      if (ctrlActiveRef.current && data.length === 1) {
-        const code = data.toUpperCase().charCodeAt(0);
-        if (code >= 65 && code <= 90) {
-          sendData(String.fromCharCode(code - 64));
-          clearCtrl();
-          return;
-        }
-      }
-      sendData(data);
-    },
-    [sendData, ctrlActiveRef, clearCtrl],
-  );
+  // The Enter arrives through this view's input or App's keyboard proxy. The blur waits until after the key event,
+  // since iOS can ignore one made while it still handles the Enter, and skips focus that has moved on meanwhile.
+  const dismissSoftKeyboard = useCallback(() => {
+    const owner = document.activeElement;
+    if (!(owner instanceof HTMLElement)) return;
+    if (owner !== inputRef.current && !owner.matches("[data-keyboard-proxy]")) return;
+    setTimeout(() => {
+      if (document.activeElement === owner) owner.blur();
+    }, 0);
+  }, [inputRef]);
 
-  // Native (not React-synthetic) beforeinput: React's onBeforeInput is
-  // backed by keypress in Chromium and carries no inputType, so the
-  // soft-keyboard input types below would never match through it.
-  useEffect(() => {
-    const ta = inputRef.current;
-    if (!ta) return;
-    const onBeforeInput = (ev: InputEvent) => {
-      if (composingRef.current || ev.isComposing) return;
-      switch (ev.inputType) {
-        case "insertText":
-          ev.preventDefault();
-          if (ev.data) sendKeys(ev.data);
-          break;
-        case "insertLineBreak":
-        case "insertParagraph":
-          ev.preventDefault();
-          sendKeys("\r");
-          break;
-        case "deleteContentBackward":
-          ev.preventDefault();
-          sendKeys("\x7f");
-          break;
-        case "insertFromPaste": {
-          ev.preventDefault();
-          const text = ev.data ?? "";
-          if (text) {
-            // Bracketed paste so agents treat embedded newlines as
-            // pasted text, not per-line submits.
-            sendData(`\x1b[200~${text}\x1b[201~`);
-          }
-          break;
-        }
-        default:
-          break;
-      }
-    };
-    ta.addEventListener("beforeinput", onBeforeInput);
-    return () => ta.removeEventListener("beforeinput", onBeforeInput);
-  }, [sendKeys, sendData, inputRef]);
+  const input = useTerminalInput({
+    active,
+    inputRef,
+    ctrlActiveRef,
+    clearCtrl,
+    sendData,
+    sendPaste,
+    uploadPastedImage,
+    captureWriteAdmission,
+    onTabEscape,
+    // A hardware keyboard never occludes, so it keeps focus for the next line.
+    onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
+    onProxyFocusChange,
+  });
 
-  const onKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (composingRef.current || e.nativeEvent.isComposing) return;
-      const seq = (() => {
-        switch (e.key) {
-          case "Enter":
-            return "\r";
-          case "Backspace":
-            return "\x7f";
-          case "Tab":
-            return "\t";
-          case "Escape":
-            return "\x1b";
-          case "ArrowUp":
-            return "\x1b[A";
-          case "ArrowDown":
-            return "\x1b[B";
-          case "ArrowRight":
-            return "\x1b[C";
-          case "ArrowLeft":
-            return "\x1b[D";
-          default:
-            return null;
-        }
-      })();
-      if (seq) {
-        e.preventDefault();
-        sendData(seq);
-        return;
-      }
-      // Hardware Ctrl+letter chords (bluetooth keyboards).
-      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
-        const code = e.key.toUpperCase().charCodeAt(0);
-        if (code >= 65 && code <= 90) {
-          e.preventDefault();
-          sendData(String.fromCharCode(code - 64));
-        }
-      }
-    },
-    [sendData],
-  );
-
-  const onPaste = useCallback(
-    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      e.preventDefault();
-      const text = e.clipboardData.getData("text/plain");
-      if (text) sendData(`\x1b[200~${text}\x1b[201~`);
-    },
-    [sendData],
-  );
-
-  const onCompositionStart = useCallback(() => {
-    composingRef.current = true;
-  }, []);
-  const onCompositionEnd = useCallback(
-    (e: React.CompositionEvent<HTMLTextAreaElement>) => {
-      composingRef.current = false;
-      if (e.data) sendKeys(e.data);
-      if (inputRef.current) inputRef.current.value = "";
-    },
-    [sendKeys, inputRef],
-  );
-
-  // Cursor overlay geometry (computed in the `live` memo above).
-  const { cursor, cursorTop, cursorLeft } = live;
+  const cursorRow = connected && !reading ? live.row : -1;
+  // Trailing blanks are trimmed only at the normal-screen live edge: reading must keep scrollHeight stable, and
+  // a full-screen app owns its whole grid.
+  const visibleRowCount = reading || altScreen ? visual.rows.length : Math.min(renderRowCount, visual.rows.length);
+  const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
     <div className="absolute inset-0" data-live-terminal>
       <div
         ref={scrollerRef}
-        onScroll={onScroll}
+        onScroll={onScrollerScroll}
+        onWheel={forward.onWheel}
+        onClick={focusInputOnTap}
+        onPointerDown={forward.onPointerDown}
+        onPointerMove={forward.onPointerMove}
+        onPointerUp={forward.endPointerForward}
+        onPointerCancel={forward.endPointerForward}
+        onContextMenu={(e) => {
+          if (forwardModeRef.current) e.preventDefault();
+        }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        onTouchCancel={onTouchEnd}
-        className="absolute inset-0 overflow-y-auto overflow-x-hidden font-mono"
-        style={{
-          fontSize: `${fontSize}px`,
-          lineHeight: `${lineH}px`,
-          background: "var(--term-bg, #1c1c1f)",
-          color: "var(--term-fg, #e4e4e7)",
-          overscrollBehavior: "contain",
-          WebkitOverflowScrolling: "touch",
-          // The spacer model keeps above-viewport pixels invariant by
-          // construction, so a preserved scrollTop is always correct.
-          // The browser's own scroll anchoring doesn't know that: when
-          // the full-history frame replaces the spacer it re-anchors and
-          // teleports scrollTop. Ours is the only anchoring allowed.
-          overflowAnchor: "none",
-        }}
+        onTouchCancel={onTouchCancel}
+        // Insets, not padding: padding would inflate clientWidth/clientHeight and over-count the grid sent to tmux.
+        // The desktop side inset keeps column 0 clear of the parent's 1px pane frame; touch draws no frame.
+        className={`absolute ${coarse ? "inset-x-[2px]" : showScrollbar ? "left-[6px]" : "inset-x-[6px]"} top-0 bottom-[8px] font-mono flex flex-col ${
+          forwardMode ? "overflow-hidden" : "overflow-y-auto overflow-x-clip"
+        }`}
+        style={
+          {
+            right: showScrollbar ? 6 + FORWARD_SCROLLBAR_WIDTH_PX + 2 : undefined,
+            fontSize: `${fontSize}px`,
+            fontFamily,
+            lineHeight: `${lineH}px`,
+            // A variable, so a re-measure restyles mounted rows without re-rendering them.
+            "--term-cell": `${charW}px`,
+            background: "var(--term-bg, #1f1f1f)",
+            color: "var(--term-fg, #e5e5e5)",
+            // A fixed grid: ligatures would merge cells.
+            fontVariantLigatures: "none",
+            fontFeatureSettings: '"liga" 0, "calt" 0',
+            overscrollBehavior: "contain",
+            // Declarative, because React's touch listeners are passive and cannot stop the page pan.
+            touchAction: forwardGestures ? "none" : undefined,
+            // No -webkit-overflow-scrolling: Safari rasterizes that layer at 1x. Browser scroll anchoring is off
+            // because the layout effect re-anchors the reader by pane line.
+            overflowAnchor: "none",
+          } as CSSProperties
+        }
       >
         <span
           ref={measureRef}
@@ -607,72 +816,110 @@ export function MobileLiveTerminal({
         >
           MMMMMMMMMMMMMMMMMMMM
         </span>
-        <div className="relative whitespace-pre" data-live-content>
-          {spacerLines > 0 && <div style={{ height: `${spacerLines * lineH}px` }} aria-hidden="true" />}
-          {visual.rows.map((segs, i) => (
-            <Row key={i} segs={segs} />
-          ))}
-          {connected && cursor && (
-            <div
-              aria-hidden="true"
-              className="absolute motion-safe:animate-pulse"
-              data-live-cursor
-              style={{
-                top: `${cursorTop}px`,
-                left: `${cursorLeft}px`,
-                width: `${charW}px`,
-                height: `${lineH}px`,
-                background: "var(--term-cursor, #f59e0b)",
-                opacity: 0.8,
-              }}
-            />
-          )}
+        {/* `mt-auto` bottom-aligns a short screen; it collapses once content overflows. */}
+        <div className={`relative whitespace-pre ${chatStyle ? "mt-auto" : ""}`} data-live-content>
+          {blocks.flatMap(({ padLines, start, end }, block) => [
+            padLines > 0 ? (
+              <div key={`pad-${block}`} style={{ height: `${padLines * lineH}px` }} aria-hidden="true" />
+            ) : null,
+            // Keyed by pane line (invariant as the agent appends) and wrap offset. Pads sit in the same flat
+            // list because a wrapper keyed on the range would remount rows and drop the selection.
+            ...visual.rows.slice(start, end).map((segs, j) => {
+              const i = start + j;
+              const src = visual.source[i]!;
+              return (
+                <Row
+                  key={`${effectiveSpacerLines + src.line}:${src.wrap}`}
+                  segs={segs}
+                  cursorCol={i === cursorRow ? live.col : null}
+                  focused={i === cursorRow && focused}
+                />
+              );
+            }),
+          ])}
+          {bottomPadLines > 0 && <div style={{ height: `${bottomPadLines * lineH}px` }} aria-hidden="true" />}
         </div>
       </div>
 
-      {reading && (
+      {showScrollbar && (
+        <ForwardScrollbar
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
+          pageNotches={pageNotches}
+          scrollNotches={forward.scrollNotches}
+          cancelScroll={cancelTouchWheelQueue}
+        />
+      )}
+
+      {LIVE_DEBUG && (
+        <div
+          aria-hidden="true"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          data-live-debug
+        >
+          {[
+            `rows=${frame?.rows ?? "-"} hist=${frame?.history ?? "-"} lines=${lines.length}`,
+            `grid=${renderCols}cols spacer=${spacerLines} lastNonBlank=${lastNonBlankRow}`,
+            `cur=${frame?.cursor ? `${frame.cursor.x},${frame.cursor.y}` : "null"} -> row=${live.row} col=${live.col}`,
+            `lineH=${lineH.toFixed(2)} charW=${charW.toFixed(3)}`,
+            `seq=${frame?.seq ?? "-"} alt=${altScreen ? 1 : 0} fps=${frameTiming.fps().toFixed(1)} paint=${frameTiming
+              .meanPaintMs()
+              .toFixed(1)}ms`,
+            `transport=${transport ?? "-"} frames=${liveStats?.frames ?? "-"} patches=${
+              liveStats?.patches ?? "-"
+            } resyncs=${liveStats?.resyncs ?? "-"} wire=${
+              liveStats ? `${(liveStats.wireBytes / 1024).toFixed(1)}k` : "-"
+            }`,
+            viewportDebugLine(),
+          ].join("\n")}
+        </div>
+      )}
+      {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
+
+      {(reading || selectionHeld) && (
         <button
           type="button"
           onClick={jumpToLatest}
           aria-label="Back to live"
-          className="absolute right-3 bottom-16 z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]"
+          className={`absolute ${coarse ? "right-3 bottom-3" : "right-3 bottom-16"} z-10 w-10 h-10 rounded-full bg-surface-800/90 border border-surface-700/30 text-text-secondary flex items-center justify-center shadow-lg backdrop-blur-sm active:scale-95 motion-safe:animate-[fadeIn_200ms_ease-out]`}
         >
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
+          <StrokeIcon size={16} strokeWidth="2" hidden>
             <polyline points="6 9 12 15 18 9" />
-          </svg>
+          </StrokeIcon>
         </button>
       )}
 
       <textarea
         ref={inputRef}
         aria-label="Live terminal input"
+        aria-describedby={inputDescription ? inputDescriptionId : undefined}
+        readOnly={readOnly}
         className="absolute bottom-2 left-2 w-px h-px opacity-0"
-        // iOS renders the system text caret in an overlay layer that
-        // IGNORES the element's opacity, so a focused hidden input grows
-        // a ghost caret floating over the terminal. caret-color is the
-        // documented off switch; color guards select-all artifacts.
+        // iOS draws the caret ignoring opacity; caret-color hides it.
         style={{ fontSize: "16px", caretColor: "transparent", color: "transparent" }}
-        onFocus={() => onInputFocusChange(true)}
-        onBlur={() => onInputFocusChange(false)}
+        onFocus={() => {
+          setFocused(true);
+          onInputFocusChange(true);
+        }}
+        onBlur={() => {
+          setFocused(false);
+          onInputFocusChange(false);
+        }}
         autoCapitalize="off"
         autoCorrect="off"
         autoComplete="off"
         spellCheck={false}
-        onKeyDown={onKeyDown}
-        onPaste={onPaste}
-        onCompositionStart={onCompositionStart}
-        onCompositionEnd={onCompositionEnd}
+        onKeyDownCapture={(e) => input.onKeyDownCapture(e.nativeEvent)}
+        onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
+        onPaste={(e) => input.onPaste(e.nativeEvent)}
+        onCompositionStart={() => input.onCompositionStart()}
+        onCompositionEnd={() => input.onCompositionEnd()}
       />
+      {inputDescription && (
+        <span id={inputDescriptionId} hidden>
+          {inputDescription}
+        </span>
+      )}
     </div>
   );
 }

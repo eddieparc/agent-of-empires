@@ -1,5 +1,4 @@
-//! Small popup menu anchored at a screen position, used for right-click
-//! context actions on the sidebar list (Rename / Delete).
+//! Context actions anchored to a sidebar row.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
@@ -12,48 +11,89 @@ use crate::tui::styles::Theme;
 pub enum ContextMenuAction {
     Rename,
     Delete,
-    /// Archive (or unarchive) the session (mirrors the `'z'` hotkey). The menu
-    /// label flips to "Unarchive" when the row is already archived.
+    /// Archive or unarchive the session (the `'z'` hotkey).
     ToggleArchive,
-    /// Snooze (or wake) the session (mirrors the `'h'` hotkey). The menu label
-    /// flips to "Unsnooze" when the row is already snoozed. Snoozing an active
-    /// row opens the duration picker; unsnoozing wakes it immediately.
+    /// Snooze or wake the session (the `'h'` hotkey). Snoozing opens the
+    /// duration picker; unsnoozing wakes the row immediately.
     ToggleSnooze,
-    /// Open the new-session dialog (mirrors the `'n'` hotkey).
+    /// Mark the session read or unread (the `'u'` hotkey).
+    ToggleUnread,
+    /// Open the new-session dialog (`'n'`).
     NewSession,
-    /// Open the new-session dialog prefilled from the right-clicked
-    /// project/group (mirrors `'N'` "new from selection" on a group),
-    /// so the mouse path matches the web sidebar's per-project "+".
-    NewFromGroup,
-    /// Open the sort-order picker (mirrors `'o'`).
+    /// New session prefilled from the right-clicked row (`'N'`): a session row
+    /// inherits its repo path, group, agent and view, and its sandbox when it has
+    /// one; a project or group row a member's path.
+    NewFromSelection,
+    /// Fork the session into an independent one resuming its conversation.
+    Fork,
+    /// Flip the persisted view between structured (ACP) and tmux terminal.
+    /// Confirmed first, since the swap destroys in-flight history.
+    SwitchView,
+    /// Open the sort-order picker (`'o'`).
     OpenSortPicker,
-    /// Open the group-by mode picker (mirrors `'g'`).
+    /// Attach another repo to this session.
+    AddProject,
+    /// Open the group-by mode picker (`'g'`).
     OpenGroupPicker,
-    /// Pin or unpin the project header (project view only; mirrors `'p'`). The
-    /// menu label flips to "Unpin project" when the project is already pinned.
+    /// Pin or unpin the project header (project view only, `'p'`).
     TogglePin,
+    /// Purge every trashed session (`aoe session empty-trash`). Confirmed
+    /// first, being irreversible.
+    EmptyTrash,
+    /// Restore all from Trash, or unarchive all. Reversible, so no confirm.
+    RestoreAll,
+    /// Collapse or expand the section the menu was opened on.
+    ToggleSectionCollapse,
+    /// Restore a trashed session.
+    Restore,
+    RetryTrash,
+    /// Set the session's own `mcp.access` layer to the level the row names.
+    SetMcpAccess(aoe_daemon_client::McpAccess),
+}
+
+impl ContextMenuAction {
+    /// Same vocabulary as `ActionId::feature_use`, so a menu click and its hotkey count alike.
+    pub fn feature_use(self) -> Option<crate::telemetry::feature_use::FeatureUse> {
+        use crate::telemetry::feature_use::FeatureUse as F;
+        Some(match self {
+            ContextMenuAction::ToggleArchive => F::ArchiveToggle,
+            ContextMenuAction::ToggleSnooze => F::SnoozeToggle,
+            ContextMenuAction::ToggleUnread => F::UnreadToggle,
+            ContextMenuAction::NewFromSelection => F::NewFromSelection,
+            ContextMenuAction::Fork => F::Fork,
+            ContextMenuAction::TogglePin => F::ProjectPinToggle,
+            ContextMenuAction::EmptyTrash => F::TrashEmpty,
+            ContextMenuAction::Restore => F::TrashRestore,
+            _ => return None,
+        })
+    }
+}
+
+pub struct SessionMenuTarget {
+    pub id: String,
+    pub profile: String,
+    pub generation: u64,
+    pub epoch: Option<String>,
 }
 
 pub struct ContextMenuDialog {
     items: Vec<(ContextMenuAction, &'static str)>,
-    selected: usize,
-    /// Anchor where the popup's top-left corner wants to sit. The renderer
-    /// clamps this into the visible area so a click near the bottom-right
-    /// edge of the screen doesn't push the menu off-frame.
+    /// The highlighted item. Opens at `Some(0)` so Enter submits the first
+    /// item, but hover clears it to `None` once the cursor leaves every row.
+    highlight: Option<usize>,
+    /// Where the popup's top-left wants to sit; the renderer clamps it into
+    /// the visible area.
     anchor: (u16, u16),
-    /// Last rendered rect, captured so click-outside detection can run
-    /// without re-deriving the layout.
+    /// Last rendered rect, so click-outside needs no layout math.
     last_area: Rect,
+    session_target: Option<SessionMenuTarget>,
+    /// The session whose row opened the menu, which the reach row acts on.
+    reach_target: Option<String>,
 }
 
-/// Resolve a `(col, row)` mouse position to the menu item index it
-/// would hit, given the last rendered `area` and the number of items.
-/// `None` for clicks on any border (top, bottom, or vertical), inside
-/// the menu but past the last item, or anywhere outside the menu area.
-/// All four border directions must be excluded; otherwise a click on
-/// the right-hand vertical border at an item's row would dispatch
-/// Rename/Delete the same as clicking the item text, which is not
-/// what the user intends when they target the border.
+/// The menu item at `(col, row)`, or `None` on any border, past the last item,
+/// or outside `area`. Every border direction is excluded, or a click on the
+/// right-hand border would dispatch the row it sits beside.
 fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<usize> {
     if !area.contains(Position::from((col, row))) {
         return None;
@@ -72,14 +112,23 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
 }
 
 impl ContextMenuDialog {
-    /// Build the session row's menu. `snooze` is `None` when the Snooze entry
-    /// should be hidden (the `'h'` keybinding is gated to Attention sort, so
-    /// the mouse path matches: no Snooze row outside Attention sort), and
-    /// `Some(is_snoozed)` when it should appear, with the label flipping to
-    /// "Unsnooze" for an already-snoozed row.
-    pub fn for_session(anchor: (u16, u16), is_archived: bool, snooze: Option<bool>) -> Self {
+    /// Build the session row's menu. Each `Option` argument hides its row when
+    /// `None` and carries the current state when `Some`, which flips the label:
+    /// `snooze` (hidden for a header row, where the `'h'` keybinding collapses),
+    /// `unread` (hidden when the feature is off), `can_fork` (only for an agent
+    /// that can actually fork), and `switch_view` (only for a row that can
+    /// change views, labelled with the view it lands on).
+    pub fn for_session(
+        anchor: (u16, u16),
+        is_archived: bool,
+        snooze: Option<bool>,
+        unread: Option<bool>,
+        can_fork: bool,
+        switch_view: Option<bool>,
+    ) -> Self {
         let archive_label = if is_archived { "Unarchive" } else { "Archive" };
         let mut items = vec![
+            (ContextMenuAction::NewFromSelection, "New Session"),
             (ContextMenuAction::Rename, "Rename"),
             (ContextMenuAction::ToggleArchive, archive_label),
         ];
@@ -87,27 +136,143 @@ impl ContextMenuDialog {
             let snooze_label = if is_snoozed { "Unsnooze" } else { "Snooze" };
             items.push((ContextMenuAction::ToggleSnooze, snooze_label));
         }
+        if let Some(is_unread) = unread {
+            let unread_label = if is_unread {
+                "Mark read"
+            } else {
+                "Mark unread"
+            };
+            items.push((ContextMenuAction::ToggleUnread, unread_label));
+        }
+        items.push((ContextMenuAction::AddProject, "Add project"));
         items.push((ContextMenuAction::Delete, "Delete"));
+        if can_fork {
+            items.push((ContextMenuAction::Fork, "Fork session"));
+        }
+        if let Some(is_structured) = switch_view {
+            let label = if is_structured {
+                "Switch to terminal"
+            } else {
+                "Switch to structured"
+            };
+            items.push((ContextMenuAction::SwitchView, label));
+        }
         Self::new(anchor, items)
+    }
+
+    /// Adds the row that steps the session's own `mcp.access` layer, labelled with the level
+    /// it lands on.
+    pub fn with_mcp_access(
+        mut self,
+        session_id: &str,
+        level: aoe_daemon_client::McpAccess,
+    ) -> Self {
+        self.reach_target = Some(session_id.to_owned());
+        use aoe_daemon_client::McpAccess;
+        let (next, label) = match level {
+            McpAccess::Inherit => (McpAccess::Tree, "AoE tools reach: set to own tree"),
+            McpAccess::Tree => (McpAccess::Profile, "AoE tools reach: set to whole profile"),
+            McpAccess::Profile => (McpAccess::Full, "AoE tools reach: set to everything"),
+            McpAccess::Full => (McpAccess::Inherit, "AoE tools reach: inherit"),
+        };
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::SwitchView)
+            .unwrap_or(self.items.len());
+        self.items
+            .insert(at, (ContextMenuAction::SetMcpAccess(next), label));
+        if matches!(level, McpAccess::Profile | McpAccess::Full) {
+            self.items.insert(
+                at + 1,
+                (
+                    ContextMenuAction::SetMcpAccess(McpAccess::Tree),
+                    "AoE tools reach: set to own tree",
+                ),
+            );
+        }
+        if matches!(level, McpAccess::Tree | McpAccess::Profile) {
+            let at = self
+                .items
+                .iter()
+                .position(|(action, _)| *action == ContextMenuAction::SwitchView)
+                .unwrap_or(self.items.len());
+            self.items.insert(
+                at,
+                (
+                    ContextMenuAction::SetMcpAccess(McpAccess::Inherit),
+                    "AoE tools reach: inherit",
+                ),
+            );
+        }
+        self
+    }
+
+    pub fn for_trashed_session(anchor: (u16, u16), unfinished: bool) -> Self {
+        Self::new(
+            anchor,
+            if unfinished {
+                vec![(ContextMenuAction::RetryTrash, "Retry Trash")]
+            } else {
+                vec![
+                    (ContextMenuAction::Restore, "Restore"),
+                    (ContextMenuAction::Delete, "Delete"),
+                ]
+            },
+        )
+    }
+
+    pub fn with_session_target(
+        mut self,
+        id: &str,
+        profile: &str,
+        generation: u64,
+        epoch: Option<&str>,
+    ) -> Self {
+        self.session_target = Some(SessionMenuTarget {
+            id: id.to_owned(),
+            profile: profile.to_owned(),
+            generation,
+            epoch: epoch.map(str::to_owned),
+        });
+        self
+    }
+
+    pub fn session_target(&self) -> Option<&SessionMenuTarget> {
+        self.session_target.as_ref()
+    }
+
+    pub fn reach_target(&self) -> Option<&str> {
+        self.reach_target.as_deref()
+    }
+
+    pub fn is_read_only_session_menu(&self) -> bool {
+        self.items.iter().all(|(action, _)| {
+            matches!(
+                action,
+                ContextMenuAction::Restore
+                    | ContextMenuAction::Delete
+                    | ContextMenuAction::RetryTrash
+                    | ContextMenuAction::NewSession
+                    | ContextMenuAction::OpenSortPicker
+                    | ContextMenuAction::OpenGroupPicker
+            )
+        })
     }
 
     pub fn for_group(anchor: (u16, u16)) -> Self {
         Self::new(
             anchor,
             vec![
-                (ContextMenuAction::NewFromGroup, "New Session"),
+                (ContextMenuAction::NewFromSelection, "New Session"),
                 (ContextMenuAction::Rename, "Rename Group"),
                 (ContextMenuAction::Delete, "Delete Group"),
             ],
         )
     }
 
-    /// Menu for a project header in project view. Project groups are
-    /// automatic, so Rename/Delete don't apply (they'd only show the
-    /// "Project groups are automatic" info dialog). It keeps the group menu's
-    /// "New Session" (launch under this project) and adds the pin toggle so the
-    /// project can persist without any sessions. The pin label flips based on
-    /// the current pinned state.
+    /// Menu for a project header. Project groups are automatic, so there is no
+    /// Rename/Delete; the pin toggle lets the project persist with no sessions.
     pub fn for_project_group(anchor: (u16, u16), is_pinned: bool) -> Self {
         let pin_label = if is_pinned {
             "Unpin project"
@@ -117,17 +282,41 @@ impl ContextMenuDialog {
         Self::new(
             anchor,
             vec![
-                (ContextMenuAction::NewFromGroup, "New Session"),
+                (ContextMenuAction::NewFromSelection, "New Session"),
                 (ContextMenuAction::TogglePin, pin_label),
             ],
         )
     }
 
-    /// Menu shown when the user right-clicks the empty area of the
-    /// sidebar (below the last session row, or in an empty list).
-    /// Holds the entry points the user would otherwise have to reach
-    /// via `'n'` / `'o'` / `'g'`, so the mouse-only path matches the
-    /// keyboard.
+    /// Menu for the Trash section header: empty it, restore everything, or
+    /// fold it away.
+    pub fn for_trash_section(anchor: (u16, u16), collapsed: bool) -> Self {
+        let collapse_label = if collapsed { "Expand" } else { "Collapse" };
+        Self::new(
+            anchor,
+            vec![
+                (ContextMenuAction::EmptyTrash, "Empty Trash"),
+                (ContextMenuAction::RestoreAll, "Restore All"),
+                (ContextMenuAction::ToggleSectionCollapse, collapse_label),
+            ],
+        )
+    }
+
+    /// Menu for the Archived section header. Archiving is reversible, so there
+    /// is no destructive "empty" action.
+    pub fn for_archived_section(anchor: (u16, u16), collapsed: bool) -> Self {
+        let collapse_label = if collapsed { "Expand" } else { "Collapse" };
+        Self::new(
+            anchor,
+            vec![
+                (ContextMenuAction::RestoreAll, "Restore All"),
+                (ContextMenuAction::ToggleSectionCollapse, collapse_label),
+            ],
+        )
+    }
+
+    /// Menu for a right-click on empty sidebar space, holding the `'n'` /
+    /// `'o'` / `'g'` entry points.
     pub fn for_empty_sidebar(anchor: (u16, u16)) -> Self {
         Self::new(
             anchor,
@@ -142,96 +331,110 @@ impl ContextMenuDialog {
     fn new(anchor: (u16, u16), items: Vec<(ContextMenuAction, &'static str)>) -> Self {
         Self {
             items,
-            selected: 0,
+            highlight: Some(0),
             anchor,
             last_area: Rect::default(),
+            session_target: None,
+            reach_target: None,
         }
     }
 
-    pub fn selected_action(&self) -> ContextMenuAction {
-        self.items[self.selected].0
+    fn has(&self, action: ContextMenuAction) -> bool {
+        self.items.iter().any(|(item, _)| *item == action)
     }
 
-    /// Test-only accessor: returns the (action, label) pairs in order
-    /// so cross-module tests can assert on which menu variant opened
-    /// without spinning up a render. Not part of the runtime API.
+    /// The action `Enter` would submit, falling back to the first item when
+    /// hover cleared the highlight.
+    pub fn selected_action(&self) -> ContextMenuAction {
+        self.items[self.highlight.unwrap_or(0)].0
+    }
+
+    #[cfg(test)]
+    pub fn highlight_for_test(&self) -> Option<usize> {
+        self.highlight
+    }
+
+    /// (action, label) pairs, so a test can assert which menu opened without
+    /// rendering.
     #[cfg(test)]
     pub fn items_for_test(&self) -> &[(ContextMenuAction, &'static str)] {
         &self.items
     }
 
-    /// Test-only accessor: returns the area the menu rendered into
-    /// last frame. Lets a cross-module test compute the row of a given
-    /// item without re-deriving the layout math.
-    #[cfg(test)]
-    pub fn last_area_for_test(&self) -> Rect {
-        self.last_area
-    }
-
-    /// Returns true when `(col, row)` falls outside the last rendered area.
-    /// Lets the mouse router close the menu on any click that isn't on it,
-    /// matching the sidebar's web behavior in `WorkspaceSidebar.tsx`.
+    /// Whether `(col, row)` falls outside the last rendered area, so the mouse
+    /// router can close the menu on any click that misses it.
     pub fn click_is_outside(&self, col: u16, row: u16) -> bool {
         !self.last_area.contains(Position::from((col, row)))
     }
 
-    /// Route a left-click at `(col, row)` to the menu. Returns:
-    ///   - `Some(Submit(action))` when the click lands on an item row,
-    ///   - `Some(Continue)` when the click lands on the menu but not on
-    ///     an item (e.g. the rounded border), so the menu stays open,
-    ///   - `None` when the click is outside the menu area, so the caller
-    ///     can close it or fall through to underlying handlers.
-    ///
-    /// Hover-style selection moves with the click first so a near-miss
-    /// still tracks where the user pointed.
+    /// Route a left-click: `Submit` on an item row, `Continue` elsewhere on
+    /// the menu (it stays open), `None` outside it so the caller can close it.
+    /// The highlight moves with the click first, so a near-miss still tracks
+    /// where the user pointed.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<ContextMenuAction>> {
         if !self.last_area.contains(Position::from((col, row))) {
             return None;
         }
         match row_to_item_idx(self.last_area, self.items.len(), col, row) {
             None => {
-                // Click on top/bottom border or anywhere inside the menu
-                // that isn't an item row. Keep the menu open so the user
-                // can try again without re-opening it.
+                // A border or a gap: keep the menu open to try again.
                 Some(DialogResult::Continue)
             }
             Some(idx) => {
-                self.selected = idx;
+                self.highlight = Some(idx);
                 Some(DialogResult::Submit(self.items[idx].0))
             }
         }
     }
 
-    /// Move the selection (and thus the highlighted row) to whichever
-    /// item the mouse is hovering, so the visual cue tracks the cursor
-    /// the same way a desktop menu does. Returns true when the
-    /// highlight actually changed, so the caller can skip a redraw on
+    /// Move the highlight to whichever item the mouse is hovering, so the
+    /// visual cue tracks the cursor the same way a desktop menu does. When
+    /// the cursor is not over any item (a border row/column, or off the
+    /// menu entirely) the highlight clears to `None` so the last-hovered
+    /// item doesn't stay lit once the pointer leaves it. Returns true when
+    /// the highlight actually changed, so the caller can skip a redraw on
     /// every pixel-level mouse twitch.
+    ///
+    /// This intentionally diverges from the focus-style dialogs
+    /// (`ConfirmDialog` and friends), which keep their selection when the
+    /// mouse drifts off so a click still lands on a sensible default. A
+    /// multi-row popup menu follows desktop semantics instead: drift off
+    /// and nothing is armed, so an accidental near-miss can't leave a
+    /// misleading row lit for `Enter`.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let Some(idx) = row_to_item_idx(self.last_area, self.items.len(), col, row) else {
-            return false;
-        };
-        if self.selected == idx {
+        let next = row_to_item_idx(self.last_area, self.items.len(), col, row);
+        if self.highlight == next {
             return false;
         }
-        self.selected = idx;
+        self.highlight = next;
         true
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<ContextMenuAction> {
         match key.code {
             KeyCode::Esc => DialogResult::Cancel,
-            KeyCode::Enter => DialogResult::Submit(self.items[self.selected].0),
+            // Enter submits the highlighted item. If mouse hover cleared the
+            // highlight (cursor left every item) there's nothing to submit,
+            // so keep the menu open rather than firing a stale action.
+            KeyCode::Enter => match self.highlight {
+                Some(idx) => DialogResult::Submit(self.items[idx].0),
+                None => DialogResult::Continue,
+            },
+            // Arrow keys always re-establish a concrete highlight, so the
+            // keyboard works even after hover cleared it to `None`.
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected == 0 {
-                    self.selected = self.items.len() - 1;
-                } else {
-                    self.selected -= 1;
-                }
+                let last = self.items.len() - 1;
+                self.highlight = Some(match self.highlight {
+                    None | Some(0) => last,
+                    Some(idx) => idx - 1,
+                });
                 DialogResult::Continue
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.selected = (self.selected + 1) % self.items.len();
+                self.highlight = Some(match self.highlight {
+                    None => 0,
+                    Some(idx) => (idx + 1) % self.items.len(),
+                });
                 DialogResult::Continue
             }
             // Quick-pick hotkeys mirror the underlying actions' home-view
@@ -244,19 +447,23 @@ impl ContextMenuDialog {
                 let action = match c {
                     'r' | 'R' => Some(ContextMenuAction::Rename),
                     'd' | 'D' => Some(ContextMenuAction::Delete),
-                    'z' | 'Z' => Some(ContextMenuAction::ToggleArchive),
+                    // `z` restores a trashed row, as it does outside the menu.
+                    'z' | 'Z' => {
+                        if self.has(ContextMenuAction::Restore) {
+                            Some(ContextMenuAction::Restore)
+                        } else {
+                            Some(ContextMenuAction::ToggleArchive)
+                        }
+                    }
                     'h' | 'H' => Some(ContextMenuAction::ToggleSnooze),
+                    'u' | 'U' => Some(ContextMenuAction::ToggleUnread),
                     // `n` opens a new session from whichever new-session entry
-                    // the current menu carries: the group/project menu prefills
-                    // from the row (NewFromGroup), the empty-sidebar menu opens
-                    // a blank one (NewSession).
+                    // the current menu carries: the session/group/project menu
+                    // prefills from the row (NewFromSelection), the empty-sidebar
+                    // menu opens a blank one (NewSession).
                     'n' | 'N' => {
-                        if self
-                            .items
-                            .iter()
-                            .any(|(item, _)| *item == ContextMenuAction::NewFromGroup)
-                        {
-                            Some(ContextMenuAction::NewFromGroup)
+                        if self.has(ContextMenuAction::NewFromSelection) {
+                            Some(ContextMenuAction::NewFromSelection)
                         } else {
                             Some(ContextMenuAction::NewSession)
                         }
@@ -264,12 +471,11 @@ impl ContextMenuDialog {
                     'o' | 'O' => Some(ContextMenuAction::OpenSortPicker),
                     'g' | 'G' => Some(ContextMenuAction::OpenGroupPicker),
                     'p' | 'P' => Some(ContextMenuAction::TogglePin),
+                    'e' | 'E' => Some(ContextMenuAction::EmptyTrash),
                     _ => None,
                 };
                 match action {
-                    Some(a) if self.items.iter().any(|(item, _)| *item == a) => {
-                        DialogResult::Submit(a)
-                    }
+                    Some(a) if self.has(a) => DialogResult::Submit(a),
                     _ => DialogResult::Continue,
                 }
             }
@@ -323,7 +529,7 @@ impl ContextMenuDialog {
             .iter()
             .enumerate()
             .map(|(idx, (_, label))| {
-                let style = if idx == self.selected {
+                let style = if Some(idx) == self.highlight {
                     Style::default()
                         .fg(theme.background)
                         .bg(theme.accent)
@@ -342,398 +548,397 @@ impl ContextMenuDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
+    use crate::tui::dialogs::test_keys::key;
+    use ContextMenuAction as A;
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+    /// A session menu at `(0, 0)` with snooze shown, unread hidden, fork on.
+    fn session() -> ContextMenuDialog {
+        ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, None)
+    }
+
+    /// A session menu whose `last_area` is stubbed as if render had run, so
+    /// click and hover routing can be exercised without a `Frame`.
+    fn rendered_session(height: u16) -> ContextMenuDialog {
+        let mut menu =
+            ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None);
+        menu.last_area = Rect::new(10, 10, 14, height);
+        menu
+    }
+
+    fn labels(menu: &ContextMenuDialog) -> Vec<&'static str> {
+        menu.items_for_test().iter().map(|(_, l)| *l).collect()
     }
 
     #[test]
-    fn session_menu_starts_on_rename() {
-        let menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        assert_eq!(menu.selected_action(), ContextMenuAction::Rename);
-    }
-
-    #[test]
-    fn down_then_enter_selects_toggle_archive() {
-        // Rename -> ToggleArchive is one Down in the 3-item session menu.
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
+    fn the_reach_row_leaves_the_view_switch_last() {
+        let menu =
+            ContextMenuDialog::for_session((0, 0), false, Some(false), None, true, Some(true))
+                .with_mcp_access("sess", aoe_daemon_client::McpAccess::Inherit);
+        let actions: Vec<_> = menu.items_for_test().iter().map(|(a, _)| *a).collect();
+        assert_eq!(actions.last(), Some(&A::SwitchView));
         assert!(matches!(
-            menu.handle_key(key(KeyCode::Down)),
-            DialogResult::Continue
-        ));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::ToggleArchive)
-        ));
-    }
-
-    #[test]
-    fn down_twice_then_enter_selects_snooze() {
-        // Rename -> Archive -> Snooze is two Downs in the 4-item session menu.
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::ToggleSnooze)
+            actions[actions.len() - 2],
+            A::SetMcpAccess(aoe_daemon_client::McpAccess::Tree)
         ));
     }
 
     #[test]
-    fn down_thrice_then_enter_selects_delete() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Delete)
-        ));
+    fn the_reach_row_names_the_level_it_steps_to() {
+        use aoe_daemon_client::McpAccess;
+        let reach_rows = |level| {
+            session()
+                .with_mcp_access("sess", level)
+                .items_for_test()
+                .iter()
+                .filter(|(action, _)| matches!(action, A::SetMcpAccess(_)))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        for (level, next, label) in [
+            (
+                McpAccess::Inherit,
+                McpAccess::Tree,
+                "AoE tools reach: set to own tree",
+            ),
+            (
+                McpAccess::Tree,
+                McpAccess::Profile,
+                "AoE tools reach: set to whole profile",
+            ),
+            (
+                McpAccess::Profile,
+                McpAccess::Full,
+                "AoE tools reach: set to everything",
+            ),
+            (
+                McpAccess::Full,
+                McpAccess::Inherit,
+                "AoE tools reach: inherit",
+            ),
+        ] {
+            let rows = reach_rows(level);
+            assert_eq!(rows[0], (A::SetMcpAccess(next), label));
+            let direct: Vec<_> = rows[1..].iter().map(|(action, _)| *action).collect();
+            let expected: Vec<_> = match level {
+                McpAccess::Inherit => vec![],
+                McpAccess::Tree => vec![A::SetMcpAccess(McpAccess::Inherit)],
+                McpAccess::Profile => vec![
+                    A::SetMcpAccess(McpAccess::Tree),
+                    A::SetMcpAccess(McpAccess::Inherit),
+                ],
+                McpAccess::Full => vec![A::SetMcpAccess(McpAccess::Tree)],
+            };
+            assert_eq!(direct, expected, "{level:?} direct rows");
+        }
     }
 
     #[test]
-    fn group_menu_offers_new_session_first() {
-        let menu = ContextMenuDialog::for_group((0, 0));
-        let items: Vec<(ContextMenuAction, &str)> = menu
+    fn each_menu_lists_the_rows_its_context_allows() {
+        let session_rows = |snooze, unread, archived| {
+            labels(&ContextMenuDialog::for_session(
+                (0, 0),
+                archived,
+                snooze,
+                unread,
+                true,
+                None,
+            ))
+        };
+        let cases: &[(&str, Vec<&str>, Vec<&str>)] = &[
+            (
+                "active session",
+                session_rows(Some(false), None, false),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Archive",
+                    "Snooze",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "archived flips the archive label",
+                session_rows(Some(false), None, true),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Unarchive",
+                    "Snooze",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "snoozed flips the snooze label",
+                session_rows(Some(true), None, false),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Archive",
+                    "Unsnooze",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "unread feature on, row read",
+                session_rows(None, Some(false), false),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Archive",
+                    "Mark unread",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "unread feature on, row unread",
+                session_rows(None, Some(true), false),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Archive",
+                    "Mark read",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "both optional rows hidden",
+                session_rows(None, None, false),
+                vec![
+                    "New Session",
+                    "Rename",
+                    "Archive",
+                    "Add project",
+                    "Delete",
+                    "Fork session",
+                ],
+            ),
+            (
+                "group",
+                labels(&ContextMenuDialog::for_group((0, 0))),
+                vec!["New Session", "Rename Group", "Delete Group"],
+            ),
+            (
+                "unpinned project",
+                labels(&ContextMenuDialog::for_project_group((0, 0), false)),
+                vec!["New Session", "Pin project"],
+            ),
+            (
+                "pinned project",
+                labels(&ContextMenuDialog::for_project_group((0, 0), true)),
+                vec!["New Session", "Unpin project"],
+            ),
+        ];
+        for (name, got, want) in cases {
+            assert_eq!(got, want, "{name}");
+        }
+
+        // The group menu's actions differ from its labels; the session menu's
+        // order is what the arrow-key tests below count on.
+        let actions: Vec<A> = ContextMenuDialog::for_group((0, 0))
             .items_for_test()
             .iter()
-            .map(|(a, l)| (*a, *l))
+            .map(|(a, _)| *a)
             .collect();
+        assert_eq!(actions, vec![A::NewFromSelection, A::Rename, A::Delete]);
+        let actions: Vec<A> = session().items_for_test().iter().map(|(a, _)| *a).collect();
         assert_eq!(
-            items,
+            actions,
             vec![
-                (ContextMenuAction::NewFromGroup, "New Session"),
-                (ContextMenuAction::Rename, "Rename Group"),
-                (ContextMenuAction::Delete, "Delete Group"),
+                A::NewFromSelection,
+                A::Rename,
+                A::ToggleArchive,
+                A::ToggleSnooze,
+                A::AddProject,
+                A::Delete,
+                A::Fork,
             ]
         );
     }
 
     #[test]
-    fn n_hotkey_in_group_menu_submits_new_from_group() {
-        let mut menu = ContextMenuDialog::for_group((0, 0));
-        // Pre-select Delete to prove the hotkey wins over the cursor.
+    fn switch_view_row_appears_only_for_a_switchable_row() {
+        let rows = |switch_view| {
+            labels(&ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                switch_view,
+            ))
+        };
+        assert!(!rows(None).iter().any(|l| l.starts_with("Switch to")));
+        assert!(rows(Some(false)).contains(&"Switch to structured"));
+        assert!(rows(Some(true)).contains(&"Switch to terminal"));
+    }
+
+    #[test]
+    fn arrows_walk_the_items_and_wrap() {
+        // Down n times from the default lands on the nth item; 7 wraps back.
+        for (downs, want) in [
+            (0, A::NewFromSelection),
+            (1, A::Rename),
+            (3, A::ToggleSnooze),
+            (5, A::Delete),
+            (7, A::NewFromSelection),
+        ] {
+            let mut menu = session();
+            for _ in 0..downs {
+                assert!(matches!(
+                    menu.handle_key(key(KeyCode::Down)),
+                    DialogResult::Continue
+                ));
+            }
+            assert!(
+                matches!(menu.handle_key(key(KeyCode::Enter)), DialogResult::Submit(a) if a == want)
+            );
+        }
+
+        // Up from the first item wraps to the last.
+        let mut menu = session();
         menu.handle_key(key(KeyCode::Up));
-        let result = menu.handle_key(key(KeyCode::Char('n')));
         assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::NewFromGroup)
+            menu.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submit(A::Fork)
+        ));
+
+        assert!(matches!(
+            session().handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
         ));
     }
 
     #[test]
-    fn n_hotkey_in_empty_sidebar_menu_submits_new_session() {
-        // The empty-sidebar menu carries the blank NewSession entry, so `n`
-        // must resolve there and never to the group-scoped NewFromGroup.
+    fn hotkeys_beat_the_cursor_and_go_inert_without_their_row() {
+        // Each hotkey fires its row from a menu whose cursor sits elsewhere.
+        for (ch, want) in [
+            ('n', A::NewFromSelection),
+            ('r', A::Rename),
+            ('z', A::ToggleArchive),
+            ('h', A::ToggleSnooze),
+            ('d', A::Delete),
+        ] {
+            let mut menu = session();
+            menu.handle_key(key(KeyCode::Up)); // park on the last item
+            assert!(
+                matches!(menu.handle_key(key(KeyCode::Char(ch))), DialogResult::Submit(a) if a == want)
+            );
+        }
+
+        // `n` on the empty-sidebar menu must resolve to its blank NewSession
+        // entry, never to the row-scoped NewFromSelection.
         let mut menu = ContextMenuDialog::for_empty_sidebar((0, 0));
-        let result = menu.handle_key(key(KeyCode::Char('n')));
         assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::NewSession)
+            menu.handle_key(key(KeyCode::Char('n'))),
+            DialogResult::Submit(A::NewSession)
         ));
+
+        let mut menu = ContextMenuDialog::for_project_group((0, 0), false);
+        assert!(matches!(
+            menu.handle_key(key(KeyCode::Char('p'))),
+            DialogResult::Submit(A::TogglePin)
+        ));
+
+        // A hotkey whose row the menu does not carry is inert, as is an
+        // unbound key. `u` needs the unread row, `h` the snooze row, and the
+        // session menu has no pin row at all.
+        let mut unread_on =
+            ContextMenuDialog::for_session((0, 0), false, None, Some(false), true, None);
+        assert!(matches!(
+            unread_on.handle_key(key(KeyCode::Char('u'))),
+            DialogResult::Submit(A::ToggleUnread)
+        ));
+        for ch in ['u', 'h'] {
+            let mut bare = ContextMenuDialog::for_session((0, 0), false, None, None, true, None);
+            assert!(matches!(
+                bare.handle_key(key(KeyCode::Char(ch))),
+                DialogResult::Continue
+            ));
+        }
+        for ch in ['p', 'x'] {
+            assert!(matches!(
+                session().handle_key(key(KeyCode::Char(ch))),
+                DialogResult::Continue
+            ));
+        }
     }
 
     #[test]
-    fn archived_session_menu_labels_unarchive() {
-        let menu = ContextMenuDialog::for_session((0, 0), true, Some(false));
-        let labels: Vec<&str> = menu.items_for_test().iter().map(|(_, l)| *l).collect();
-        assert_eq!(labels, vec!["Rename", "Unarchive", "Snooze", "Delete"]);
-    }
+    fn clicks_route_to_the_row_under_the_pointer() {
+        // Items start one row inside the border, so y+1 is the first item.
+        for (row, want) in [
+            (11, A::NewFromSelection),
+            (12, A::Rename),
+            (13, A::ToggleArchive),
+            (14, A::ToggleSnooze),
+        ] {
+            let mut menu = rendered_session(7);
+            assert!(
+                matches!(menu.handle_click(12, row), Some(DialogResult::Submit(a)) if a == want)
+            );
+        }
 
-    #[test]
-    fn snoozed_session_menu_labels_unsnooze() {
-        let menu = ContextMenuDialog::for_session((0, 0), false, Some(true));
-        let labels: Vec<&str> = menu.items_for_test().iter().map(|(_, l)| *l).collect();
-        assert_eq!(labels, vec!["Rename", "Archive", "Unsnooze", "Delete"]);
-    }
+        // Every border stays inside the menu without dispatching a row. The
+        // vertical ones share a row with an item, so column alone decides.
+        let mut menu = rendered_session(4);
+        for (col, row) in [(12, 10), (10, 11), (23, 11)] {
+            assert!(matches!(
+                menu.handle_click(col, row),
+                Some(DialogResult::Continue)
+            ));
+        }
+        assert!(menu.handle_click(40, 40).is_none());
 
-    #[test]
-    fn active_session_menu_lists_all_four_actions() {
-        let menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let items: Vec<ContextMenuAction> = menu.items_for_test().iter().map(|(a, _)| *a).collect();
-        assert_eq!(
-            items,
-            vec![
-                ContextMenuAction::Rename,
-                ContextMenuAction::ToggleArchive,
-                ContextMenuAction::ToggleSnooze,
-                ContextMenuAction::Delete,
-            ]
+        // Before a render captures `last_area`, every point is outside, so a
+        // stray click cannot be mistaken for one inside the menu.
+        assert!(
+            ContextMenuDialog::for_session((10, 10), false, Some(false), None, true, None)
+                .click_is_outside(10, 10)
         );
     }
 
     #[test]
-    fn h_hotkey_submits_toggle_snooze() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Char('h')));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::ToggleSnooze)
-        ));
-    }
+    fn hover_tracks_the_pointer_and_clears_off_every_item() {
+        let mut menu = rendered_session(7);
+        assert_eq!(menu.selected_action(), A::NewFromSelection);
+        assert!(menu.handle_hover(12, 12));
+        assert_eq!(menu.selected_action(), A::Rename);
+        assert!(!menu.handle_hover(12, 12), "same row is no redraw");
 
-    #[test]
-    fn snooze_none_hides_the_row_and_makes_h_inert() {
-        // Outside Attention sort the caller passes `None`, so the menu drops to
-        // the three always-available actions and `h` must not fire (it has no
-        // Snooze item to resolve to), matching the Attention-gated keybinding.
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, None);
-        let labels: Vec<&str> = menu.items_for_test().iter().map(|(_, l)| *l).collect();
-        assert_eq!(labels, vec!["Rename", "Archive", "Delete"]);
+        // Sliding onto the border, or off the menu, unlights the row rather
+        // than leaving the last item lit.
+        for (col, row) in [(12u16, 10u16), (40, 40)] {
+            let mut menu = rendered_session(7);
+            menu.handle_hover(12, 12);
+            assert_eq!(menu.highlight_for_test(), Some(1));
+            assert!(menu.handle_hover(col, row));
+            assert_eq!(menu.highlight_for_test(), None);
+        }
+
+        // With nothing highlighted Enter has no item to submit, and the
+        // arrows restart from either end.
+        let mut menu = rendered_session(7);
+        menu.handle_hover(40, 40);
+        assert!(!menu.handle_hover(41, 41), "still off every item");
         assert!(matches!(
-            menu.handle_key(key(KeyCode::Char('h'))),
+            menu.handle_key(key(KeyCode::Enter)),
             DialogResult::Continue
         ));
-    }
-
-    #[test]
-    fn z_hotkey_submits_toggle_archive() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Char('z')));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::ToggleArchive)
-        ));
-    }
-
-    #[test]
-    fn enter_on_default_submits_rename() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Rename)
-        ));
-    }
-
-    #[test]
-    fn esc_cancels() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Esc));
-        assert!(matches!(result, DialogResult::Cancel));
-    }
-
-    #[test]
-    fn up_wraps_from_first_to_last() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        menu.handle_key(key(KeyCode::Up));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Delete)
-        ));
-    }
-
-    #[test]
-    fn down_wraps_from_last_to_first() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        // 4 items: Down x4 walks Rename -> Archive -> Snooze -> Delete -> back
-        // to Rename.
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        menu.handle_key(key(KeyCode::Down));
-        let result = menu.handle_key(key(KeyCode::Enter));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Rename)
-        ));
-    }
-
-    #[test]
-    fn r_hotkey_submits_rename() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        // Pre-select Delete to prove the hotkey wins over the cursor.
-        menu.handle_key(key(KeyCode::Down));
-        let result = menu.handle_key(key(KeyCode::Char('r')));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Rename)
-        ));
-    }
-
-    #[test]
-    fn d_hotkey_submits_delete() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::Delete)
-        ));
-    }
-
-    #[test]
-    fn project_group_menu_keeps_new_session_and_flips_pin_label() {
-        let unpinned = ContextMenuDialog::for_project_group((0, 0), false);
-        let labels: Vec<&str> = unpinned.items_for_test().iter().map(|(_, l)| *l).collect();
-        assert_eq!(labels, vec!["New Session", "Pin project"]);
-
-        let pinned = ContextMenuDialog::for_project_group((0, 0), true);
-        let labels: Vec<&str> = pinned.items_for_test().iter().map(|(_, l)| *l).collect();
-        assert_eq!(labels, vec!["New Session", "Unpin project"]);
-    }
-
-    #[test]
-    fn p_hotkey_submits_toggle_pin() {
-        let mut menu = ContextMenuDialog::for_project_group((0, 0), false);
-        let result = menu.handle_key(key(KeyCode::Char('p')));
-        assert!(matches!(
-            result,
-            DialogResult::Submit(ContextMenuAction::TogglePin)
-        ));
-    }
-
-    #[test]
-    fn p_hotkey_inert_on_session_menu() {
-        // The session menu has no pin entry, so `p` must not fire it.
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Char('p')));
-        assert!(matches!(result, DialogResult::Continue));
-    }
-
-    #[test]
-    fn unknown_key_is_continue() {
-        let mut menu = ContextMenuDialog::for_session((0, 0), false, Some(false));
-        let result = menu.handle_key(key(KeyCode::Char('x')));
-        assert!(matches!(result, DialogResult::Continue));
-    }
-
-    #[test]
-    fn click_is_outside_before_render_is_true() {
-        let menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        // Before a render captures `last_area`, every point should count
-        // as "outside" so a stray click can't be mis-classified as "inside
-        // the menu" and accidentally kept open.
-        assert!(menu.click_is_outside(10, 10));
-    }
-
-    /// Stub last_area as if render had run, so click routing can be
-    /// tested without spinning up a full Frame.
-    fn stub_render(menu: &mut ContextMenuDialog, x: u16, y: u16, w: u16, h: u16) {
-        menu.last_area = Rect::new(x, y, w, h);
-    }
-
-    #[test]
-    fn click_on_first_row_submits_rename() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 4);
-        // Item rows live inside the bordered block, so row y+1 is the
-        // first item and y+2 is the second.
-        let result = menu.handle_click(12, 11);
-        assert!(matches!(
-            result,
-            Some(DialogResult::Submit(ContextMenuAction::Rename))
-        ));
-    }
-
-    #[test]
-    fn click_on_second_row_submits_toggle_archive() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 5);
-        let result = menu.handle_click(12, 12);
-        assert!(matches!(
-            result,
-            Some(DialogResult::Submit(ContextMenuAction::ToggleArchive))
-        ));
-    }
-
-    #[test]
-    fn click_on_third_row_submits_toggle_snooze() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 6);
-        let result = menu.handle_click(12, 13);
-        assert!(matches!(
-            result,
-            Some(DialogResult::Submit(ContextMenuAction::ToggleSnooze))
-        ));
-    }
-
-    #[test]
-    fn click_on_fourth_row_submits_delete() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 6);
-        let result = menu.handle_click(12, 14);
-        assert!(matches!(
-            result,
-            Some(DialogResult::Submit(ContextMenuAction::Delete))
-        ));
-    }
-
-    #[test]
-    fn click_on_border_keeps_menu_open() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 4);
-        // Top border row is y itself.
-        let result = menu.handle_click(12, 10);
-        assert!(matches!(result, Some(DialogResult::Continue)));
-    }
-
-    #[test]
-    fn click_on_vertical_border_at_item_row_does_not_dispatch() {
-        // Regression: the left and right border columns sit on the
-        // same row as items, so `row` alone can't distinguish "click
-        // on item text" from "click on the border next to the item."
-        // The router must reject both vertical borders or a click on
-        // the right edge of the menu, at an item's y, would fire
-        // Rename / Delete the same as clicking the label.
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 4);
-        // (10, 11) = left vertical border, first item's row.
-        assert!(matches!(
-            menu.handle_click(10, 11),
-            Some(DialogResult::Continue)
-        ));
-        // (23, 11) = right vertical border, first item's row
-        // (area.right() - 1 with width 14 starting at x=10).
-        assert!(matches!(
-            menu.handle_click(23, 11),
-            Some(DialogResult::Continue)
-        ));
-    }
-
-    #[test]
-    fn click_outside_returns_none() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 4);
-        let result = menu.handle_click(40, 40);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn hover_moves_highlight() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 5);
-        assert_eq!(menu.selected_action(), ContextMenuAction::Rename);
-        let changed = menu.handle_hover(12, 12);
-        assert!(changed, "hover onto second row should change highlight");
-        assert_eq!(menu.selected_action(), ContextMenuAction::ToggleArchive);
-    }
-
-    #[test]
-    fn hover_on_same_row_returns_false() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 4);
-        // First hover lands on row 1 (Rename, already selected).
-        assert!(!menu.handle_hover(12, 11));
-        // Same row again -> still no change.
-        assert!(!menu.handle_hover(12, 11));
-    }
-
-    #[test]
-    fn hover_off_menu_leaves_selection_alone() {
-        let mut menu = ContextMenuDialog::for_session((10, 10), false, Some(false));
-        stub_render(&mut menu, 10, 10, 14, 6);
-        menu.handle_hover(12, 14); // Delete (fourth/last row)
-        assert_eq!(menu.selected_action(), ContextMenuAction::Delete);
-        assert!(!menu.handle_hover(40, 40));
-        assert_eq!(
-            menu.selected_action(),
-            ContextMenuAction::Delete,
-            "hover outside menu must not snap the highlight back"
-        );
+        for (code, want) in [(KeyCode::Down, A::NewFromSelection), (KeyCode::Up, A::Fork)] {
+            let mut menu = rendered_session(7);
+            menu.handle_hover(40, 40);
+            menu.handle_key(key(code));
+            assert_eq!(menu.selected_action(), want);
+        }
     }
 }

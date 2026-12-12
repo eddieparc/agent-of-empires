@@ -11,17 +11,18 @@ use std::sync::Arc;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 
+use super::api_error;
 use super::AppState;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct TelemetryStatus {
     /// `config.telemetry.enabled`.
-    enabled: bool,
-    /// Whether the user has answered the opt-in prompt (drives whether the
-    /// web consent modal should show).
-    responded: bool,
+    pub enabled: bool,
+    /// Whether the user has answered the opt-in prompt, which drives the web
+    /// consent modal.
+    pub responded: bool,
     /// `DO_NOT_TRACK` is set; the toggle is forced off and nothing is sent.
-    do_not_track: bool,
+    pub do_not_track: bool,
 }
 
 fn current_status() -> TelemetryStatus {
@@ -30,6 +31,22 @@ fn current_status() -> TelemetryStatus {
         enabled: config.telemetry.enabled,
         responded: config.app_state.has_responded_to_telemetry,
         do_not_track: crate::telemetry::do_not_track(),
+    }
+}
+
+/// Status plus the install id, returned only to the clients that change consent
+/// (the CLI prints it); the dashboard-facing status never carries the id.
+#[derive(Serialize, Deserialize)]
+pub struct TelemetryMutation {
+    #[serde(flatten)]
+    pub status: TelemetryStatus,
+    pub install_id: Option<String>,
+}
+
+fn current_mutation() -> TelemetryMutation {
+    TelemetryMutation {
+        status: current_status(),
+        install_id: crate::telemetry::install_id(),
     }
 }
 
@@ -47,39 +64,65 @@ pub async fn set_telemetry_consent(
     body: Result<Json<ConsentRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
 
-    let mut config = crate::session::Config::load_or_warn();
-    config.telemetry.enabled = req.enabled;
-    config.app_state.has_responded_to_telemetry = true;
-    if let Err(e) = crate::session::save_config(&config) {
+    let enabled = req.enabled;
+    let saved =
+        tokio::task::spawn_blocking(move || crate::telemetry::consent::set_consent(enabled))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+    if let Err(e) = saved {
         tracing::error!(target: "http.api.telemetry", "failed to save telemetry consent: {e}");
-        return (
+        return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "save_failed", "message": "Failed to save telemetry setting"})),
-        )
-            .into_response();
+            "save_failed",
+            "Failed to save telemetry setting",
+        );
     }
-    // Reconcile the install id (no-op under DO_NOT_TRACK). The daemon, not the
-    // browser, owns the id.
-    crate::telemetry::apply_opt_in_change(req.enabled);
-    (StatusCode::OK, Json(current_status())).into_response()
+    if let Err(e) = crate::session::update_app_state(|state| {
+        state.has_responded_to_telemetry = true;
+    }) {
+        tracing::error!(target: "http.api.telemetry", "failed to save telemetry consent: {e}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "save_failed",
+            "Failed to save telemetry setting",
+        );
+    }
+    tracing::info!(target: "http.api.telemetry", enabled = req.enabled, "telemetry consent changed");
+    (StatusCode::OK, Json(current_mutation())).into_response()
+}
+
+/// Replace the install id with a fresh one. A no-op while opted out or under
+/// `DO_NOT_TRACK`, where no id exists; the response says which.
+pub async fn reset_telemetry_id(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let reset = tokio::task::spawn_blocking(crate::telemetry::consent::reset_install_id)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+    if let Err(error) = reset {
+        tracing::warn!(target: "http.api.telemetry", "install id reset failed: {error}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reset_failed",
+            "Could not rotate the install id",
+        );
+    }
+    (StatusCode::OK, Json(current_mutation())).into_response()
 }
 
 #[derive(Deserialize)]
 pub struct SeenRequest {
-    /// `"web"` or `"structured_view"`.
+    /// A `USAGE_SIGNALS` name, such as `"tui"` or `"web"`.
     surface: String,
     /// Optional coarse client form-factor (`"desktop"` / `"desktop_pwa"` /
     /// `"mobile"` / `"mobile_pwa"`). Absent on older clients; any value outside
@@ -97,48 +140,40 @@ pub async fn post_telemetry_seen(
     body: Result<Json<SeenRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    // Validate an optional form-factor up front so a non-allowlisted value (a
-    // user-agent string, a screen size, a typo) is rejected before any counter
-    // moves, the way an unknown surface is. Absent on older clients.
+    // Validate an optional form-factor up front, so a non-allowlisted value is
+    // rejected before any counter moves, the way an unknown surface is.
     let form_factor = match req.form_factor.as_deref() {
         Some(value) => match crate::telemetry::form_factor::parse(value) {
             Some(ff) => Some(ff),
             None => {
-                return (
+                return api_error(
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "bad_form_factor", "message": format!("unknown form_factor '{value}'")})),
-                )
-                    .into_response();
+                    "bad_form_factor",
+                    format!("unknown form_factor '{value}'"),
+                );
             }
         },
         None => None,
     };
 
-    // Validate + count the surface against the allowlisted registry; an off-list
-    // name is rejected and never creates a counter, so it can never reach a
-    // snapshot. This is the open count for the surface.
+    // Validate and count the surface against the allowlisted registry; an
+    // off-list name never creates a counter, so it can never reach a snapshot.
     if !state.telemetry_usage_seen.record(&req.surface) {
-        return (
+        return api_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "bad_surface", "message": format!("unknown surface '{}'", req.surface)})),
-        )
-            .into_response();
+            "bad_surface",
+            format!("unknown surface '{}'", req.surface),
+        );
     }
 
-    // Layer the per-form-factor class onto the browser surfaces. The registry
-    // already counted the open; this records which client class it came from.
+    // Layer the per-form-factor class onto the browser surfaces: the registry
+    // already counted the open, this records which client class it came from.
     if let Some(ff) = form_factor {
         match req.surface.as_str() {
             "web" => state.telemetry_web_clients.increment(ff),
@@ -156,25 +191,19 @@ pub struct StructuredInteractionRequest {
     kind: String,
 }
 
-/// Report an acp interaction that only the browser can observe, so the
-/// daemon can fold it into its next opt-in snapshot. The four other
+/// Report a browser acp interaction so the daemon can fold it into its next
+/// opt-in snapshot. The four other
 /// interaction signals (approvals, agent switch, substrate toggle, plan mode)
 /// are tallied daemon-side in their REST handlers and never come through here;
-/// queued prompts are the exception because the prompt queue lives entirely in
-/// the web structured view's client state. Returns 204 on success; the client need not
-/// branch on consent state (the daemon only sends counts when opted in).
+/// queued prompts are reported here. Returns 204 on success; the client need
+/// not branch on consent state because the daemon only sends counts when opted
+/// in.
 pub async fn post_telemetry_structured_interaction(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StructuredInteractionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "read_only", "message": "Server is in read-only mode"}),
-            ),
-        )
-            .into_response();
+        return super::read_only_response();
     }
     let Json(req) = match body {
         Ok(b) => b,
@@ -182,18 +211,42 @@ pub async fn post_telemetry_structured_interaction(
     };
     match req.kind.as_str() {
         "prompt_queued" => {
-            state
-                .telemetry_structured
-                .prompts_queued
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::telemetry::consent::bump(&state.telemetry_structured.prompts_queued);
         }
         other => {
-            return (
+            return api_error(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "bad_kind", "message": format!("unknown interaction kind '{other}'")})),
-            )
-                .into_response();
+                "bad_kind",
+                format!("unknown interaction kind '{other}'"),
+            );
         }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+pub struct FeatureUseRequest {
+    feature: String,
+}
+
+/// Count one use of an accessory dashboard feature from the `feature_use` registry.
+pub async fn post_telemetry_feature_use(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<FeatureUseRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    if !crate::telemetry::feature_use::record_name(&req.feature) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_feature",
+            format!("unknown feature '{}'", req.feature),
+        );
     }
     StatusCode::NO_CONTENT.into_response()
 }

@@ -1,71 +1,68 @@
 //! Session operations for HomeView (create, delete, rename)
 
-use crate::session::builder::{self, InstanceParams};
-use crate::session::{list_profiles, GroupTree, Item, Status, Storage};
-use crate::tui::deletion_poller::DeletionRequest;
-use crate::tui::dialogs::{DeleteOptions, GroupDeleteOptions, NewSessionData};
+use crate::session::{Instance, Item, LifecycleOperation, StartBlocked, Status};
+use crate::tui::dialogs::{DeleteOptions, GroupDeleteAction, GroupDeleteOptions, InfoDialog};
 
-use super::HomeView;
+use super::{HomeView, PendingArchiveCursor};
 
-/// Compact human readable label for the snooze status line (`"30 min"`,
-/// `"1 hr"`, `"24 hr"`, `"2 hr 30 min"`). The picker only ever submits
-/// 30 / 60 / 1440, but formatting is kept general so arbitrary values
-/// from other callers read cleanly too.
-fn humanize_minutes(m: u32) -> String {
-    let hours = m / 60;
-    let mins = m % 60;
-    match (hours, mins) {
-        (0, _) => format!("{} min", mins),
-        (_, 0) => format!("{} hr", hours),
-        _ => format!("{} hr {} min", hours, mins),
-    }
-}
-
-/// Why a tied-worktree rename must refuse to move the worktree directory.
-///
-/// `git worktree move` does a `rename(2)` on the worktree dir, which the
-/// kernel refuses while anything holds it. Two distinct holders matter and
-/// they need different wording: an active agent (the session's `status`),
-/// and a sandbox session's container, which bind-mounts the worktree dir and
-/// stays alive on `sleep infinity` even while the agent is Idle. Both are
-/// cleared by stopping the session.
-#[derive(Debug, PartialEq, Eq)]
-enum WorktreeRenameBlock {
-    /// The session's agent is busy (running, starting, etc.).
-    ActiveAgent,
-    /// A sandbox container is running and mounting the worktree dir.
-    SandboxContainer,
-}
-
-/// Decide whether a tied-worktree rename must be blocked, and why. Status
-/// takes precedence so a busy agent reports as `ActiveAgent` rather than
-/// reaching for the container reason. Returns `None` when the move is safe.
-fn worktree_rename_block(
-    status: Status,
-    is_sandboxed: bool,
-    container_running: bool,
-) -> Option<WorktreeRenameBlock> {
-    if status.blocks_worktree_edit() {
-        Some(WorktreeRenameBlock::ActiveAgent)
-    } else if is_sandboxed && container_running {
-        Some(WorktreeRenameBlock::SandboxContainer)
-    } else {
-        None
+/// Membership predicate for a manual group: matches instances whose
+/// `group_path` equals `group_path` or nests beneath it, optionally scoped to
+/// a single owning profile (`None` matches every profile). `prefix` must be
+/// `"{group_path}/"`; it is taken as an argument rather than computed here
+/// because `group_has_managed_worktrees` / `group_has_containers` already
+/// receive it precomputed from their call sites.
+fn group_membership<'a>(
+    group_path: &'a str,
+    prefix: &'a str,
+    profile: Option<&'a str>,
+) -> impl Fn(&Instance) -> bool + 'a {
+    move |i: &Instance| {
+        (i.group_path == group_path || i.group_path.starts_with(prefix))
+            && profile.is_none_or(|p| i.source_profile == p)
     }
 }
 
 impl HomeView {
+    /// Why this process may not write `projects.json`, or `None` when it may: only while a
+    /// writable Daemon is attached, since it republishes the registry in every snapshot.
+    pub(super) fn project_write_block(&self) -> Option<&'static str> {
+        if self.session_feed.cityhall_mode() {
+            return Some("The attached runtime serves a City Hall client, whose policy does not allow this process to write the project registry locally");
+        }
+        if self.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon
+            || !self.session_feed.mutations_available()
+        {
+            return Some("The runtime is read-only or unreachable, so this process may not write the project registry locally");
+        }
+        None
+    }
+
+    fn refuse_project_write(&mut self, reason: &'static str) {
+        tracing::info!(target: "tui.home", reason, "Refused a local project registry write");
+        self.info_dialog = Some(InfoDialog::new("Read-only", reason));
+    }
+
     /// Pin or unpin the project header under the cursor (project view only).
     ///
-    /// Pinning registers the repo in the global project registry (the same
-    /// store the WebUI writes), so the project keeps its header in project
-    /// view even after its last session is deleted. Unpinning removes the
-    /// registry entry; a project with no remaining sessions then disappears.
+    /// Pinning keeps the repo's header in project view even after its last
+    /// session is gone: it registers the repo if needed (the same global
+    /// registry the WebUI writes) and sets its `pinned` flag. Unpinning clears
+    /// the flag but KEEPS the registry entry, so the project stays a saved
+    /// project (still in the Projects view and the new-session wizard); its
+    /// header just drops once it has no sessions. Only an explicit remove (the
+    /// projects dialog) deletes the entry. See #2208.
     ///
-    /// The registry is the shared persistence layer: this goes through the
-    /// same `projects::add` / `projects::remove` the web API and the projects
-    /// dialog use, so canonicalization and conflict rules stay in one place.
+    /// The registry is the shared persistence layer, so this goes through the
+    /// same `projects::add` / `projects::set_pinned` the web API and the
+    /// projects dialog use; canonicalization and conflict rules stay in one
+    /// place.
     pub(super) fn toggle_project_pin_at_cursor(&mut self) {
+        if let Some(reason) = self.project_write_block() {
+            // Before the header is even read: every branch below writes the
+            // registry, and none of it can be unwound once started.
+            self.refuse_project_write(reason);
+            return;
+        }
         use crate::session::{projects, Project, ProjectScope};
         use crate::tui::dialogs::InfoDialog;
 
@@ -73,17 +70,13 @@ impl HomeView {
             return;
         };
         let profile = self.config_profile();
-        // The header's own repo path (canonical), or None for an empty pinned
-        // header. Keying on the path keeps two repos that share a basename
-        // independent, so the toggle acts on the repo the user is looking at.
+        // The header's own canonical repo path, or None for an empty pinned header.
+        // Keying on it keeps two repos that share a basename independent.
         let header_path = self.project_header_repo_path(&label);
 
         if self.is_project_label_pinned(&label) {
-            // Unpin. Prefer the registry entry whose canonical path matches the
-            // header's own repo. An empty header has no session path, so fall
-            // back to the basename match (it exists only because a registered
-            // project carries that basename; two such empties share one header
-            // and clear one per press).
+            // Unpin the entry whose canonical path matches the header's repo. An empty
+            // header has no session path, so fall back to the basename match.
             let existing = match &header_path {
                 Some(path) => self
                     .registered_projects
@@ -98,167 +91,144 @@ impl HomeView {
             let Some(existing) = existing else {
                 return;
             };
-            // Unpin means "this repo is no longer pinned anywhere", so clear
-            // every registry entry for its canonical path rather than just the
-            // one `load_merged` happened to surface. A path can sit in more than
-            // one scope at once (`--allow-override` lets a profile entry shadow
-            // a global one); removing only the visible entry would re-surface
-            // the shadowed one and leave the header pinned after a "success"
-            // dialog. `registered_projects` also drops which profile each entry
-            // came from in all-profiles mode, and `config_profile()` is only
-            // the default, so sweep the global file plus every loaded profile.
             let target = existing.path.clone();
-            let mut profiles: Vec<String> = self.storages.keys().cloned().collect();
-            if !profiles.contains(&profile) {
-                profiles.push(profile.clone());
-            }
-            // Global lives in one shared file, so the profile arg is irrelevant.
-            let mut removals = vec![projects::remove(&profile, ProjectScope::Global, &target)];
-            for p in &profiles {
-                removals.push(projects::remove(p, ProjectScope::Profile, &target));
-            }
-            let mut removed_any = false;
-            let mut hard_err: Option<projects::RegistryError> = None;
-            for res in removals {
-                match res {
-                    Ok(_) => removed_any = true,
-                    Err(projects::RegistryError::NotFound(_)) => {}
-                    Err(e) => hard_err = Some(e),
-                }
-            }
-            // Surface a real I/O/parse failure even if some entry was removed;
-            // a partial unpin the user can't see is worse than a visible error.
-            let result: Result<(), projects::RegistryError> = match (hard_err, removed_any) {
-                (Some(e), _) => Err(e),
-                (None, true) => Ok(()),
-                (None, false) => Err(projects::RegistryError::NotFound(format!(
-                    "No pinned project '{}' found in any loaded scope",
-                    label
-                ))),
-            };
-            match result {
-                Ok(_) => {
-                    self.info_dialog = Some(InfoDialog::new(
-                        "Project Unpinned",
-                        &format!(
-                            "'{}' is no longer pinned. It will drop from project view once it has no sessions.",
-                            label
-                        ),
-                    ));
-                }
-                Err(e) => {
-                    self.info_dialog = Some(InfoDialog::new(
-                        "Unpin Failed",
-                        &format!("Could not unpin: {}", e),
-                    ));
-                }
+            // On success stay quiet: the header's pin icon flips, which is
+            // feedback enough. Only surface a dialog when the toggle fails.
+            if let Err(e) = self.set_project_pinned_all_scopes(&target, &profile, false) {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Unpin Failed",
+                    &format!("Could not unpin: {}", e),
+                ));
             }
         } else {
-            // Pin the repo backing this header. An unpinned header always has at
-            // least one live session (an empty header is pinned by
-            // construction), so its repo path is known.
+            // Pin the repo backing this header; an unpinned header always has a live
+            // session, so its path is known. Flip an already-saved entry, else register.
             let Some(repo_path) = header_path else {
                 return;
             };
-            let project = Project::new(label.clone(), repo_path, ProjectScope::Global);
-            match projects::add(&profile, ProjectScope::Global, project, false) {
-                Ok(_) => {
-                    self.info_dialog = Some(InfoDialog::new(
-                        "Project Pinned",
-                        &format!(
-                            "'{}' is pinned. It will stay in project view even with no sessions.",
-                            label
-                        ),
-                    ));
-                }
-                Err(e) => {
-                    self.info_dialog = Some(InfoDialog::new(
-                        "Pin Failed",
-                        &format!("Could not pin: {}", e),
-                    ));
-                }
+            let already_registered = self
+                .registered_projects
+                .iter()
+                .any(|p| projects::canonical_key(&p.path) == repo_path);
+            let result = if already_registered {
+                self.set_project_pinned_all_scopes(&repo_path, &profile, true)
+            } else {
+                projects::add(
+                    &profile,
+                    ProjectScope::Global,
+                    Project::new(label.clone(), repo_path, ProjectScope::Global).with_pinned(true),
+                    false,
+                )
+                .map(|_| ())
+            };
+            // On success stay quiet: the header's pin icon appears, which is
+            // feedback enough. Only surface a dialog when the toggle fails.
+            if let Err(e) = result {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Pin Failed",
+                    &format!("Could not pin: {}", e),
+                ));
             }
         }
 
         self.refresh_registered_projects();
-        self.flat_items = self.build_flat_items();
+        self.rebuild_flat_items();
         self.update_selected();
     }
 
-    pub(super) fn create_session(&mut self, data: NewSessionData) -> anyhow::Result<String> {
-        let target_profile = data.profile.clone();
-
-        // In unified mode, all instances are loaded, so use them for title dedup.
-        // For the target profile, filter to that profile's instances.
-        let existing_titles: Vec<&str> = self
-            .instances()
-            .iter()
-            .filter(|i| i.source_profile == target_profile)
-            .map(|i| i.title.as_str())
-            .collect();
-        let existing_branches: Vec<&str> = self
-            .instances()
-            .iter()
-            .filter(|i| i.source_profile == target_profile)
-            .filter_map(|i| i.worktree_info.as_ref().map(|w| w.branch.as_str()))
-            .collect();
-
-        let params = InstanceParams {
-            title: data.title,
-            path: data.path,
-            group: data.group,
-            tool: data.tool,
-            worktree_enabled: data.worktree_enabled,
-            worktree_branch: data.worktree_branch,
-            create_new_branch: data.create_new_branch,
-            base_branch: data.base_branch,
-            sandbox: data.sandbox,
-            sandbox_image: data.sandbox_image,
-            yolo_mode: data.yolo_mode,
-            extra_env: data.extra_env,
-            extra_args: data.extra_args,
-            command_override: data.command_override,
-            extra_repo_paths: data.extra_repo_paths,
-            scratch: data.scratch,
-        };
-
-        let build_result = builder::build_instance(
-            params,
-            &existing_titles,
-            &existing_branches,
-            &target_profile,
-        )?;
-        let mut instance = build_result.instance;
-        instance.source_profile = target_profile.clone();
-        let session_id = instance.id.clone();
-
-        // Ensure target profile storage exists
-        if !self.storages.contains_key(&target_profile) {
-            self.storages.insert(
-                target_profile.clone(),
-                Storage::new(&target_profile, self.file_watch.clone())?,
+    /// Set the `pinned` flag on every registry entry for `target_path`'s
+    /// canonical path, across the global file and every loaded profile (plus
+    /// the default profile). A path can be registered in more than one scope at
+    /// once (`--allow-override` lets a profile entry shadow a global one), and
+    /// `registered_projects` drops which profile each entry came from in
+    /// all-profiles mode, so a single visible entry is not enough. `NotFound`
+    /// per scope is ignored; a real I/O/parse failure is surfaced even if
+    /// another scope updated, since a partial toggle the user can't see is
+    /// worse than a visible error; no match anywhere is `NotFound`. See #2208.
+    fn set_project_pinned_all_scopes(
+        &self,
+        target_path: &str,
+        profile: &str,
+        pinned: bool,
+    ) -> Result<(), crate::session::projects::RegistryError> {
+        use crate::session::{projects, ProjectScope};
+        let mut profiles: Vec<String> = self.storages.keys().cloned().collect();
+        if !profiles.iter().any(|p| p == profile) {
+            profiles.push(profile.to_string());
+        }
+        // Global lives in one shared file, so the profile arg is irrelevant.
+        let mut updates = vec![projects::update(
+            profile,
+            ProjectScope::Global,
+            target_path,
+            projects::ProjectPatch {
+                pinned: Some(pinned),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())];
+        for p in &profiles {
+            updates.push(
+                projects::update(
+                    p,
+                    ProjectScope::Profile,
+                    target_path,
+                    projects::ProjectPatch {
+                        pinned: Some(pinned),
+                        ..Default::default()
+                    },
+                )
+                .map(|_| ()),
             );
         }
-
-        self.add_instance(instance.clone());
-        self.rebuild_group_trees();
-        if !instance.group_path.is_empty() {
-            if let Some(tree) = self.group_trees.get_mut(&target_profile) {
-                tree.create_group(&instance.group_path);
+        let mut updated_any = false;
+        let mut hard_err: Option<projects::RegistryError> = None;
+        for res in updates {
+            match res {
+                Ok(_) => updated_any = true,
+                Err(projects::RegistryError::NotFound(_)) => {}
+                Err(e) => hard_err = Some(e),
             }
         }
-        self.save()?;
+        match (hard_err, updated_any) {
+            (Some(e), _) => Err(e),
+            (None, true) => Ok(()),
+            (None, false) => Err(projects::RegistryError::NotFound(format!(
+                "No project for path '{}' found in any loaded scope",
+                target_path
+            ))),
+        }
+    }
 
-        self.reload()?;
-        // Same rationale as the async branch in apply_creation_results:
-        // reload()'s restore-previous-selection fallback lands the cursor
-        // on whichever flat_items index is closest to the previously-
-        // selected row, which in project-grouped layouts is often the
-        // new session's group folder. Pin selection here so the caller
-        // (Action::AttachAfterCreate) sees the new session as the
-        // visible row and the user's not staring at the wrong preview.
-        self.select_and_reveal_session(&session_id);
-        Ok(session_id)
+    /// A trashed/archived row's agent was stopped deliberately, so refuse a start
+    /// visibly and point at the restore key instead of swallowing the press.
+    pub(in crate::tui) fn refuse_start_if_shelved(&mut self, id: &str) -> bool {
+        let shelved = self.get_instance(id).and_then(|inst| {
+            // A row mid-purge gets no restore hint: it would race the in-flight delete.
+            if inst.status == Status::Deleting {
+                return None;
+            }
+            match inst.ensure_startable() {
+                Err(StartBlocked::Trashed) => Some(("Session in trash", "in the trash", "restore")),
+                Err(StartBlocked::Archived) => Some(("Session archived", "archived", "unarchive")),
+                Ok(()) => None,
+            }
+        });
+        let Some((dialog_title, state, verb)) = shelved else {
+            return false;
+        };
+        let key = self.key_label(super::bindings::ActionId::ToggleArchive);
+        let body = if key.is_empty() {
+            let mut verb = verb.to_string();
+            verb[..1].make_ascii_uppercase();
+            format!("This session is {state}; its agent stays stopped. {verb} it first.")
+        } else {
+            format!(
+                "This session is {state}; its agent stays stopped. Press {key} to {verb} it first."
+            )
+        };
+        self.info_dialog = Some(InfoDialog::new(dialog_title, &body));
+        true
     }
 
     /// Restart the cursor's session, optionally migrating to a new profile
@@ -267,9 +237,11 @@ impl HomeView {
     /// Guards (apply to bare `e` / `E` / `F5` and dialog-submitted restarts):
     /// - No selection: no-op.
     /// - Transient lifecycle (`Creating` / `Deleting`): drop.
-    /// - Sunk rows: archived and pane-dead always drop (archive's contract
-    ///   is "do not auto-revive"; dead panes have a dedicated revive path).
-    ///   Snoozed rows drop only when `sort_order == Attention`; in other
+    /// - Sunk rows: archived and trashed rows refuse with an info dialog
+    ///   pointing at the restore key (archive's contract is "do not
+    ///   auto-revive", but a silent drop read as a swallowed failure);
+    ///   pane-dead rows still drop silently (they have a dedicated revive
+    ///   path). Snoozed rows drop only when `sort_order == Attention`; in other
     ///   sort modes the snooze surface is hidden, so silently swallowing
     ///   the press would leave the user staring at a row that looks
     ///   restartable but isn't. Outside Attention we clear the snooze flag
@@ -277,29 +249,20 @@ impl HomeView {
     ///   sees on screen.
     /// - Spam-debounce: if the same session was restarted within the last
     ///   1.5s, the press is dropped. Without this guard rapid `e` presses
-    ///   would each spawn a wake-up worker AND tear down the still-booting
-    ///   tmux pane via overlapping `restart_with_size` calls.
+    ///   would each submit a daemon start and churn the still-booting agent
+    ///   via overlapping starts.
     ///
-    /// `new_profile`: when `Some(p)` and `p` differs from the current
-    /// `source_profile`, the session moves between profile storages.
-    /// Mirrors the profile-move path in `rename_selected` so a restart-
-    /// with-different-profile behaves the same as rename + restart.
+    /// - `new_profile`: when `Some(p)` and `p` differs from the current
+    ///   `source_profile`, the session moves between profile storages.
+    ///   Mirrors the profile-move path in `rename_selected` so a restart-
+    ///   with-different-profile behaves the same as rename + restart.
+    /// - `new_tool`: when `Some(t)` and `t` differs from the current `tool`,
+    ///   the field is updated before respawn so the new agent binary starts
+    ///   on the next launch.
     ///
-    /// `new_tool`: when `Some(t)` and `t` differs from the current `tool`,
-    /// the field is updated before respawn so the new agent binary starts
-    /// on the next launch.
-    ///
-    /// Restart goes through `try_mutate_instance_writeback_on_err` so all
-    /// of `restart_with_size`'s mutations (cleared stale `agent_session_id`
-    /// on Tier-2 resume fallback, `last_accessed_at` bumps, etc.) are
-    /// preserved on the live instance.
-    ///
-    /// The wake-up message is read from the resolved config
-    /// (`session.restart_wake_message`); an empty value disables the
-    /// wake-up entirely while still running the restart.
-    ///
-    /// The readiness probe + send-keys runs on a background OS thread so
-    /// the TUI event loop never blocks.
+    /// Launch edits travel with the restart command. Only the daemon may commit
+    /// them after lifecycle admission; a disconnected or refused request leaves
+    /// both this view and the stored session untouched.
     pub(super) fn restart_selected_session(
         &mut self,
         new_profile: Option<&str>,
@@ -312,21 +275,25 @@ impl HomeView {
             None => return Ok(()),
         };
 
-        // Skip transient + sunk rows. Pull the snapshot details we need on
-        // the worker thread in the same borrow so we don't re-look up the
-        // instance under different conditions later. Snoozed rows only
-        // skip when the user is in Attention sort; see method doc.
-        let in_attention = self.sort_order == crate::session::config::SortOrder::Attention;
-        let (skip, wake_snooze, title, tool) = match self.get_instance(&id) {
-            Some(inst) => {
-                let snoozed = inst.is_snoozed();
-                let skip = matches!(inst.status, Status::Creating | Status::Deleting)
-                    || inst.is_archived()
-                    || (snoozed && in_attention)
-                    || inst.pane_dead_observed;
-                let wake_snooze = snoozed && !in_attention;
-                (skip, wake_snooze, inst.title.clone(), inst.tool.clone())
-            }
+        // A daemon start for this row is already in flight. The start runs
+        // off the event loop now, so the 1.5s keyboard-repeat debounce below
+        // does not cover a deliberate second press during a multi-second
+        // start. Without this guard a duplicate submit would churn the
+        // still-booting agent a second time.
+        if self.restart_in_flight.contains(&id) {
+            return Ok(());
+        }
+
+        if self.refuse_start_if_shelved(&id) {
+            return Ok(());
+        }
+
+        // Skip transient rows; starting a snoozed row wakes it.
+        let (skip, wake_snooze) = match self.get_instance(&id) {
+            Some(inst) => (
+                matches!(inst.status, Status::Creating | Status::Deleting),
+                inst.is_snoozed(),
+            ),
             None => return Ok(()),
         };
         if skip {
@@ -341,352 +308,181 @@ impl HomeView {
                 return Ok(());
             }
         }
-        self.restart_cooldown_at.insert(id.clone(), now);
-
-        // Outside Attention sort, restart on a snoozed row clears the
-        // snooze flag so the persisted state matches what the user sees
-        // after the wake-up (a Running row, no snooze badge). Sequenced
-        // after the debounce so a press dropped by the cooldown doesn't
-        // clear snooze without restarting.
-        if wake_snooze {
-            self.mutate_instance(&id, |inst| inst.unsnooze());
-        }
-
-        // Apply tool swap before restart so the new binary starts on the
-        // next launch.
-        if let Some(target_tool) = new_tool {
-            let current_tool = self
-                .get_instance(&id)
-                .map(|i| i.tool.clone())
-                .unwrap_or_default();
-            if target_tool != current_tool {
-                self.mutate_instance(&id, |inst| {
-                    inst.tool = target_tool.to_string();
-                });
-            }
-        }
-
-        // Apply command override + extra args swaps before restart so the
-        // adjusted launch command takes effect on the next spawn. Both come
-        // pre-resolved from the restart dialog (which re-seeds them from the
-        // selected tool's config when the engine is swapped), so we set the
-        // instance fields directly. `None` means "leave as-is".
-        if let Some(command) = new_command_override {
-            self.mutate_instance(&id, |inst| {
-                inst.command = command.to_string();
-            });
-        }
-        if let Some(extra) = new_extra_args {
-            self.mutate_instance(&id, |inst| {
-                inst.extra_args = extra.to_string();
-            });
-        }
-
-        // Apply profile move. Validates the target exists, lazily creates
-        // its Storage, and rebuilds group trees so the row renders under
-        // the new profile immediately.
-        if let Some(target_profile) = new_profile {
-            let current_profile = self
-                .get_instance(&id)
-                .map(|i| i.source_profile.clone())
-                .unwrap_or_else(|| {
-                    self.active_profile
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string())
-                });
-            if target_profile != current_profile {
-                let profiles = list_profiles()?;
-                if !profiles.contains(&target_profile.to_string()) {
-                    anyhow::bail!("Profile '{}' does not exist", target_profile);
-                }
-                if !self.storages.contains_key(target_profile) {
-                    self.storages.insert(
-                        target_profile.to_string(),
-                        Storage::new(target_profile, self.file_watch.clone())?,
-                    );
-                }
-                if !self.group_trees.contains_key(target_profile) {
-                    self.group_trees.insert(
-                        target_profile.to_string(),
-                        GroupTree::new_with_groups(&[], &[]),
-                    );
-                }
-                // Capture the moved row's old group_path before the move so
-                // we can prune the source profile's now-empty copy after.
-                // Without the prune, the source profile retains an empty
-                // group header with the same name as the one the row appears
-                // under in the target profile, which reads as a duplicate
-                // group in unified view.
-                let old_group_path = self
-                    .get_instance(&id)
-                    .map(|i| i.group_path.clone())
-                    .unwrap_or_default();
-                self.move_to_profile(&id, target_profile, old_group_path.clone())?;
-                self.prune_empty_group(&current_profile, &old_group_path);
-                self.rebuild_group_trees();
-                // Rebuild the visible row list too; otherwise the row still
-                // renders under the old profile until the next reload, and
-                // any follow-up keybind hits stale cursor state.
-                self.flat_items = self.build_flat_items();
-            }
-        }
-
-        // Restart the live instance (not a detached clone) so all
-        // non-status fields restart_with_size touches are kept.
-        let size = crate::terminal::get_size();
-        self.try_mutate_instance_writeback_on_err(&id, |inst| {
-            inst.restart_with_size(size).map(|_| ())
-        })?;
-
-        // Stamp touch_last_accessed on the user's gesture (the row should
-        // visibly bump immediately). save() pushes both the restart-side
-        // mutations and the touch.
-        self.mutate_instance(&id, |inst| inst.touch_last_accessed());
-        self.save()?;
-
-        // Resolve the wake message via the moved session's profile config
-        // (already merges global + profile overrides). Empty string is the
-        // documented opt-out.
-        let profile = self
-            .get_instance(&id)
-            .map(|i| i.source_profile.clone())
-            .unwrap_or_else(|| {
-                self.active_profile
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string())
-            });
-        let wake_msg = crate::session::resolve_config(&profile)
-            .map(|c| c.session.restart_wake_message.clone())
-            .unwrap_or_else(|_| "wake up: pick up what you were doing".to_string());
-        if wake_msg.is_empty() {
+        let body = crate::daemon::RestartSessionBody {
+            size: crate::terminal::get_size().and_then(|(cols, rows)| {
+                Some(crate::daemon::TerminalSize {
+                    cols: std::num::NonZeroU16::new(cols)?,
+                    rows: std::num::NonZeroU16::new(rows)?,
+                })
+            }),
+            profile: new_profile.map(str::to_owned),
+            tool: new_tool.map(str::to_owned),
+            extra_args: new_extra_args.map(str::to_owned),
+            command_override: new_command_override.map(str::to_owned),
+            unsnooze: wake_snooze,
+            ..Default::default()
+        };
+        if let Err(error) = self
+            .session_feed
+            .submit(id.clone(), crate::daemon::SessionMutation::Restart(body))
+        {
+            self.info_dialog = Some(InfoDialog::new(
+                "Restart failed",
+                &format!("{error}\nReconnect the runtime and try again."),
+            ));
             return Ok(());
         }
-
-        // Background worker: wait for the pane to be live + past the boot
-        // shell, then send the wake-up keys. Failure to even spawn is
-        // logged so the user can correlate a missing wake-up with a real
-        // OS-level failure rather than silent loss.
-        let worker_session_id = id.clone();
-        let worker_title = title;
-        let worker_tool = tool;
-        let spawn_result = std::thread::Builder::new()
-            .name(format!("aoe-restart-wake/{}", id))
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                let Ok(tmux_session) = crate::tmux::Session::new(&worker_session_id, &worker_title)
-                else {
-                    return;
-                };
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
-                loop {
-                    if !tmux_session.exists() {
-                        return;
-                    }
-                    let pane_alive = !tmux_session.is_pane_dead();
-                    let hook_active = crate::hooks::read_hook_status(&worker_session_id).is_some();
-                    if pane_alive && (hook_active || !tmux_session.is_pane_running_shell()) {
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-
-                if !tmux_session.exists() {
-                    return;
-                }
-                let delay = crate::agents::send_keys_enter_delay(&worker_tool);
-                if let Err(e) = tmux_session.send_keys_with_delay(&wake_msg, delay) {
-                    tracing::warn!("failed to send wake-up message after restart: {}", e);
-                }
-            });
-        if let Err(err) = spawn_result {
-            tracing::warn!(?err, "failed to spawn restart wake-up worker");
-        }
+        self.restart_cooldown_at.insert(id.clone(), now);
+        self.restart_in_flight.insert(id);
         Ok(())
     }
 
-    pub(super) fn delete_selected(&mut self, options: &DeleteOptions) -> anyhow::Result<()> {
-        if let Some(id) = &self.selected_session {
-            let id = id.clone();
-
-            self.set_instance_status(&id, Status::Deleting);
-
-            if let Some(inst) = self.get_instance(&id) {
-                let request = DeletionRequest {
-                    session_id: id.clone(),
-                    instance: inst.clone(),
-                    delete_worktree: options.delete_worktree,
-                    delete_branch: options.delete_branch,
-                    delete_sandbox: options.delete_sandbox,
-                    force_delete: options.force_delete,
-                    detach_hooks: true,
-                    keep_scratch: options.keep_scratch,
-                };
-                self.deletion_poller.request_deletion(request);
-            }
+    pub(super) fn submit_session_delete(&mut self, options: &DeleteOptions) -> anyhow::Result<()> {
+        if self.reconcile_delete_confirmation() {
+            return Ok(());
         }
-        Ok(())
+        let pending = self
+            .unified_delete_dialog
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Delete confirmation is no longer available"))?;
+        let id = pending.target.session_id.clone();
+        if self.restart_in_flight.contains(&id) {
+            self.info_dialog = Some(InfoDialog::new(
+                "Restart in progress",
+                "This session is still restarting. Wait for it to finish before deleting.",
+            ));
+            return Ok(());
+        }
+        let mut body = pending.request.clone();
+        body.delete_worktree = options.delete_worktree;
+        body.delete_branch = options.delete_branch;
+        body.delete_sandbox = options.delete_sandbox;
+        body.force_delete = options.force_delete;
+        body.keep_scratch = options.keep_scratch;
+        self.session_feed
+            .submit_request(id, crate::tui::session_feed::SessionRequest::Purge(body))
     }
 
-    pub(super) fn delete_selected_group(&mut self) -> anyhow::Result<()> {
-        if let Some(group_path) = self.selected_group.take() {
-            let owning_profile = self.selected_group_profile.take();
-            let prefix = format!("{}/", group_path);
-            let ids_to_clear: Vec<String> = self
-                .instances
-                .iter()
-                .filter(|i| {
-                    (i.group_path == group_path || i.group_path.starts_with(&prefix))
-                        && owning_profile
-                            .as_ref()
-                            .is_none_or(|p| p == &i.source_profile)
-                })
-                .map(|i| i.id.clone())
-                .collect();
-            self.bulk_apply_user_action(&ids_to_clear, |inst| {
-                inst.group_path = String::new();
-            })?;
-
-            self.rebuild_group_trees();
-            if let Some(profile) = &owning_profile {
-                self.delete_group_in_profile(profile, &group_path);
-            } else {
-                let profiles: Vec<String> = self.group_trees.keys().cloned().collect();
-                for profile in profiles {
-                    self.delete_group_in_profile(&profile, &group_path);
-                }
-            }
-            self.save()?;
-
-            self.reload()?;
+    pub(super) fn delete_selected_group(
+        &mut self,
+        options: &GroupDeleteOptions,
+    ) -> anyhow::Result<()> {
+        if options.action == GroupDeleteAction::DeleteSessions {
+            return self.delete_group_with_sessions(options);
         }
-        Ok(())
+        let Some(path) = self.selected_group.clone() else {
+            return Ok(());
+        };
+        let group = self.canonical_group_location(&path)?;
+        let prefix = format!("{path}/");
+        let has_members =
+            self.instances()
+                .any(group_membership(&path, &prefix, Some(&group.profile)));
+        self.submit_namespace_intent(
+            crate::daemon::NamespaceMutation::DeleteGroup(crate::daemon::DeleteGroupBody {
+                group,
+                mode: if has_members {
+                    if options.action == GroupDeleteAction::MoveToParent {
+                        crate::daemon::DeleteGroupMode::MoveToParent
+                    } else {
+                        crate::daemon::DeleteGroupMode::KeepSessions
+                    }
+                } else {
+                    crate::daemon::DeleteGroupMode::EmptyOnly
+                },
+                cleanup: Default::default(),
+            }),
+            super::NamespaceIntent::Plain,
+        )
     }
 
     pub(super) fn delete_group_with_sessions(
         &mut self,
         options: &GroupDeleteOptions,
     ) -> anyhow::Result<()> {
-        if let Some(group_path) = self.selected_group.take() {
-            let owning_profile = self.selected_group_profile.take();
-            let prefix = format!("{}/", group_path);
-
-            let sessions_to_delete: Vec<String> = self
-                .instances()
-                .iter()
-                .filter(|i| {
-                    (i.group_path == group_path || i.group_path.starts_with(&prefix))
-                        && owning_profile
-                            .as_ref()
-                            .is_none_or(|p| p == &i.source_profile)
-                })
-                .map(|i| i.id.clone())
-                .collect();
-
-            self.bulk_apply_user_action(&sessions_to_delete, |inst| {
-                inst.status = Status::Deleting;
-                inst.group_path = String::new();
-            })?;
-
-            for session_id in &sessions_to_delete {
-                if let Some(inst) = self.get_instance(session_id) {
-                    let delete_worktree = options.delete_worktrees
-                        && (inst
-                            .worktree_info
-                            .as_ref()
-                            .is_some_and(|wt| wt.managed_by_aoe)
-                            || inst
-                                .workspace_info
-                                .as_ref()
-                                .is_some_and(|ws| ws.cleanup_on_delete));
-                    let delete_branch = options.delete_branches
-                        && (inst
-                            .worktree_info
-                            .as_ref()
-                            .is_some_and(|wt| wt.managed_by_aoe)
-                            || inst
-                                .workspace_info
-                                .as_ref()
-                                .is_some_and(|ws| ws.cleanup_on_delete));
-                    let delete_sandbox = options.delete_containers
-                        && inst.sandbox_info.as_ref().is_some_and(|s| s.enabled);
-                    let request = DeletionRequest {
-                        session_id: session_id.clone(),
-                        instance: inst.clone(),
-                        delete_worktree,
-                        delete_branch,
-                        delete_sandbox,
-                        force_delete: options.force_delete_worktrees,
-                        detach_hooks: true,
-                        // Group-delete UX doesn't have a per-session
-                        // keep-scratch toggle; scratch dirs in a group
-                        // delete are removed unconditionally.
-                        keep_scratch: false,
-                    };
-                    self.deletion_poller.request_deletion(request);
-                }
+        let Some(path) = self.selected_group.clone() else {
+            return Ok(());
+        };
+        let group = self.canonical_group_location(&path)?;
+        let prefix = format!("{path}/");
+        let (has_creating, has_restarting) = {
+            let is_member = group_membership(&path, &prefix, Some(&group.profile));
+            let mut has_creating = false;
+            let mut has_restarting = false;
+            for row in self.instances().filter(|row| is_member(row)) {
+                has_creating |= row.status == Status::Creating;
+                has_restarting |= self.restart_in_flight.contains(&row.id);
             }
+            (has_creating, has_restarting)
+        };
+        anyhow::ensure!(!has_creating, "A session in this group is still being created. Wait for it to finish before deleting the group.");
+        anyhow::ensure!(!has_restarting, "A session in this group is still restarting. Wait for it to finish before deleting the group.");
+        self.submit_namespace_intent(
+            crate::daemon::NamespaceMutation::DeleteGroup(crate::daemon::DeleteGroupBody {
+                group,
+                mode: crate::daemon::DeleteGroupMode::DeleteSessions,
+                cleanup: crate::daemon::DeleteSessionBody {
+                    delete_worktree: options.delete_worktrees,
+                    delete_branch: options.delete_branches,
+                    delete_sandbox: options.delete_containers,
+                    force_delete: options.force_delete_worktrees,
+                    keep_scratch: false,
+                    ..Default::default()
+                },
+            }),
+            super::NamespaceIntent::Plain,
+        )
+    }
 
-            if let Some(profile) = &owning_profile {
-                self.delete_group_in_profile(profile, &group_path);
-            } else {
-                let profiles: Vec<String> = self.group_trees.keys().cloned().collect();
-                for profile in profiles {
-                    self.delete_group_in_profile(&profile, &group_path);
-                }
-            }
-            self.save()?;
-            self.flat_items = self.build_flat_items();
-        }
+    /// Forget a stuck deletion record; finish runtime cleanup off the input thread.
+    pub(super) fn force_remove_session(
+        &mut self,
+        session_id: &str,
+        expected_generation: std::num::NonZeroU64,
+    ) -> anyhow::Result<()> {
+        let row = self
+            .session_feed
+            .applied_session(session_id)
+            .ok_or_else(|| anyhow::anyhow!("No canonical purge owner is available"))?;
+        anyhow::ensure!(
+            row.lifecycle_reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.op == LifecycleOperation::Purge
+                    && reservation.generation == expected_generation.get()),
+            "The purge owner changed. Review current canonical state and reopen Force Remove."
+        );
+        self.session_feed.submit(
+            session_id.to_owned(),
+            crate::daemon::SessionMutation::AbandonPurge(crate::daemon::AbandonPurgeBody {
+                expected_generation,
+            }),
+        )?;
+        self.flash_status(
+            "Forgetting the purge record; runtime cleanup will be scheduled by the daemon",
+        );
         Ok(())
     }
 
-    /// Force-remove a session from storage. Worktree, branch, and
-    /// container cleanup are skipped (the original deletion already
-    /// attempted them); tmux teardown is fired off-thread so a hung
-    /// tmux call cannot block the storage update on the TUI input
-    /// thread. Used for sessions stuck in the Deleting state where
-    /// the background deletion thread never returned a result.
-    pub(super) fn force_remove_session(&mut self, session_id: &str) -> anyhow::Result<()> {
-        if let Some(inst) = self.instances.iter().find(|i| i.id == session_id) {
-            let inst = inst.clone();
-            std::thread::spawn(move || {
-                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    inst.kill_all_tmux_sessions()
-                })) {
-                    tracing::error!(
-                        target: "session.tmux_cleanup",
-                        session_id = %inst.id,
-                        "force_remove tmux teardown panicked: {:?}",
-                        panic
-                    );
-                }
-            });
-        }
-        self.remove_instance(session_id);
-        self.rebuild_group_trees();
-        self.save()?;
-        self.reload()?;
-        Ok(())
+    pub(super) fn group_has_managed_worktrees(
+        &self,
+        group_path: &str,
+        prefix: &str,
+        owning_profile: Option<&str>,
+    ) -> bool {
+        let is_member = group_membership(group_path, prefix, owning_profile);
+        self.instances()
+            .any(|i| is_member(i) && i.has_managed_worktree_or_workspace())
     }
 
-    pub(super) fn group_has_managed_worktrees(&self, group_path: &str, prefix: &str) -> bool {
-        self.instances().iter().any(|i| {
-            (i.group_path == group_path || i.group_path.starts_with(prefix))
-                && (i.worktree_info.as_ref().is_some_and(|wt| wt.managed_by_aoe)
-                    || i.workspace_info
-                        .as_ref()
-                        .is_some_and(|ws| ws.cleanup_on_delete))
-        })
-    }
-
-    pub(super) fn group_has_containers(&self, group_path: &str, prefix: &str) -> bool {
-        self.instances().iter().any(|i| {
-            (i.group_path == group_path || i.group_path.starts_with(prefix))
-                && i.sandbox_info.as_ref().is_some_and(|s| s.enabled)
-        })
+    pub(super) fn group_has_containers(
+        &self,
+        group_path: &str,
+        prefix: &str,
+        owning_profile: Option<&str>,
+    ) -> bool {
+        let is_member = group_membership(group_path, prefix, owning_profile);
+        self.instances()
+            .any(|i| is_member(i) && i.sandbox_info.as_ref().is_some_and(|s| s.enabled))
     }
 
     /// Rename a group in-place: the old group path is removed and all sessions and
@@ -696,185 +492,105 @@ impl HomeView {
         new_group: Option<&str>,
         new_profile: Option<&str>,
     ) -> anyhow::Result<()> {
-        let ctx = match self.group_rename_context.take() {
-            Some(ctx) => ctx,
-            None => return Ok(()),
+        let Some(ctx) = self.group_rename_context.as_ref() else {
+            return Ok(());
         };
-
-        let new_path = match new_group {
-            Some(g) if !g.is_empty() && g != ctx.old_path => g,
-            _ if new_profile.is_none() => return Ok(()), // nothing changed
-            _ => &ctx.old_path,                          // profile-only change
+        let path = new_group
+            .filter(|path| !path.is_empty())
+            .unwrap_or(&ctx.old_path);
+        let profile = new_profile.unwrap_or(&ctx.old_profile);
+        if path == ctx.old_path && profile == ctx.old_profile {
+            return Ok(());
+        }
+        let body = crate::daemon::MoveGroupBody {
+            source: crate::daemon::GroupLocation {
+                profile: ctx.old_profile.clone(),
+                path: ctx.old_path.clone(),
+            },
+            target: crate::daemon::GroupLocation {
+                profile: profile.to_owned(),
+                path: path.to_owned(),
+            },
         };
-
-        // Defense-in-depth: reject duplicate names (dialog validates inline, but guard here too)
-        let target_profile = new_profile.unwrap_or(&ctx.old_profile);
-        if new_path != ctx.old_path {
-            if let Some(tree) = self.group_trees.get(target_profile) {
-                if tree.group_exists(new_path) {
-                    anyhow::bail!(
-                        "A group named '{}' already exists in profile '{}'",
-                        new_path,
-                        target_profile
-                    );
-                }
-            }
-        }
-
-        // Validate target profile exists when moving across profiles
-        if let Some(target) = new_profile {
-            if target != ctx.old_profile {
-                let profiles = list_profiles()?;
-                if !profiles.contains(&target.to_string()) {
-                    anyhow::bail!("Profile '{}' does not exist", target);
-                }
-            }
-        }
-
-        let old_prefix = format!("{}/", ctx.old_path);
-
-        // Collect sessions belonging to this group and its descendants
-        let affected_ids: Vec<String> = self
-            .instances
-            .iter()
-            .filter(|i| {
-                (i.group_path == ctx.old_path || i.group_path.starts_with(&old_prefix))
-                    && i.source_profile == ctx.old_profile
-            })
-            .map(|i| i.id.clone())
-            .collect();
-
-        // Update group_path (and optionally source_profile) for all affected sessions
-        for id in &affected_ids {
-            let new_group_path = if new_path != ctx.old_path {
-                let inst = self.get_instance(id);
-                match inst {
-                    Some(i) if i.group_path == ctx.old_path => new_path.to_string(),
-                    Some(i) => format!("{}{}", new_path, &i.group_path[ctx.old_path.len()..]),
-                    None => continue,
-                }
-            } else {
-                match self.get_instance(id) {
-                    Some(i) => i.group_path.clone(),
-                    None => continue,
-                }
-            };
-
-            if let Some(tp) = new_profile {
-                self.move_to_profile(id, tp, new_group_path.clone())?;
-            } else {
-                self.apply_user_action(id, |inst| {
-                    inst.group_path = new_group_path.clone();
-                })?;
-            }
-        }
-
-        // Ensure target profile storage exists when moving across profiles
-        if let Some(tp) = new_profile {
-            if tp != ctx.old_profile && !self.storages.contains_key(tp) {
-                self.storages
-                    .insert(tp.to_string(), Storage::new(tp, self.file_watch.clone())?);
-            }
-        }
-
-        let path_changed = new_path != ctx.old_path;
-        let profile_changed = new_profile.is_some_and(|p| p != ctx.old_profile);
-
-        // Capture old_path and its descendants from the pre-rebuild tree:
-        // rebuild_group_trees below derives groups from instance.group_path,
-        // which the loop above already migrated, so the old paths are about
-        // to disappear from the in-memory tree.
-        let stale_paths: Vec<String> = if path_changed || profile_changed {
-            let prefix = format!("{}/", ctx.old_path);
-            self.group_trees
-                .get(&ctx.old_profile)
-                .map(|tree| {
-                    tree.get_all_groups()
-                        .into_iter()
-                        .map(|g| g.path)
-                        .filter(|p| p == &ctx.old_path || p.starts_with(&prefix))
-                        .collect()
-                })
-                .unwrap_or_else(|| vec![ctx.old_path.clone()])
-        } else {
-            Vec::new()
-        };
-
-        // Rebuild trees from the updated instance list
-        self.rebuild_group_trees();
-
-        if path_changed {
-            if let Some(tree) = self.group_trees.get_mut(&ctx.old_profile) {
-                tree.rename_group(&ctx.old_path, new_path);
-            }
-        }
-        if path_changed || profile_changed {
-            self.pending_group_deletions
-                .entry(ctx.old_profile.clone())
-                .or_default()
-                .extend(stale_paths);
-        }
-
-        // When moving to a different profile, ensure the new path exists in the target tree
-        if let Some(tp) = new_profile {
-            if let Some(tree) = self.group_trees.get_mut(tp) {
-                tree.create_group(new_path);
-            }
-        }
-
-        self.save()?;
-        self.reload()?;
+        self.submit_namespace_intent(
+            crate::daemon::NamespaceMutation::MoveGroup(body),
+            super::NamespaceIntent::Plain,
+        )?;
+        self.group_rename_context = None;
         Ok(())
     }
 
-    /// Edit the selected session's worktree workdir name: move the worktree
-    /// directory and, optionally, rename its git branch. Persists the new
-    /// `project_path` (and branch) through `apply_user_action`. See #1723.
+    /// Create a Group holding the given Sessions in one Daemon commit.
+    pub(super) fn create_group_with_sessions(
+        &mut self,
+        data: crate::tui::dialogs::NewGroupData,
+    ) -> anyhow::Result<()> {
+        self.submit_namespace_intent(
+            crate::daemon::NamespaceMutation::CreateGroup(crate::daemon::CreateGroupBody {
+                group: crate::daemon::GroupLocation {
+                    profile: data.profile,
+                    path: data.path,
+                },
+                sessions: Some(data.sessions),
+            }),
+            super::NamespaceIntent::Plain,
+        )
+    }
+
+    /// Queue an explicit workdir/optional branch edit; the daemon owns filesystem and metadata.
     pub(super) fn set_worktree_name_for_selected(
         &mut self,
         new_name: &str,
         rename_branch: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.selected_is_trashed(), "Trash sessions are read-only");
         let Some(id) = self.selected_session.clone() else {
             return Ok(());
         };
-        let snapshot = self
-            .get_instance(&id)
-            .map(|i| (i.worktree_info.clone(), i.status, i.project_path.clone()));
-        let Some((worktree_info, status, project_path)) = snapshot else {
-            anyhow::bail!("Session not found");
-        };
-        let Some(worktree_info) = worktree_info else {
-            anyhow::bail!("Session does not use a worktree");
-        };
-        if status.blocks_worktree_edit() {
-            anyhow::bail!("Stop the session before editing its workdir name");
-        }
+        self.session_feed.submit_request(
+            id,
+            crate::tui::session_feed::SessionRequest::SetWorktreeName(
+                crate::daemon::SetWorktreeNameBody {
+                    name: new_name.to_owned(),
+                    rename_branch,
+                    expected_profile: None,
+                },
+            ),
+        )
+    }
 
-        let outcome = crate::session::worktree_edit::edit_worktree_workdir(
-            crate::session::worktree_edit::WorktreeEditRequest {
-                worktree_info: &worktree_info,
-                current_path: std::path::Path::new(&project_path),
-                new_name,
-                rename_branch,
-            },
-        )?;
-        let new_path = outcome.new_path.to_string_lossy().to_string();
-        let new_branch = outcome.new_branch.clone();
-
-        self.apply_user_action(&id, |inst| {
-            inst.project_path = new_path.clone();
-            if let Some(branch) = &new_branch {
-                if let Some(wt) = inst.worktree_info.as_mut() {
-                    wt.branch = branch.clone();
-                }
-            }
-        })?;
-
-        self.rebuild_group_trees();
-        self.save()?;
-        self.reload()?;
-        Ok(())
+    /// Queue one typed attachment RPC; daemon owns worktree rollback, worker restart and warnings.
+    pub(super) fn add_project_to_session(
+        &mut self,
+        id: &str,
+        repo_path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let instance = self
+            .get_instance(id)
+            .ok_or_else(|| anyhow::anyhow!("Session no longer exists"))?;
+        anyhow::ensure!(
+            !matches!(instance.status, Status::Creating | Status::Deleting),
+            "Wait for the session to finish starting or deleting before attaching a project"
+        );
+        anyhow::ensure!(!instance.status.blocks_worktree_edit(), "The agent is mid-turn and attaching restarts it; wait for the turn to finish or stop the session first");
+        anyhow::ensure!(
+            !instance.is_trashed(),
+            "This session is in the trash; restore it before attaching a project"
+        );
+        anyhow::ensure!(!instance.is_archived(), "This session is archived and its agent stays stopped; unarchive it before attaching a project");
+        let project = repo_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("The project path is not valid UTF-8"))?
+            .to_owned();
+        self.session_feed.submit_request(
+            id.to_owned(),
+            crate::tui::session_feed::SessionRequest::AttachProject(
+                crate::daemon::AttachProjectBody {
+                    project,
+                    attach_existing_branch: false,
+                },
+            ),
+        )
     }
 
     pub(super) fn rename_selected(
@@ -884,337 +600,87 @@ impl HomeView {
         new_profile: Option<&str>,
         rename_branch: bool,
     ) -> anyhow::Result<()> {
-        if let Some(id) = &self.selected_session {
-            let id = id.clone();
-
-            // Get current values for comparison
-            let (current_title, current_group) = self
-                .get_instance(&id)
-                .map(|i| (i.title.clone(), i.group_path.clone()))
-                .unwrap_or_default();
-
-            // Determine effective title (keep current if empty)
-            let effective_title = if new_title.is_empty() {
-                current_title.clone()
-            } else {
-                new_title.to_string()
-            };
-
-            // Determine effective group
-            let effective_group = match new_group {
-                None => current_group.clone(), // Keep current
-                Some(g) => g.to_string(),      // Set new (empty string means ungroup)
-            };
-
-            // Tied mode (#1927): a worktree session's directory leaf follows
-            // its title, so move the directory in lockstep before persisting
-            // the new title. The move is gated on a stopped session; a running
-            // session surfaces a warning and nothing is renamed. Applied below
-            // in both the profile-move and the standard persist paths.
-            let mut new_path: Option<String> = None;
-            let mut new_branch: Option<String> = None;
-            // Fire when the title changed (dir follows it) OR the user opted to
-            // rename the branch (which may be requested even with the title
-            // unchanged, to bring a drifted branch back in line with the dir).
-            if (current_title != effective_title || rename_branch)
-                && self.tie_workdir_applies_for(&id)
-            {
-                let snapshot = self.get_instance(&id).map(|i| {
-                    (
-                        i.worktree_info.clone(),
-                        i.status,
-                        i.project_path.clone(),
-                        i.is_sandboxed(),
-                    )
-                });
-                if let Some((Some(worktree_info), status, project_path, is_sandboxed)) = snapshot {
-                    // A sandbox session keeps its container alive (running
-                    // `sleep infinity`) even while the agent is Idle, and that
-                    // container bind-mounts the worktree directory. The move
-                    // below `git worktree move`s that dir, which the kernel
-                    // refuses while it is an active mount source (EBUSY ->
-                    // "fatal: failed to move"). Stopping the session tears the
-                    // container down and releases the mount. We only inspect
-                    // the container when the status check hasn't already
-                    // blocked, so the common non-sandbox path spawns no
-                    // `docker inspect`. See #1927 follow-up.
-                    let container_running = !status.blocks_worktree_edit()
-                        && crate::session::worktree_edit::sandbox_container_holds_worktree(
-                            &id,
-                            is_sandboxed,
-                        );
-                    if let Some(reason) =
-                        worktree_rename_block(status, is_sandboxed, container_running)
-                    {
-                        let body = match reason {
-                            WorktreeRenameBlock::ActiveAgent => "This worktree session's directory moves to match the new name, which can't happen while it's running. Stop the session first, or disable \"Tie Worktree Directory to Session Name\" to relabel it freely.",
-                            WorktreeRenameBlock::SandboxContainer => "This sandbox session's container is mounting the worktree directory, so it can't be moved to match the new name. Stop the session first, or disable \"Tie Worktree Directory to Session Name\" to relabel it freely.",
-                        };
-                        self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                            "Stop the Session to Rename",
-                            body,
-                        ));
-                        return Ok(());
-                    }
-                    let leaf =
-                        crate::session::worktree_edit::worktree_leaf_from_title(&effective_title);
-                    match crate::session::worktree_edit::edit_worktree_workdir(
-                        crate::session::worktree_edit::WorktreeEditRequest {
-                            worktree_info: &worktree_info,
-                            current_path: std::path::Path::new(&project_path),
-                            new_name: &leaf,
-                            rename_branch,
-                        },
-                    ) {
-                        Ok(outcome) => {
-                            // Discard the stale container only when the dir
-                            // actually moved. A branch-only rename (title
-                            // unchanged, toggle armed) leaves the path, and thus
-                            // the mount and working dir, valid, so there is
-                            // nothing stale to recreate.
-                            let dir_moved = outcome.new_path != std::path::Path::new(&project_path);
-                            new_path = Some(outcome.new_path.to_string_lossy().to_string());
-                            new_branch = outcome.new_branch;
-                            if dir_moved {
-                                crate::session::worktree_edit::discard_sandbox_container_after_move(
-                                    &id,
-                                    is_sandboxed,
-                                );
-                            }
-                        }
-                        // Leaf maps to the current dir and no branch rename was
-                        // requested: nothing to move, just rename the title.
-                        Err(crate::session::worktree_edit::WorktreeEditError::Unchanged) => {}
-                        Err(e) => {
-                            self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                                "Rename Failed",
-                                &format!("Could not move the worktree directory: {e}"),
-                            ));
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-
-            // Handle profile change (move session to different profile)
-            if let Some(target_profile) = new_profile {
-                let current_profile = self
-                    .get_instance(&id)
-                    .map(|i| i.source_profile.clone())
-                    .unwrap_or_else(|| self.config_profile());
-                if target_profile != current_profile {
-                    // Validate target profile exists
-                    let profiles = list_profiles()?;
-                    if !profiles.contains(&target_profile.to_string()) {
-                        anyhow::bail!("Profile '{}' does not exist", target_profile);
-                    }
-
-                    // Get the instance to move
-                    let mut instance = self
-                        .instances()
-                        .iter()
-                        .find(|i| i.id == id)
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
-
-                    // Apply title and group changes to the instance
-                    instance.title = effective_title.clone();
-                    instance.group_path = effective_group.clone();
-
-                    // Handle tmux rename if title changed
-                    if let Some(orig_inst) = self.get_instance(&id) {
-                        if orig_inst.title != effective_title {
-                            let tmux_session = orig_inst.tmux_session()?;
-                            if tmux_session.exists() {
-                                let new_tmux_name =
-                                    crate::tmux::Session::generate_name(&id, &effective_title);
-                                if let Err(e) = tmux_session.rename(&new_tmux_name) {
-                                    tracing::warn!(target: "tui.home", "Failed to rename tmux session: {}", e);
-                                } else {
-                                    crate::tmux::refresh_session_cache();
-                                }
-                            }
-                        }
-                    }
-
-                    // Ensure target profile storage exists
-                    if !self.storages.contains_key(target_profile) {
-                        self.storages.insert(
-                            target_profile.to_string(),
-                            Storage::new(target_profile, self.file_watch.clone())?,
-                        );
-                    }
-
-                    // Update source_profile and save (handles moving between profiles)
-                    instance.source_profile = target_profile.to_string();
-                    let new_title = instance.title.clone();
-                    let moved_path = new_path.clone();
-                    let moved_branch = new_branch.clone();
-                    self.move_to_profile(&id, target_profile, instance.group_path.clone())?;
-                    // apply_user_action (not mutate_instance + save) so a tied
-                    // worktree's moved project_path actually persists; save()
-                    // via merge_from_tui does not write project_path. (#1927)
-                    self.apply_user_action(&id, |inst| {
-                        inst.title = new_title.clone();
-                        if let Some(path) = &moved_path {
-                            inst.project_path = path.clone();
-                        }
-                        if let Some(branch) = &moved_branch {
-                            if let Some(wt) = inst.worktree_info.as_mut() {
-                                wt.branch = branch.clone();
-                            }
-                        }
-                    })?;
-
-                    self.rebuild_group_trees();
-                    if !effective_group.is_empty() {
-                        // Ensure group tree exists for the target profile
-                        if !self.group_trees.contains_key(target_profile) {
-                            self.group_trees.insert(
-                                target_profile.to_string(),
-                                GroupTree::new_with_groups(&[], &[]),
-                            );
-                        }
-                        if let Some(tree) = self.group_trees.get_mut(target_profile) {
-                            tree.create_group(&effective_group);
-                        }
-                    }
-                    self.save()?;
-                    self.reload()?;
-                    return Ok(());
-                }
-            }
-
-            // Rename tmux session BEFORE mutating the instance, so we can
-            // look up the session by its current (old) name.
-            if current_title != effective_title {
-                let old_tmux_session = crate::tmux::Session::new(&id, &current_title)?;
-                if old_tmux_session.exists() {
-                    let new_tmux_name = crate::tmux::Session::generate_name(&id, &effective_title);
-                    if let Err(e) = old_tmux_session.rename(&new_tmux_name) {
-                        tracing::warn!(target: "tui.home", "Failed to rename tmux session: {}", e);
-                    } else {
-                        crate::tmux::refresh_session_cache();
-                    }
-                }
-            }
-
-            self.apply_user_action(&id, |inst| {
-                inst.title = effective_title.clone();
-                inst.group_path = effective_group.clone();
-                if let Some(path) = &new_path {
-                    inst.project_path = path.clone();
-                }
-                if let Some(branch) = &new_branch {
-                    if let Some(wt) = inst.worktree_info.as_mut() {
-                        wt.branch = branch.clone();
-                    }
-                }
-            })?;
-
-            // Rebuild group trees and create group if needed
-            self.rebuild_group_trees();
-            if !effective_group.is_empty() {
-                let profile = self
-                    .get_instance(&id)
-                    .map(|i| i.source_profile.clone())
-                    .unwrap_or_else(|| self.config_profile());
-                if let Some(tree) = self.group_trees.get_mut(&profile) {
-                    tree.create_group(&effective_group);
-                }
-            }
-            self.save()?;
-
-            self.reload()?;
-        }
-        Ok(())
-    }
-
-    /// Handle the snooze keybind on the cursor's session. If already snoozed,
-    /// wake it immediately (no picker, the user just wants it back).
-    /// Otherwise open the duration picker (`SnoozeDurationDialog`) so they
-    /// can choose a duration before the row sinks. The actual snooze runs in
-    /// `snooze_session_for` once the dialog submits.
-    ///
-    /// Snooze semantics: a temporary archive that sets `snoozed_until = now +
-    /// minutes`, the row sinks to tier 99 alongside archived rows, renders
-    /// italic+dim with a `z ` prefix and remaining time in the age column,
-    /// and wakes back up automatically when the timer elapses (lazy, no
-    /// background task). Duration is resolved at snooze time; changing the
-    /// config default does NOT extend in flight snoozes.
-    pub(super) fn toggle_snooze_at_cursor(&mut self) -> anyhow::Result<Option<String>> {
-        let Some(id) = self.selected_session.clone() else {
-            return Ok(None);
-        };
-        let (is_snoozed, title) = {
-            let inst = self.instances.iter().find(|i| i.id == id);
-            match inst {
-                Some(i) => (i.is_snoozed(), i.title.clone()),
-                None => return Ok(None),
-            }
-        };
-        if is_snoozed {
-            self.apply_user_action(&id, |inst| inst.unsnooze())?;
-            self.flat_items = self.build_flat_items();
-            return Ok(Some(format!("Woke: {}", title)));
-        }
-
-        self.pending_snooze_session = Some(id);
-        self.snooze_duration_dialog = Some(crate::tui::dialogs::SnoozeDurationDialog::new(&title));
-        Ok(None)
-    }
-
-    /// Apply a snooze with an explicit duration. Called by the duration
-    /// picker on submit; also the single place that actually mutates
-    /// `snoozed_until` from the TUI. After sinking the row in the Attention
-    /// sort, jump to the next needs attention item so the user can keep
-    /// triaging.
-    pub(super) fn snooze_session_for(
-        &mut self,
-        id: &str,
-        minutes: u32,
-    ) -> anyhow::Result<Option<String>> {
-        let title = self
-            .instance_map
-            .get(id)
-            .map(|i| i.title.clone())
-            .unwrap_or_default();
-        self.apply_user_action(id, |inst| inst.snooze(minutes))?;
-        self.flat_items = self.build_flat_items();
-        if self.sort_order == crate::session::config::SortOrder::Attention {
-            self.select_top_attention(None);
-        }
-        Ok(Some(format!(
-            "Snoozed for {}: {}",
-            humanize_minutes(minutes),
-            title
-        )))
-    }
-
-    /// Toggle the favorite flag on the cursor's session. Favorited rows
-    /// pin above non-favorited peers within the same status tier in the
-    /// Attention sort, and render with bold + underline plus a leading
-    /// `* ` glyph (see `render.rs`).
-    ///
-    /// Favorite is orthogonal to archive and snooze: it survives an
-    /// unsnooze (the star is the user's persistent "care more" signal),
-    /// but archiving clears it because archive is the strongest dismiss
-    /// signal and a stale star on a buried row is just visual noise.
-    /// Mutual exclusion lives in `Instance::archive()`, not here.
-    pub(super) fn toggle_favorite_at_cursor(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.selected_is_trashed(), "Trash sessions are read-only");
         let Some(id) = self.selected_session.clone() else {
             return Ok(());
         };
-        let is_fav = match self.instances.iter().find(|i| i.id == id) {
-            Some(i) => i.is_favorited(),
+        self.session_feed.submit_request(
+            id,
+            crate::tui::session_feed::SessionRequest::Rename(crate::daemon::RenameSessionBody {
+                title: (!new_title.is_empty()).then(|| new_title.to_owned()),
+                group: new_group.map(str::to_owned),
+                profile: new_profile.map(str::to_owned),
+                rename_branch,
+            }),
+        )
+    }
+
+    /// Open the duration picker, or queue an unsnooze for an already snoozed row.
+    pub(super) fn toggle_snooze_at_cursor(&mut self) -> anyhow::Result<()> {
+        let Some(id) = self.selected_session.clone() else {
+            return Ok(());
+        };
+        let Some(instance) = self.instances.get(&id) else {
+            return Ok(());
+        };
+        if instance.is_snoozed() {
+            return self.session_feed.submit(
+                id,
+                crate::daemon::SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                    minutes: None,
+                    use_default: false,
+                }),
+            );
+        }
+        self.snooze_duration_dialog = Some(crate::tui::dialogs::SnoozeDurationDialog::new(
+            &instance.title,
+        ));
+        self.pending_snooze_session = Some(id);
+        Ok(())
+    }
+
+    pub(super) fn snooze_session_for(&mut self, id: &str, minutes: u32) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id.to_owned(),
+            crate::daemon::SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                minutes: Some(minutes),
+                use_default: false,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Queue a pin change; only canonical snapshots update the row.
+    pub(super) fn toggle_pin_at_cursor(&mut self) -> anyhow::Result<()> {
+        let Some(id) = self.selected_session.clone() else {
+            return Ok(());
+        };
+        let pinned = match self.instances.get(&id) {
+            Some(i) => i.is_pinned(),
             None => return Ok(()),
         };
-        if is_fav {
-            self.apply_user_action(&id, |inst| inst.unfavorite())?;
-        } else {
-            self.apply_user_action(&id, |inst| inst.favorite())?;
-        }
-        self.flat_items = self.build_flat_items();
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::Pin(crate::daemon::UpdatePinBody::Unscoped {
+                pinned: !pinned,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Queue the level the menu row named for the session the menu was opened on; only
+    /// canonical snapshots update the row.
+    pub(super) fn set_mcp_access_for(
+        &mut self,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::McpAccess(crate::daemon::UpdateMcpAccessBody {
+                mcp_access: level,
+            }),
+        )?;
         Ok(())
     }
 
@@ -1235,8 +701,8 @@ impl HomeView {
             if id == archiving_id {
                 return None;
             }
-            let inst = self.instances.iter().find(|i| &i.id == id)?;
-            (!inst.is_archived()).then(|| id.clone())
+            let inst = self.instances.get(id)?;
+            (!inst.is_archived() && !inst.is_trashed()).then(|| id.clone())
         };
         for item in self.flat_items.iter().skip(self.cursor + 1) {
             if let Some(id) = candidate(item) {
@@ -1251,97 +717,289 @@ impl HomeView {
         None
     }
 
-    /// Handle the archive keybind on the cursor's session. Symmetric toggle:
-    /// archive an active row, unarchive an archived one. Killing the tmux
-    /// pane on archive matches the CLI semantics (archived means "stop
-    /// spending CPU on this") so a stale spinner can't keep advertising the
-    /// session as alive. Unarchive does NOT respawn the pane; the user
-    /// restarts explicitly if they want it back.
-    ///
-    /// Mirrors `toggle_snooze_at_cursor` but with no picker: archive is
-    /// indefinite, so there's nothing to ask the user before sinking the
-    /// row. The session reappears at its real tier on unarchive or when
-    /// the user sends a message (auto unarchive in `Instance::message_sent`).
+    /// Queue a manual unread change and hold its mark for this visit.
+    pub(super) fn toggle_unread_at_cursor(&mut self) -> anyhow::Result<()> {
+        if !crate::session::unread_enabled() {
+            return Ok(());
+        }
+        let Some(id) = self.selected_session.clone() else {
+            return Ok(());
+        };
+        let Some(instance) = self.instances.get(&id) else {
+            return Ok(());
+        };
+        let unread = !instance.is_unread();
+        self.session_feed.submit(
+            id.clone(),
+            crate::daemon::SessionMutation::Unread(crate::daemon::UpdateUnreadBody { unread }),
+        )?;
+        if unread {
+            self.manual_unread_hold = Some(id);
+        } else if self.manual_unread_hold.as_deref() == Some(id.as_str()) {
+            self.manual_unread_hold = None;
+        }
+        Ok(())
+    }
+
+    /// Toggle the cursor's session: archive or unarchive. Archive tears down
+    /// all tmux sessions (agent + ancillary); worktree, branch, container
+    /// preserved. Unarchive does NOT respawn; press `e` to restart, or send
+    /// a message to auto-unarchive. See #1868.
     pub(super) fn toggle_archive_at_cursor(&mut self) -> anyhow::Result<()> {
         let Some(id) = self.selected_session.clone() else {
             return Ok(());
         };
-        let is_archived = match self.instances.iter().find(|i| i.id == id) {
+        // A trashed row cannot be meaningfully archived, so `z` on it restores the
+        // session from the trash instead. See #2489.
+        if matches!(self.instances.get(&id), Some(i) if i.is_trashed()) {
+            self.restore_selected_from_trash();
+            return Ok(());
+        }
+        let is_archived = match self.instances.get(&id) {
             Some(i) => i.is_archived(),
             None => return Ok(()),
         };
         if is_archived {
-            self.apply_user_action(&id, |inst| inst.unarchive())?;
-            self.flat_items = self.build_flat_items();
-            // Re-seat the cursor on the just-unarchived session. After the
-            // flat_items rebuild the row jumps from tier 99 to its real
-            // tier, so without this the cursor stays at the old index and
-            // ends up on whatever row slid into that slot. The session stays
-            // Stopped (archive killed its pane); the user restarts it with `e`
-            // when they want it back, same as any other stopped session.
-            self.select_session_by_id(&id);
+            self.session_feed.submit(
+                id.clone(),
+                crate::daemon::SessionMutation::Archive(crate::daemon::UpdateArchiveBody {
+                    archived: false,
+                    kill_pane: true,
+                }),
+            )?;
+            // The row rises when the snapshot proves it; the cursor follows
+            // then, because after the rebuild the row jumps from tier 99 to its
+            // real tier and would otherwise strand the cursor at the old index.
+            self.pending_archive_cursor = Some(PendingArchiveCursor {
+                id,
+                archived: false,
+                successor: None,
+            });
             return Ok(());
         }
 
-        // Kill the pane before flipping the archived bit. If the kill fails
-        // (tmux gone, pane already dead) we still archive: the row should
-        // sink regardless, since the user explicitly asked for it.
-        if let Some(inst) = self.instances.iter().find(|i| i.id == id) {
-            if let Err(e) = inst.kill() {
-                tracing::warn!("toggle_archive_at_cursor: kill failed (continuing): {}", e);
-            }
-        }
-
         // Decide where the cursor lands BEFORE the row sinks, against the
-        // pre-archive list the user is actually looking at. Only the
-        // non-Attention branch consumes it; Attention re-picks from the top.
-        let successor = (self.sort_order != crate::session::config::SortOrder::Attention)
-            .then(|| self.archive_successor_session(&id))
-            .flatten();
+        // pre-archive list the user is actually looking at.
+        let successor = self.archive_successor_session(&id);
 
-        self.apply_user_action(&id, |inst| inst.archive())?;
-        if self.sort_order == crate::session::config::SortOrder::Attention {
-            // Attention sort is a triage flow: archiving sinks the row and the
-            // cursor advances to the next item that needs attention. That path
-            // already lands selection on a live row, so it never showed the
-            // dead-pane/selection-swap jank the default sort did.
-            self.flat_items = self.build_flat_items();
-            self.select_top_attention(None);
-            // select_top_attention is a no-op when no session row is visible
-            // (the archived row sank into a collapsed Archived section and
-            // nothing else is left), which would strand `selected_session`
-            // on the now-invisible archived row and leave the cursor index
-            // past the shrunken list. Clamp and re-resolve, mirroring the
-            // non-Attention fallback below.
-            if self.selected_session.as_deref() == Some(id.as_str()) {
-                self.cursor = self.cursor.min(self.flat_items.len().saturating_sub(1));
-                self.update_selected();
-            }
-        } else {
-            // Advance to the next session instead of following the archived
-            // row into the Archived section: archiving reads as "I'm done
-            // with this one", so the cursor stays up in the active list and
-            // moves on. The preview retargets on its own: `render_preview`
-            // re-derives the capture target from `selected_session` every
-            // frame, the cache gates on a session-id mismatch, and the
-            // capture worker drops stale frames on retarget, so the pane
-            // tracks the new selection without the dead-pane flash that
-            // motivated the old follow-the-row behavior (#2025). The
-            // Archived section is not auto-revealed; its header already
-            // shows the updated count as feedback.
-            self.flat_items = self.build_flat_items();
-            match successor {
-                Some(next) => self.select_session_by_id(&next),
-                None => {
-                    // No other active session: clamp and let
-                    // `update_selected` resolve whatever sits at the cursor
-                    // now (typically the Archived section header).
-                    self.cursor = self.cursor.min(self.flat_items.len().saturating_sub(1));
-                    self.update_selected();
-                }
-            }
-        }
+        // The daemon tears the panes down (#1868) and stamps `archived_at`; the
+        // row, the section counts and the cursor placement follow from the
+        // canonical snapshot, which is why the decision above is remembered.
+        self.session_feed.submit(
+            id.clone(),
+            crate::daemon::SessionMutation::Archive(crate::daemon::UpdateArchiveBody {
+                archived: true,
+                kill_pane: true,
+            }),
+        )?;
+        self.pending_archive_cursor = Some(PendingArchiveCursor {
+            id,
+            archived: true,
+            successor,
+        });
         Ok(())
+    }
+    /// Preserve the shelf's collapsed state; teardown and relocation remain daemon-owned.
+    /// True when the runtime queued the Trash request.
+    pub(super) fn trash_session_by_id(&mut self, id: &str) -> bool {
+        let Some(epoch) = self.session_feed.applied_epoch().map(str::to_owned) else {
+            self.flash_status("Runtime unavailable; reopen Trash controls");
+            return false;
+        };
+        self.trash_session_by_id_at_epoch(id, epoch)
+    }
+
+    /// True when the runtime queued the Trash request.
+    pub(super) fn trash_session_by_id_at_epoch(
+        &mut self,
+        id: &str,
+        expected_epoch: String,
+    ) -> bool {
+        let Some(instance) = self
+            .get_instance(id)
+            .filter(|instance| !instance.is_trashed())
+        else {
+            return false;
+        };
+        let generation = instance.lifecycle_generation;
+        let profile = instance.source_profile.clone();
+        if let Err(error) = self.session_feed.submit_request(
+            id.to_owned(),
+            crate::tui::session_feed::SessionRequest::Trash {
+                body: crate::daemon::TrashSessionBody {
+                    kill_pane: true,
+                    expected_generation: Some(generation),
+                    expected_profile: Some(profile),
+                },
+                expected_epoch,
+            },
+        ) {
+            self.info_dialog = Some(InfoDialog::new(
+                "Could Not Trash Session",
+                &error.to_string(),
+            ));
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn retry_selected_trash(&mut self) {
+        let Some(instance) = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+            .filter(|instance| instance.has_pending_trash())
+        else {
+            return;
+        };
+        let id = instance.id.clone();
+        let Some(expected_epoch) = self.session_feed.applied_epoch().map(str::to_owned) else {
+            self.flash_status("Runtime unavailable; reopen Trash controls");
+            return;
+        };
+        let body = crate::daemon::TrashSessionBody {
+            kill_pane: true,
+            expected_generation: Some(instance.lifecycle_generation),
+            expected_profile: Some(instance.source_profile.clone()),
+        };
+        if let Err(error) = self.session_feed.submit_request(
+            id,
+            crate::tui::session_feed::SessionRequest::Trash {
+                body,
+                expected_epoch,
+            },
+        ) {
+            self.info_dialog = Some(InfoDialog::new("Could Not Retry Trash", &error.to_string()));
+        }
+    }
+
+    /// Restore the selected trashed session, clearing `trashed_at` so it
+    /// returns to its prior bucket. Flashes a hint when the selection is not trashed.
+    /// The session stays stopped (trash killed its panes); the user restarts
+    /// it with `e` like any stopped session. See #2489.
+    pub(super) fn restore_selected_from_trash(&mut self) {
+        let Some(id) = self
+            .selected_session
+            .clone()
+            .filter(|id| self.instances.get(id).is_some_and(|row| row.is_trashed()))
+        else {
+            self.flash_status("Select a session under Trash to restore it");
+            return;
+        };
+        if let Err(error) = self
+            .session_feed
+            .submit_request(id, crate::tui::session_feed::SessionRequest::Restore)
+        {
+            self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
+        }
+    }
+
+    /// Restore every trashed session back into its group. The synthetic Trash
+    /// section's "Restore All" bulk action: drives each row through the same
+    /// per-row `restore_selected_from_trash` (claim, off-lock worktree move,
+    /// untrash) so the claim/commit races (#2541) are handled identically to a
+    /// single restore. Each row's failure surfaces its own info dialog; the
+    /// last one wins, which is acceptable for a rare bulk recovery.
+    pub(super) fn restore_all_from_trash(&mut self) {
+        let mut ids: Vec<_> = self
+            .instances()
+            .filter(|row| {
+                row.is_trashed()
+                    && self
+                        .active_profile
+                        .as_ref()
+                        .is_none_or(|profile| *profile == row.source_profile)
+            })
+            .map(|row| row.id.clone())
+            .collect();
+        ids.sort();
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(error) = self.session_feed.submit_batch(
+            ids.into_iter()
+                .map(|id| (id, crate::tui::session_feed::SessionRequest::Restore)),
+        ) {
+            self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
+        }
+    }
+
+    /// Restore every archived row through the daemon. The section updates from
+    /// receipts and canonical snapshots, not from local storage writes.
+    pub(super) fn unarchive_all(&mut self) {
+        let requests = self
+            .instances
+            .values()
+            .filter(|row| row.is_archived() && !row.is_trashed())
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    crate::tui::session_feed::SessionRequest::Mutation(
+                        crate::daemon::SessionMutation::Archive(crate::daemon::UpdateArchiveBody {
+                            archived: false,
+                            kill_pane: true,
+                        }),
+                    ),
+                )
+            });
+        if let Err(error) = self.session_feed.submit_batch(requests) {
+            self.info_dialog = Some(InfoDialog::new("Restore Failed", &error.to_string()));
+        }
+    }
+
+    /// Escalation is discovered from the daemon snapshot, never a local deletion worker.
+    pub(super) fn failed_delete_forced(&self, instance: &Instance) -> Option<bool> {
+        if !self.session_feed.can_submit(&instance.id) {
+            return None;
+        }
+        self.session_feed
+            .applied_session(&instance.id)?
+            .failed_purge_forced
+    }
+
+    /// Purge authoritative trash rows with explicit, opt-in escalation and lifecycle guards.
+    pub(super) fn empty_trash_all(&mut self, force_failed: bool, drop_failed: bool) {
+        let mut requests = Vec::new();
+        for instance in self.instances().filter(|row| row.is_trashed()) {
+            if self
+                .active_profile
+                .as_ref()
+                .is_some_and(|profile| *profile != instance.source_profile)
+            {
+                continue;
+            }
+            let Some(row) = self.session_feed.applied_session(&instance.id) else {
+                continue;
+            };
+            let Some(trash_lifecycle_id) = row.trash_lifecycle_id.as_ref() else {
+                continue;
+            };
+            let Some(stamp) = row
+                .trashed_at
+                .as_ref()
+                .and_then(|stamp| crate::time::Timestamp::parse_rfc3339(stamp).ok())
+            else {
+                continue;
+            };
+            requests.push((
+                instance.id.clone(),
+                crate::tui::session_feed::SessionRequest::Purge(crate::daemon::DeleteSessionBody {
+                    expected_trash: true,
+                    expected_trashed_at: Some(stamp),
+                    expected_generation: Some(row.lifecycle_generation),
+                    expected_trash_lifecycle_id: Some(trash_lifecycle_id.clone()),
+                    use_cleanup_defaults: true,
+                    force_failed,
+                    drop_failed,
+                    keep_scratch: false,
+                    ..Default::default()
+                }),
+            ));
+        }
+        requests.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Err(error) = self.session_feed.submit_batch(requests) {
+            self.info_dialog = Some(InfoDialog::new("Could Not Empty Trash", &error.to_string()));
+        }
     }
 
     /// Collect the active (non-archived) session ids under the currently
@@ -1354,66 +1012,71 @@ impl HomeView {
             return Vec::new();
         };
         match self.group_by {
-            // Project headers are derived from each session's repo name and
-            // unified across profiles, narrowed only by the active profile
-            // filter, exactly as `build_flat_items_by_project` builds them.
-            crate::session::config::GroupByMode::Project => self
-                .instances
-                .iter()
-                .filter(|i| !i.is_archived())
-                .filter(|i| {
-                    self.active_profile
-                        .as_ref()
-                        .is_none_or(|p| &i.source_profile == p)
-                })
-                .filter(|i| super::project_group_name(i) == group_path)
-                .map(|i| i.id.clone())
-                .collect(),
-            // Manual groups can nest, so a session belongs when its path
-            // matches exactly or sits beneath the group. Scope to the group's
-            // owning profile the same way `delete_selected_group` does.
-            crate::session::config::GroupByMode::Manual => {
-                let prefix = format!("{}/", group_path);
+            // Repository headers are derived from each session's repo name and unified
+            // across profiles, narrowed only by the active profile filter, exactly as
+            // `build_flat_items_by_project` builds them. A nested Group header holds the
+            // sessions at or beneath its `repo/group` path.
+            crate::session::config::GroupByMode::Project => {
+                let prefix = format!("{group_path}/");
                 self.instances
-                    .iter()
-                    .filter(|i| !i.is_archived())
-                    .filter(|i| i.group_path == group_path || i.group_path.starts_with(&prefix))
+                    .values()
+                    .filter(|i| !i.is_archived() && !i.is_trashed())
                     .filter(|i| {
-                        self.selected_group_profile
+                        self.active_profile
                             .as_ref()
-                            .is_none_or(|p| p == &i.source_profile)
+                            .is_none_or(|p| &i.source_profile == p)
                     })
+                    .filter(|i| {
+                        let path = super::rows::project_view_path(i);
+                        path == group_path || path.starts_with(&prefix)
+                    })
+                    .map(|i| i.id.clone())
+                    .collect()
+            }
+            // Manual groups nest, so a session belongs when its path matches exactly or
+            // sits beneath the group; scoped to the owning profile the same way
+            // `delete_selected_group` does.
+            crate::session::config::GroupByMode::Group => {
+                let prefix = format!("{}/", group_path);
+                let is_member =
+                    group_membership(group_path, &prefix, self.selected_group_profile.as_deref());
+                self.instances
+                    .values()
+                    .filter(|i| !i.is_archived() && !i.is_trashed())
+                    .filter(|i| is_member(i))
                     .map(|i| i.id.clone())
                     .collect()
             }
         }
     }
 
-    /// Archive every active session under the selected group. Mirrors the
-    /// single-row archive path in `toggle_archive_at_cursor`: kill each pane
-    /// before flipping the archived bit, then reveal the Archived section so
-    /// the rows stay visible. Triggered behind a confirmation prompt, so there
-    /// is no further guard here.
+    /// Queue the group's archive before submitting any row.
     pub(super) fn archive_selected_group(&mut self) -> anyhow::Result<()> {
-        let ids = self.active_sessions_in_selected_group();
+        // Preserve the membership counted by the prompt.
+        let ids = match self.pending_archive_group_ids.take() {
+            Some(ids) => ids,
+            None => self.active_sessions_in_selected_group(),
+        };
+        // Removed and trashed sessions are no longer eligible.
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.instances.get(id).is_some_and(|i| !i.is_trashed()))
+            .collect();
         if ids.is_empty() {
             return Ok(());
         }
-        for inst in self.instances.iter().filter(|i| ids.contains(&i.id)) {
-            if let Err(e) = inst.kill() {
-                tracing::warn!("archive_selected_group: kill failed (continuing): {}", e);
-            }
-        }
-        self.bulk_apply_user_action(&ids, |inst| inst.archive())?;
+        self.session_feed.submit_batch(ids.into_iter().map(|id| {
+            (
+                id,
+                crate::tui::session_feed::SessionRequest::Mutation(
+                    crate::daemon::SessionMutation::Archive(crate::daemon::UpdateArchiveBody {
+                        archived: true,
+                        kill_pane: true,
+                    }),
+                ),
+            )
+        }))?;
         self.reveal_archived_section();
-        self.flat_items = self.build_flat_items();
-        // The project header vanishes once its last active member is archived
-        // (project headers are seeded from live sessions only), so the cursor's
-        // old index may now point past the list end; clamp and re-resolve.
-        if !self.flat_items.is_empty() && self.cursor >= self.flat_items.len() {
-            self.cursor = self.flat_items.len() - 1;
-        }
-        self.update_selected();
         Ok(())
     }
 }
@@ -1421,34 +1084,117 @@ impl HomeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::home::tests::{native_state, payload_bytes, request_with_headers};
+    use std::os::unix::fs::PermissionsExt;
 
-    // An Idle sandbox session whose container is still running is the #1927
-    // follow-up bug: the worktree dir is an active bind-mount source, so
-    // `git worktree move` fails with EBUSY. Before the fix this returned
-    // `None` (the rename proceeded and the move blew up with "fatal: failed
-    // to move"); it must now block with the sandbox-specific reason.
-    #[test]
-    fn idle_sandbox_with_running_container_blocks() {
-        assert_eq!(
-            worktree_rename_block(Status::Idle, true, true),
-            Some(WorktreeRenameBlock::SandboxContainer)
-        );
+    async fn check_worktree_edit(status: Status, sandboxed: bool, running: bool) {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::config::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = home.path().join("runtime-calls");
+        let running_path = home.path().join("running");
+        std::fs::write(&running_path, if running { "true" } else { "false" }).unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_TEST_RUNTIME_CALLS", calls.as_path()),
+            ("AOE_TEST_RUNNING", running_path.as_path()),
+        ]);
+        let script = bin.join("docker");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AOE_TEST_RUNTIME_CALLS\"\ncase \"$1 $2\" in\n 'container inspect') cat \"$AOE_TEST_RUNNING\";;\n *) exit 0;;\nesac\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let (repo_dir, _repo) = crate::git::test_support::init_repo();
+        let worktrees = tempfile::tempdir().unwrap();
+        let old_path = worktrees.path().join("old");
+        let new_path = worktrees.path().join("new");
+        let git = crate::git::GitWorktree::new(repo_dir.path().to_path_buf()).unwrap();
+        git.create_worktree("old", &old_path, true, None).unwrap();
+        git.unlock_worktree(&old_path);
+        let mut row = Instance::new("old", old_path.to_str().unwrap());
+        row.status = status;
+        row.group_path = "work".into();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "old".into(),
+            main_repo_path: repo_dir.path().to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        if sandboxed {
+            row.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "aoe-test", "container_name": "aoe-test",
+                }))
+                .unwrap(),
+            );
+        }
+        let id = row.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("worktree-edit", vec![row]);
+        let state = native_state(&["worktree-edit"]).await;
+        let before = payload_bytes("worktree-edit");
+        let (response_status, headers, body) = request_with_headers(
+            &state,
+            "PATCH",
+            &format!("/api/sessions/{id}/worktree-name"),
+            serde_json::json!({"name":"new", "rename_branch":false}),
+        )
+        .await;
+        if status.blocks_worktree_edit() || (sandboxed && running) {
+            assert_eq!(response_status, axum::http::StatusCode::CONFLICT);
+            assert_eq!(body["error"], "session_running");
+            assert_eq!(payload_bytes("worktree-edit"), before);
+            assert!(old_path.exists());
+            assert!(!new_path.exists());
+            if status.blocks_worktree_edit() {
+                assert!(
+                    !calls.exists(),
+                    "status admission precedes any container side effect"
+                );
+            } else {
+                let calls = std::fs::read_to_string(&calls).unwrap();
+                assert!(!calls.lines().any(|line| line.starts_with("rm ")));
+            }
+        } else {
+            assert!(response_status.is_success(), "{response_status}: {body}");
+            assert!(headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER));
+            assert!(!old_path.exists());
+            assert!(new_path.join(".git").exists());
+            let rows =
+                crate::server::test_support::load_instances_from_disk_for_test("worktree-edit");
+            let stored = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(std::path::Path::new(&stored.project_path), new_path);
+            assert_eq!(stored.group_path, "work");
+            assert_eq!(stored.worktree_info.as_ref().unwrap().branch, "old");
+            if sandboxed {
+                let calls = std::fs::read_to_string(&calls).unwrap();
+                assert!(calls
+                    .lines()
+                    .any(|line| line.starts_with("rm ") && !line.contains("--force")));
+            } else {
+                assert!(!calls.exists());
+            }
+        }
     }
 
-    #[test]
-    fn idle_sandbox_with_stopped_container_is_safe() {
-        // Stopping the session tears the container down, releasing the mount.
-        assert_eq!(worktree_rename_block(Status::Idle, true, false), None);
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn idle_sandbox_with_running_container_blocks() {
+        check_worktree_edit(Status::Idle, true, true).await;
     }
 
-    #[test]
-    fn idle_non_sandbox_is_safe() {
-        // No container, nothing holds the dir; the move proceeds.
-        assert_eq!(worktree_rename_block(Status::Idle, false, false), None);
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn idle_sandbox_with_stopped_container_is_safe() {
+        check_worktree_edit(Status::Idle, true, false).await;
     }
 
-    #[test]
-    fn active_status_blocks_as_active_agent() {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worktree_rename_block_checks_status_before_container() {
         for status in [
             Status::Running,
             Status::Waiting,
@@ -1456,21 +1202,9 @@ mod tests {
             Status::Creating,
             Status::Deleting,
         ] {
-            assert_eq!(
-                worktree_rename_block(status, false, false),
-                Some(WorktreeRenameBlock::ActiveAgent),
-                "{status:?} should block as ActiveAgent"
-            );
+            check_worktree_edit(status, true, true).await;
+            check_worktree_edit(status, false, false).await;
         }
-    }
-
-    #[test]
-    fn active_status_takes_precedence_over_container() {
-        // A busy agent reports as ActiveAgent even on a sandbox session with a
-        // live container; status is checked first.
-        assert_eq!(
-            worktree_rename_block(Status::Running, true, true),
-            Some(WorktreeRenameBlock::ActiveAgent)
-        );
+        check_worktree_edit(Status::Idle, false, false).await;
     }
 }

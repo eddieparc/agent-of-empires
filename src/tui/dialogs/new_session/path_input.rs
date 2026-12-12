@@ -20,22 +20,6 @@ fn char_to_byte_idx(value: &str, char_idx: usize) -> usize {
         .unwrap_or(value.len())
 }
 
-/// Replace the home directory prefix with `~` for display.
-pub(super) fn collapse_tilde(path: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy();
-        if let Some(rest) = path.strip_prefix(home_str.as_ref()) {
-            if rest.is_empty() {
-                return "~".to_string();
-            }
-            if rest.starts_with('/') {
-                return format!("~{}", rest);
-            }
-        }
-    }
-    path.to_string()
-}
-
 /// Expand a leading `~` or `~/...` to the user's home directory.
 /// Cross-platform via `dirs::home_dir()` (handles `USERPROFILE` on Windows).
 ///
@@ -48,7 +32,11 @@ pub(super) fn expand_tilde(path: &str) -> String {
         }
     } else if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
-            return home.join(rest).to_string_lossy().to_string();
+            // `join` replaces `home` with an absolute remainder, as in `~//tmp`.
+            return home
+                .join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .to_string();
         }
     }
     path.to_string()
@@ -69,7 +57,7 @@ fn path_completion_base(parent_prefix: &str) -> Option<PathBuf> {
     }
 
     if let Some(stripped) = trimmed.strip_prefix("~/") {
-        return dirs::home_dir().map(|home| home.join(stripped));
+        return dirs::home_dir().map(|home| home.join(stripped.trim_start_matches('/')));
     }
 
     Some(PathBuf::from(trimmed))

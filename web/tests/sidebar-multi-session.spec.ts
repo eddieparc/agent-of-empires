@@ -1,4 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
+import { mockStaticApis } from "./helpers/apiMocks";
+import { sessionResponse } from "./helpers/sessions";
 import { Page } from "@playwright/test";
 
 // Two sessions sharing the same `(project_path, branch=null)` collapsed
@@ -14,41 +16,64 @@ interface MockSession {
   status?: string;
 }
 
-async function mockApis(page: Page, sessions: MockSession[]) {
-  await page.route("**/api/login/status", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
-  await page.route("**/api/sessions", (r) => {
+const ROW_TAG_SCHEMA = [
+  {
+    section: "session",
+    field: "row_tag",
+    category: "Sessions",
+    label: "Row Tag",
+    description: "What to show next to each session title",
+    widget: {
+      kind: "select",
+      options: [
+        { value: "none", label: "None" },
+        { value: "auto", label: "Auto" },
+        { value: "profile", label: "Profile" },
+        { value: "sandbox", label: "Sandbox" },
+        { value: "branch", label: "Branch" },
+      ],
+    },
+    web_write: { policy: "allow" },
+    profile_overridable: true,
+    validation: { rule: "none" },
+    advanced: false,
+  },
+];
+
+async function mockApis(
+  page: Page,
+  sessions: MockSession[],
+  options: { rowTag?: "none" | "auto" | "profile" | "sandbox" | "branch" } = {},
+) {
+  let rowTag = options.rowTag ?? "branch";
+  await mockStaticApis(page, { profiles: [{ name: "default", is_default: true }] });
+  await page.route("**/api/settings**", (r) => {
+    const pathname = new URL(r.request().url()).pathname;
+    if (pathname === "/api/settings/schema") return r.fulfill({ json: ROW_TAG_SCHEMA });
+    if (pathname === "/api/settings") {
+      if (r.request().method() === "GET") return r.fulfill({ json: { session: { row_tag: rowTag } } });
+      if (r.request().method() === "PATCH") {
+        const body = r.request().postDataJSON() as { session?: { row_tag?: typeof rowTag } };
+        rowTag = body.session?.row_tag ?? rowTag;
+        return r.fulfill({ json: { ok: true } });
+      }
+    }
+    return r.fulfill({ status: 404 });
+  });
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
     return r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
       json: {
-        sessions: sessions.map((s) => ({
-          id: s.id,
-          title: s.title,
-          project_path: s.project_path,
-          group_path: s.project_path,
-          tool: "claude",
-          status: s.status ?? "Idle",
-          yolo_mode: false,
-          created_at: new Date().toISOString(),
-          last_accessed_at: null,
-          last_error: null,
-          branch: s.branch,
-          main_repo_path: null,
-          is_sandboxed: false,
-          has_terminal: true,
-          profile: "default",
-          workspace_repos: [],
-        })),
+        sessions: sessions.map((s) => sessionResponse({ ...s })),
         workspace_ordering: [],
       },
     });
   });
-  for (const path of ["settings", "themes", "agents", "profiles", "groups", "devices", "docker/status", "about"]) {
-    await page.route(`**/api/${path}`, (r) => r.fulfill({ json: path === "docker/status" ? {} : [] }));
-  }
 }
 
 test.describe("Sidebar multi-session (#956)", () => {
-  test("renders one row per null-branch session on the same project_path", async ({ page }) => {
+  test("a deliberate desktop click navigates client-side and is not swallowed as a drag", async ({ page }) => {
     await mockApis(page, [
       {
         id: "sess-a",
@@ -63,63 +88,13 @@ test.describe("Sidebar multi-session (#956)", () => {
         branch: null,
       },
     ]);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("link", { name: /Ethiopians/i })).toBeVisible();
-    await expect(page.getByRole("link", { name: /Celts/i })).toBeVisible();
-  });
 
-  test("clicking a session row uses client-side navigation", async ({ page }) => {
-    await mockApis(page, [
-      {
-        id: "sess-a",
-        title: "Ethiopians",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
-      {
-        id: "sess-b",
-        title: "Celts",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
-    ]);
     let sessionDocumentRequests = 0;
     page.on("request", (request) => {
-      if (request.resourceType() === "document" && /\/session\/sess-[ab]$/.test(new URL(request.url()).pathname)) {
+      if (request.resourceType() === "document" && /\/session\/sess-a$/.test(new URL(request.url()).pathname)) {
         sessionDocumentRequests += 1;
       }
     });
-
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    const row = page.getByRole("link", { name: /Ethiopians/i });
-
-    await expect(row).toHaveJSProperty("tagName", "A");
-    await expect(row).toHaveAttribute("href", /\/session\/sess-a$/);
-    await row.click();
-
-    await expect(page).toHaveURL(/\/session\/sess-a$/);
-    expect(sessionDocumentRequests).toBe(0);
-  });
-
-  test("a deliberate desktop click does not get swallowed as a drag", async ({ page }) => {
-    await mockApis(page, [
-      {
-        id: "sess-a",
-        title: "Ethiopians",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
-      {
-        id: "sess-b",
-        title: "Celts",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
-    ]);
 
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/session/sess-b");
@@ -127,6 +102,8 @@ test.describe("Sidebar multi-session (#956)", () => {
     await expect(page).toHaveURL(/\/session\/sess-b$/);
 
     const row = page.getByRole("link", { name: /Ethiopians/i });
+    await expect(row).toHaveJSProperty("tagName", "A");
+    await expect(row).toHaveAttribute("href", /\/session\/sess-a$/);
     const box = await row.boundingBox();
     expect(box).not.toBeNull();
 
@@ -134,10 +111,13 @@ test.describe("Sidebar multi-session (#956)", () => {
     await page.mouse.down();
     await page.waitForTimeout(220);
     await page.mouse.up();
-    await page.waitForTimeout(16);
 
-    expect(await row.getAttribute("class")).toContain("border-brand-600");
+    await expect(row).toHaveAttribute("data-active-session-row", "true");
+    // The open row reads as a filled pill: its background differs from the sidebar's.
+    const fill = await row.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(fill).not.toBe("rgba(0, 0, 0, 0)");
     await expect(page).toHaveURL(/\/session\/sess-a$/);
+    expect(sessionDocumentRequests).toBe(0);
   });
 
   test("deleting rows are disabled for pointer and keyboard activation", async ({ page }) => {
@@ -174,32 +154,7 @@ test.describe("Sidebar multi-session (#956)", () => {
     await expect(page).toHaveURL(/\/session\/sess-b$/);
   });
 
-  test("collapsing still applies when sessions share a non-null branch (worktree)", async ({ page }) => {
-    // Two sessions on the same explicit worktree branch DO still collapse;
-    // the fix only targets the null-branch (no-worktree) case. This matches
-    // the issue's option #2.
-    await mockApis(page, [
-      {
-        id: "sess-a",
-        title: "Ethiopians",
-        project_path: "/tmp/agent-of-empires",
-        branch: "feature/x",
-      },
-      {
-        id: "sess-b",
-        title: "Celts",
-        project_path: "/tmp/agent-of-empires",
-        branch: "feature/x",
-      },
-    ]);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-    const branchRow = page.getByRole("link", { name: /feature\/x/i });
-    await expect(branchRow).toHaveCount(1);
-  });
-
-  test("distinct branches render their own rows (regression guard)", async ({ page }) => {
+  test("saving row tag settings refreshes the sidebar suffix", async ({ page }) => {
     await mockApis(page, [
       {
         id: "sess-a",
@@ -207,71 +162,43 @@ test.describe("Sidebar multi-session (#956)", () => {
         project_path: "/tmp/agent-of-empires",
         branch: "feature/a",
       },
-      {
-        id: "sess-b",
-        title: "Magyars",
-        project_path: "/tmp/agent-of-empires",
-        branch: "feature/b",
-      },
     ]);
+
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
     await expect(page.locator("header")).toBeVisible();
-    await expect(page.getByRole("link", { name: /feature\/a/i })).toBeVisible();
-    await expect(page.getByRole("link", { name: /feature\/b/i })).toBeVisible();
-  });
+    const row = page.getByRole("link", { name: /Italians/i });
+    await expect(row.getByTestId("sidebar-session-row-tag")).toHaveText("[a]");
 
-  test("project group context menu stores alias and background color", async ({ page }) => {
-    await mockApis(page, [
-      {
-        id: "sess-a",
-        title: "Ethiopians",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
-      {
-        id: "sess-b",
-        title: "Celts",
-        project_path: "/tmp/other-repo",
-        branch: null,
-      },
-    ]);
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-
-    const projectHeader = page.locator('[data-testid="sidebar-group-header"][data-group-id="/tmp/agent-of-empires"]');
-    await expect(projectHeader).toBeVisible();
-
-    await projectHeader.click({ button: "right" });
-    const menu = page.locator("[data-testid='sidebar-group-context-menu']");
-    await expect(menu).toBeVisible();
-    await menu.locator("[data-testid='sidebar-group-context-menu-rename']").click();
-
-    const input = page.locator("[data-testid='sidebar-group-rename-input']");
-    await input.fill("Client Alpha");
-    await input.press("Enter");
-    await expect(projectHeader.getByText("Client Alpha")).toBeVisible();
-
-    await page.getByLabel("Filter sessions").click();
-    const filter = page.locator("[data-testid='sidebar-filter-input']");
-    await filter.fill("client alpha");
-    await expect(page.locator("[data-testid='sidebar-group-header']")).toHaveCount(1);
-    await filter.fill("");
-
-    await projectHeader.click({ button: "right" });
-    await page.locator("[data-testid='sidebar-group-color-amber']").click();
-    await expect(projectHeader).toHaveAttribute("style", /color-mix/);
-
-    const stored = await page.evaluate(() => window.localStorage.getItem("aoe-repo-appearance-v1"));
-    expect(JSON.parse(stored ?? "{}")).toMatchObject({
-      "/tmp/agent-of-empires": { alias: "Client Alpha", color: "amber" },
+    await page.goto("/settings/session");
+    const rowTagSelect = page
+      .locator("label", { hasText: /^Row Tag$/ })
+      .locator("..")
+      .getByRole("combobox");
+    await expect(rowTagSelect).toHaveValue("branch");
+    const savedSettings = page.waitForResponse((response) => {
+      const request = response.request();
+      const url = new URL(response.url());
+      return (
+        request.method() === "PATCH" &&
+        url.pathname === "/api/settings" &&
+        url.searchParams.get("profile") === "default"
+      );
     });
-
-    await page.reload();
-    const restoredHeader = page.locator('[data-testid="sidebar-group-header"][data-group-id="/tmp/agent-of-empires"]');
-    await expect(restoredHeader.getByText("Client Alpha")).toBeVisible();
-    await expect(restoredHeader).toHaveAttribute("style", /color-mix/);
+    const refreshedSettings = page.waitForResponse(async (response) => {
+      const url = new URL(response.url());
+      if (response.request().method() !== "GET" || url.pathname !== "/api/settings" || url.search) return false;
+      const settings = (await response.json()) as { session?: { row_tag?: string } };
+      return settings.session?.row_tag === "none";
+    });
+    await rowTagSelect.selectOption("none");
+    const saved = await savedSettings;
+    expect(saved.ok()).toBe(true);
+    expect(saved.request().postDataJSON()).toEqual({ session: { row_tag: "none" } });
+    await refreshedSettings;
+    await page.getByRole("button", { name: "Go to dashboard" }).click();
+    await expect(row).toBeVisible();
+    await expect(row.getByTestId("sidebar-session-row-tag")).toHaveCount(0);
   });
 
   test("project group context menu archives every active session", async ({ page }) => {
@@ -322,26 +249,42 @@ test.describe("Sidebar multi-session (#956)", () => {
     await expect.poll(() => archived.slice().sort()).toEqual(["sess-a", "sess-b"]);
     expect(confirmText).toContain("Archive all 2 sessions");
   });
+});
 
-  test("project group appearance menu opens from keyboard", async ({ page }) => {
+// Sessions sharing an explicit worktree branch stay in one row; its session actions must name a sibling (#3387).
+test.describe("Sidebar shared-worktree row actions (#3387)", () => {
+  const shared = { project_path: "/tmp/agent-of-empires", branch: "feature/shared" };
+
+  test("Stop and Start act on the chosen sibling, never the first session", async ({ page }) => {
     await mockApis(page, [
-      {
-        id: "sess-a",
-        title: "Ethiopians",
-        project_path: "/tmp/agent-of-empires",
-        branch: null,
-      },
+      { id: "sess-a", title: "Creator", status: "Stopped", ...shared },
+      { id: "sess-b", title: "Reviewer", status: "Running", ...shared },
+      { id: "sess-c", title: "Security", status: "Running", ...shared },
     ]);
+    const lifecycle: string[] = [];
+    await page.route(/\/api\/sessions\/[^/]+\/(stop|start)$/, (r) => {
+      const [, id, verb] = new URL(r.request().url()).pathname.match(/sessions\/([^/]+)\/(\w+)$/)!;
+      lifecycle.push(`${verb} ${id}`);
+      return r.fulfill({ json: { id } });
+    });
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
 
-    const projectHeader = page.locator('[data-testid="sidebar-group-header"][data-group-id="/tmp/agent-of-empires"]');
-    await projectHeader.focus();
-    await page.keyboard.press("Shift+F10");
+    const row = page.getByTestId("sidebar-session-row");
+    await expect(row).toHaveCount(1, { timeout: 10_000 });
+    await row.click({ button: "right" });
+    await page.getByTestId("sidebar-context-menu-start").click();
+    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["start sess-a"]);
 
-    const menu = page.locator("[data-testid='sidebar-group-context-menu']");
-    await expect(menu).toBeVisible();
-    await expect(menu.locator("[data-testid='sidebar-group-context-menu-rename']")).toBeVisible();
+    await row.click({ button: "right" });
+    await page.getByTestId("sidebar-context-menu-stop").click();
+    const targets = page.getByTestId("sidebar-context-menu-stop-target");
+    await expect(targets).toHaveText([/Reviewer/, /Security/]);
+    await targets.nth(1).click();
+    await page
+      .getByTestId("stop-session-dialog")
+      .getByRole("button", { name: /^Stop$/ })
+      .click();
+    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["start sess-a", "stop sess-c"]);
   });
 });

@@ -1,76 +1,85 @@
-//! Locate a structured view daemon (`aoe serve`) the client should talk to.
-//!
-//! Resolution order:
-//!
-//! 1. `AOE_DAEMON_URL` env var (paired with `AOE_DAEMON_TOKEN`). Env
-//!    is preferred over CLI flags so the token never leaks via `ps`.
-//! 2. Local daemon: `<app_dir>/serve.url` + a live `<app_dir>/serve.pid`.
-//!    The loopback alternate is preferred over the primary line so
-//!    clients on the same box don't round-trip through a tunnel.
-//!
-//! Returns `Err(NoLocalDaemon)` when neither resolves.
-//! [`super::daemon_manager::require_daemon`] wraps this with a
-//! health-check on the env override and a friendlier no-daemon error
-//! variant whose message tells the user how to start one.
+//! Native endpoint discovery: explicit remote URL, otherwise the local Unix API.
 
 use std::env;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::cli::serve::{daemon_pid, read_serve_urls};
+use crate::cli::serve::daemon_pid;
+use crate::daemon::{DaemonEndpoint, Source};
 
-/// A located daemon endpoint. `base_url` carries no query string so it
-/// is safe to log; the auth token (if any) travels separately and is
-/// applied as an `Authorization: Bearer` header by [`super::http`] and
-/// as a `?token=` query for the WebSocket handshake by [`super::ws`].
-#[derive(Debug, Clone)]
-pub struct DaemonEndpoint {
-    /// Bare base URL (`http://127.0.0.1:8080`). No trailing slash, no
-    /// query string.
-    pub base_url: String,
-    /// Bearer token. `None` when the daemon was started with
-    /// `--no-auth`, or when `AOE_DAEMON_URL` is set without
-    /// `AOE_DAEMON_TOKEN`.
-    pub token: Option<String>,
-    pub source: Source,
+/// Resolve the local dashboard origin without coupling the transport value to disk.
+pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
+    let dashboard_url = crate::cli::serve::read_serve_urls()
+        .into_iter()
+        .next()
+        .map(|entry| entry.url);
+    crate::daemon::local_unix_endpoint(path, dashboard_url)
 }
 
-impl DaemonEndpoint {
-    /// Same base URL, scheme rewritten to `ws://` / `wss://` so a
-    /// caller can hand it to `tokio_tungstenite::connect_async`.
-    pub fn ws_base_url(&self) -> String {
-        http_to_ws(&self.base_url)
+/// Explicit TCP credentials require HTTPS or a direct loopback transport.
+pub(crate) fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
+    if endpoint.unix_path().is_some() || !transport_is_safe_for_passphrase(&endpoint.base_url) {
+        return None;
     }
+    env_passphrase_override()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// `AOE_DAEMON_URL` env var.
-    Env,
-    /// Read from `<app_dir>/serve.url`.
-    LocalDaemon,
+/// Cache CLI login credentials separately for each explicit TCP endpoint.
+pub(crate) fn session_cache_dir(endpoint: &DaemonEndpoint) -> Option<PathBuf> {
+    resolved_passphrase(endpoint)?;
+    let app_dir = crate::session::get_app_dir().ok()?;
+    Some(
+        app_dir
+            .join("remote-passphrase-sessions")
+            .join(remote_cache_key(&endpoint.base_url)),
+    )
+}
+
+/// Filesystem-safe cache key for a remote endpoint's base URL. A character
+/// substitution would let two distinct hostnames collide (`foo-bar.com` and
+/// `foo_bar.com` both sanitize to `foo_bar_com`), sharing one endpoint's
+/// cached session with another's, so this hashes the whole URL instead.
+fn remote_cache_key(base_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(base_url.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn env_passphrase_override() -> Option<String> {
+    let value = env::var("AOE_DAEMON_PASSPHRASE").ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Passphrases require HTTPS or loopback to avoid exposing them in transit.
+fn transport_is_safe_for_passphrase(base_url: &str) -> bool {
+    base_url.starts_with("https://") || is_loopback(base_url)
 }
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
-    #[error(
-        "no local structured view daemon is running; start one with `aoe serve` or set AOE_DAEMON_URL"
-    )]
+    #[error("no local daemon is running; start one with `aoe serve --core-only`")]
     NoLocalDaemon,
-    #[error("serve.url is empty or malformed; restart `aoe serve` to refresh it")]
-    Malformed,
+    #[error("the local daemon socket path could not be resolved")]
+    LocalPath,
+    #[error("the local daemon is not ready; reconnect explicitly after resolving its failure")]
+    Unreachable,
 }
 
-/// Locate a daemon endpoint via env override or local serve files.
 pub fn discover() -> Result<DaemonEndpoint, DiscoveryError> {
-    if let Some(endpoint) = discover_env() {
-        return Ok(endpoint);
-    }
-    discover_local()
+    discover_env().map_or_else(discover_local, Ok)
 }
 
-/// `AOE_DAEMON_URL` (+ optional `AOE_DAEMON_TOKEN`). Returns `None`
-/// when the env var is unset or empty.
+/// Make `--daemon-url` retarget every later `discover_env` call.
+///
+/// # Safety
+/// Call before any other thread reads the environment.
+pub unsafe fn export_daemon_url(url: &str) {
+    // SAFETY: forwarded to the caller.
+    unsafe { env::set_var("AOE_DAEMON_URL", url) };
+}
+
 pub fn discover_env() -> Option<DaemonEndpoint> {
     let url = env::var("AOE_DAEMON_URL").ok()?;
     let url = url.trim();
@@ -79,173 +88,159 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
     }
     let token = env::var("AOE_DAEMON_TOKEN")
         .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    Some(DaemonEndpoint {
-        base_url: trim_query(url).trim_end_matches('/').to_string(),
-        token,
-        source: Source::Env,
-    })
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+    let dashboard_url = env::var("AOE_DASHBOARD_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .filter(|url| !url.is_empty());
+    Some(
+        // A `?token=` in the URL is stripped: the credential belongs in
+        // AOE_DAEMON_TOKEN, and a query would make the base URL unusable as
+        // a request target.
+        DaemonEndpoint::new(
+            trim_query(url).trim_end_matches('/').to_string(),
+            token,
+            Source::Env,
+        )
+        .with_dashboard_url(dashboard_url),
+    )
 }
 
-/// Local serve daemon discovery. Returns `Err(NoLocalDaemon)` when no
-/// live daemon is found.
 pub fn discover_local() -> Result<DaemonEndpoint, DiscoveryError> {
     if daemon_pid().is_none() {
         return Err(DiscoveryError::NoLocalDaemon);
     }
-    let urls = read_serve_urls();
-    if urls.is_empty() {
-        return Err(DiscoveryError::NoLocalDaemon);
-    }
-    let pick = urls
-        .iter()
-        .find(|u| is_loopback(&u.url))
-        .or_else(|| urls.first())
-        .ok_or(DiscoveryError::Malformed)?;
-    let token = extract_token(&pick.url).map(str::to_string);
-    let base_url = trim_query(&pick.url).trim_end_matches('/').to_string();
-    if base_url.is_empty() {
-        return Err(DiscoveryError::Malformed);
-    }
-    Ok(DaemonEndpoint {
-        base_url,
-        token,
-        source: Source::LocalDaemon,
-    })
+    let path = crate::daemon::host_transport::local_socket_path()
+        .map_err(|_| DiscoveryError::LocalPath)?;
+    Ok(local_unix_endpoint(path))
 }
 
 fn is_loopback(url: &str) -> bool {
-    let host = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url)
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("");
-    host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    crate::daemon::is_loopback_url(&parsed)
 }
 
 fn trim_query(url: &str) -> &str {
     url.split_once('?').map(|(u, _)| u).unwrap_or(url)
 }
 
-fn extract_token(url: &str) -> Option<&str> {
-    let query = url.split_once('?').map(|(_, q)| q)?;
-    for pair in query.split('&') {
-        if let Some(rest) = pair.strip_prefix("token=") {
-            if rest.is_empty() {
-                return None;
-            }
-            return Some(rest);
-        }
-    }
-    None
-}
-
-fn http_to_ws(http_url: &str) -> String {
-    if let Some(rest) = http_url.strip_prefix("https://") {
-        return format!("wss://{rest}");
-    }
-    if let Some(rest) = http_url.strip_prefix("http://") {
-        return format!("ws://{rest}");
-    }
-    http_url.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
 
+    /// Local dashboard links use the published origin, not the API placeholder.
     #[test]
-    fn extract_token_simple() {
+    #[serial]
+    fn local_daemon_separates_transport_from_the_dashboard_origin() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+
+        let core_only = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
+        assert!(
+            core_only.dashboard_url().is_none(),
+            "a core-only daemon serves no dashboard to navigate to"
+        );
+
+        let app_dir = crate::session::get_app_dir().expect("app dir");
+        std::fs::write(
+            app_dir.join("serve.url"),
+            "http://127.0.0.1:7777/?token=secret\nlocalhost\thttp://127.0.0.1:7777/\n",
+        )
+        .expect("publish the web daemon URL");
+        let web = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
         assert_eq!(
-            extract_token("http://localhost:8080/?token=abc123"),
-            Some("abc123")
+            web.dashboard_url(),
+            Some("http://127.0.0.1:7777/?token=secret")
         );
     }
 
     #[test]
-    fn extract_token_none_when_missing() {
-        assert_eq!(extract_token("http://localhost:8080/"), None);
-        assert_eq!(extract_token("http://localhost:8080/?foo=bar"), None);
-    }
-
-    #[test]
-    fn extract_token_none_when_empty() {
-        assert_eq!(extract_token("http://localhost:8080/?token="), None);
-    }
-
-    #[test]
-    fn extract_token_multi_param() {
-        assert_eq!(
-            extract_token("http://localhost:8080/?foo=bar&token=zzz"),
-            Some("zzz")
-        );
-    }
-
-    #[test]
-    fn trim_query_strips_query_string() {
-        assert_eq!(
-            trim_query("http://localhost:8080/?token=abc"),
-            "http://localhost:8080/"
-        );
-        assert_eq!(
-            trim_query("http://localhost:8080/"),
-            "http://localhost:8080/"
-        );
-    }
-
-    #[test]
-    fn http_to_ws_handles_both_schemes() {
-        assert_eq!(http_to_ws("http://127.0.0.1:8080"), "ws://127.0.0.1:8080");
-        assert_eq!(
-            http_to_ws("https://remote.example.com"),
-            "wss://remote.example.com"
-        );
-        assert_eq!(http_to_ws("ws://already"), "ws://already");
-    }
-
-    #[test]
-    fn is_loopback_matches_localhost_variants() {
-        assert!(is_loopback("http://127.0.0.1:8080"));
-        assert!(is_loopback("http://localhost:8081/"));
-        assert!(is_loopback("http://[::1]:8080"));
-        assert!(!is_loopback("https://example.com"));
-        assert!(!is_loopback("http://192.168.1.50:8080"));
-    }
-
-    // Env-touching tests must run serially; cargo test runs in
-    // parallel by default and set_var races with the unset cases.
-    #[test]
-    #[serial_test::serial]
-    fn discover_env_returns_none_when_unset() {
-        unsafe {
-            std::env::remove_var("AOE_DAEMON_URL");
-            std::env::remove_var("AOE_DAEMON_TOKEN");
-        }
-        assert!(discover_env().is_none());
-    }
-
-    #[test]
-    #[serial_test::serial]
+    #[serial]
     fn discover_env_parses_url_and_token() {
-        unsafe {
-            std::env::set_var(
+        {
+            let _env = crate::session::test_support::EnvGuard::unset(&[
+                "AOE_DAEMON_URL",
+                "AOE_DAEMON_TOKEN",
+            ]);
+            assert!(discover_env().is_none());
+        }
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            (
                 "AOE_DAEMON_URL",
                 "https://remote.example.com:9000/?token=zzz",
-            );
-            std::env::set_var("AOE_DAEMON_TOKEN", "real-token");
-        }
+            ),
+            ("AOE_DAEMON_TOKEN", "real-token"),
+        ]);
         let endpoint = discover_env().expect("env override should resolve");
-        // ENV override strips the query string defensively even though
-        // tokens should travel via AOE_DAEMON_TOKEN, not the URL.
+        // Stripped defensively: the token belongs in AOE_DAEMON_TOKEN.
         assert_eq!(endpoint.base_url, "https://remote.example.com:9000");
-        assert_eq!(endpoint.token.as_deref(), Some("real-token"));
+        assert_eq!(endpoint.bearer_token(), Some("real-token"));
         assert_eq!(endpoint.source, Source::Env);
-        unsafe {
-            std::env::remove_var("AOE_DAEMON_URL");
-            std::env::remove_var("AOE_DAEMON_TOKEN");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn passphrase_override_respects_transport_and_skips_unix_ownership() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let env =
+            crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_PASSPHRASE", "from-env")]);
+        for (url, allowed) in [
+            ("http://127.0.0.1:8080", true),
+            ("http://[::1]:8080", true),
+            ("http://localhost:8080", true),
+            ("https://remote.example.com", true),
+            ("http://remote.example.com", false),
+            ("ftp://remote.example.com", false),
+        ] {
+            let endpoint = DaemonEndpoint::new(url.into(), None, Source::Env);
+            assert_eq!(
+                resolved_passphrase(&endpoint).as_deref(),
+                allowed.then_some("from-env"),
+                "{url}"
+            );
         }
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("serve.passphrase"), "from-file").unwrap();
+        let unix = local_unix_endpoint(app.join("daemon.sock"));
+        assert_eq!(resolved_passphrase(&unix), None);
+        assert_eq!(session_cache_dir(&unix), None);
+        drop(env);
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        for source in [Source::LocalDaemon, Source::Env] {
+            let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, source);
+            assert_eq!(resolved_passphrase(&endpoint), None);
+            assert_eq!(session_cache_dir(&endpoint), None);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn session_cache_dir_is_keyed_by_url_for_remote_endpoint_with_a_passphrase() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_DAEMON_PASSPHRASE", "hunter2"),
+            ("HOME", home.path().to_str().unwrap()),
+            (
+                "XDG_CONFIG_HOME",
+                home.path().join(".config").to_str().unwrap(),
+            ),
+        ]);
+        let endpoint = DaemonEndpoint::new("https://remote.example.com".into(), None, Source::Env);
+        let dir = session_cache_dir(&endpoint)
+            .expect("a remote endpoint with a usable passphrase should cache");
+        assert!(dir.starts_with(crate::session::get_app_dir().unwrap()));
+        assert_eq!(
+            dir.file_name().unwrap().to_str().unwrap(),
+            remote_cache_key("https://remote.example.com")
+        );
+
+        // A different URL must not collide with the first one's cache.
+        let other = DaemonEndpoint::new("https://other.example.com".into(), None, Source::Env);
+        assert_ne!(session_cache_dir(&other), session_cache_dir(&endpoint));
     }
 }

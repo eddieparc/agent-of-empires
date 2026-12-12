@@ -1,3 +1,5 @@
+import { useEffect, useRef } from "react";
+import { CARD } from "../../lib/surfaces";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
 import {
   CollapsibleSection,
@@ -8,30 +10,28 @@ import {
   TextField,
   ToggleField,
 } from "./FormFields";
+import type { RowLabel } from "./rowLabel";
 import { CUSTOM_SETTINGS_WIDGETS } from "./customWidgetRegistry";
+import { SettingRow, type ControlPlacement } from "./SettingRow";
+import { CronField, DynamicSelectField, ObjectListField } from "./StructuredWidgets";
 
 interface Props {
-  /** Config section name (e.g. "sandbox"). */
   section: string;
-  /** Full schema descriptor list from `GET /api/settings/schema`. */
   schema: SettingsFieldDescriptor[];
-  /** Current values for this section (from the effective config JSON). */
   values: Record<string, unknown>;
-  /** Persist one field. Mirrors `saveField`'s (section, field, value) shape;
-   *  passing `null` clears a profile override server-side. May be async
-   *  (returns Promise<boolean>) or sync. */
+  /** Persist one field; `null` clears a profile override. May be sync or async. */
   onSaveField: (section: string, field: string, value: unknown) => unknown;
-  /** Subtitle for the auto-generated "Advanced" fold. */
   advancedSubtitle?: string;
-  /** Section-level post-save hook, run once after any field in this section
-   *  saves successfully. Used by the acp section to refresh `serverAbout`
-   *  (consumed live by ToolCards / the composer); widget-specific effects
-   *  (e.g. theme repaint) live in the custom widget itself, not here. */
+  /** Runs once after any field in this section saves successfully. */
   onAfterSave?: (descriptor: SettingsFieldDescriptor, value: unknown) => Promise<void> | void;
+  /** A settings-search jump: scroll to and highlight the field, opening Advanced if needed. */
+  focusRequest?: { section: string; field: string; nonce: number } | null;
+  /** CityHall curation: an allowlist and a denylist of field names. */
+  onlyFields?: readonly string[];
+  hideFields?: readonly string[];
 }
 
-/** Client-side list-entry validator derived from the server's validation rule,
- *  purely a UX nicety; the server is authoritative either way. */
+/** Client-side list-entry check mirroring the server rule. */
 function listValidator(validation: SettingsValidation): ((value: string) => string | null) | undefined {
   switch (validation.rule) {
     case "volume_list":
@@ -40,83 +40,88 @@ function listValidator(validation: SettingsValidation): ((value: string) => stri
       return (v) =>
         /^[A-Za-z_][A-Za-z0-9_]*(=.*)?$/.test(v) ? null : "Must be KEY or KEY=VALUE (letters, digits, underscores)";
     case "port_mapping_list":
-      return (v) => (/^\d+:\d+$/.test(v) ? null : "Must be port:port (e.g. 3000:3000)");
+      return (v) =>
+        /^\d+:\d+$/.test(v) && v.split(":").every((p) => Number(p) <= 65535)
+          ? null
+          : "Must be port:port, ports up to 65535 (e.g. 3000:3000)";
+    case "volume_ignore_list":
+      return (v) =>
+        v.trim() === "" || v.startsWith("/") || /[:\\\0]/.test(v) || v.split("/").includes("..")
+          ? "Must be a relative path without ':', '\\', or '..' segments"
+          : null;
     default:
       return undefined;
   }
 }
 
-/** Global-only fields are shown but not profile-overridable; surface that so a
- *  per-profile edit does not look profile-scoped when it is not. */
-function describe(d: SettingsFieldDescriptor): string {
-  if (d.profile_overridable) return d.description;
-  const note = "Applies to all profiles (not profile-overridable).";
-  return d.description ? `${d.description} ${note}` : note;
+/** Custom widgets that edit a map or many values, so they need the row's full width. */
+const WIDE_CUSTOM_WIDGETS = new Set(["logging-targets", "smart-rename-model", "acp-defaults"]);
+
+/** Composites the row names as a group: they have no single control for the label to focus. */
+function isGroup(d: SettingsFieldDescriptor): boolean {
+  const w = d.widget;
+  return w.kind === "list" || w.kind === "object_list" || (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id));
 }
 
-/** Visible placeholder for a `custom` widget whose `id` has no registered web
- *  component. Rendering this (rather than silently dropping the field) keeps a
- *  schema/web mismatch obvious instead of letting a setting vanish. */
+function placement(d: SettingsFieldDescriptor): ControlPlacement {
+  const w = d.widget;
+  switch (w.kind) {
+    case "toggle":
+      return "toggle";
+    case "list":
+    case "object_list":
+      return "block";
+    case "text":
+      return w.multiline ? "block" : "inline";
+    case "custom":
+      return WIDE_CUSTOM_WIDGETS.has(w.id) || !CUSTOM_SETTINGS_WIDGETS[w.id] ? "block" : "inline";
+    default:
+      return "inline";
+  }
+}
+
+/** Keeps a schema/web mismatch visible instead of silently dropping the field. */
 function UnsupportedCustomWidget({ d, id }: { d: SettingsFieldDescriptor; id: string }) {
   return (
-    <div className="text-xs text-status-error bg-status-error/10 rounded-lg p-3">
+    <div className="text-xs md:text-meta text-status-error bg-status-error/10 rounded-lg p-3">
       No web control registered for "{d.label}" (custom widget "{id}"). Edit it from the TUI or <code>config.toml</code>
       .
     </div>
   );
 }
 
-/** Render one schema-backed field with the matching FormFields control. */
 function renderField(
   d: SettingsFieldDescriptor,
   values: Record<string, unknown>,
   save: (value: unknown) => Promise<boolean>,
+  row: RowLabel,
 ) {
   const raw = values[d.field];
-  const description = describe(d);
   const widget = d.widget;
+  const common = { label: d.label, row };
+  const str = typeof raw === "string" ? raw : "";
 
   switch (widget.kind) {
     case "toggle":
-      return (
-        <ToggleField
-          key={d.field}
-          label={d.label}
-          description={description}
-          checked={typeof raw === "boolean" ? raw : false}
-          onChange={save}
-        />
-      );
+      return <ToggleField key={d.field} {...common} checked={typeof raw === "boolean" ? raw : false} onChange={save} />;
     case "text":
       return (
         <TextField
           key={d.field}
-          label={d.label}
-          description={description}
-          value={typeof raw === "string" ? raw : ""}
+          {...common}
+          value={str}
           onChange={(v) => save(v)}
           mono={widget.mono}
           multiline={widget.multiline}
         />
       );
     case "optional_text":
-      return (
-        <TextField
-          key={d.field}
-          label={d.label}
-          description={description}
-          value={typeof raw === "string" ? raw : ""}
-          // Empty clears the value (and the override, server-side).
-          onChange={(v) => save(v || null)}
-          mono={widget.mono}
-        />
-      );
+      return <TextField key={d.field} {...common} value={str} onChange={(v) => save(v || null)} mono={widget.mono} />;
     case "number":
       return (
         <NumberField
           key={d.field}
-          label={d.label}
-          description={description}
+          {...common}
           value={typeof raw === "number" ? raw : 0}
           onChange={save}
           min={widget.min}
@@ -127,8 +132,7 @@ function renderField(
       return (
         <SliderField
           key={d.field}
-          label={d.label}
-          description={description}
+          row={row}
           value={typeof raw === "number" ? raw : widget.min}
           onChange={save}
           min={widget.min}
@@ -140,8 +144,7 @@ function renderField(
       return (
         <SelectField
           key={d.field}
-          label={d.label}
-          description={description}
+          {...common}
           value={typeof raw === "string" ? raw : (widget.options[0]?.value ?? "")}
           onChange={save}
           options={widget.options}
@@ -151,11 +154,39 @@ function renderField(
       return (
         <ListField
           key={d.field}
-          label={d.label}
-          description={description}
+          {...common}
           items={Array.isArray(raw) ? (raw as string[]) : []}
           onChange={save}
           validate={listValidator(d.validation)}
+        />
+      );
+    case "dynamic_select":
+      return (
+        <DynamicSelectField
+          key={d.field}
+          row={row}
+          section={d.section}
+          source={widget.source}
+          dependsOn={widget.depends_on ?? []}
+          sectionValues={values}
+          value={str}
+          onChange={save}
+        />
+      );
+    case "cron":
+      return <CronField key={d.field} {...common} value={str} onChange={save} />;
+    case "object_list":
+      return (
+        <ObjectListField
+          key={d.field}
+          row={row}
+          section={d.section}
+          idField={widget.id_field}
+          fields={widget.fields}
+          minItems={widget.min_items}
+          maxItems={widget.max_items}
+          items={Array.isArray(raw) ? (raw as Record<string, unknown>[]) : []}
+          onChange={save}
         />
       );
     case "custom": {
@@ -163,35 +194,71 @@ function renderField(
       if (!Widget) {
         return <UnsupportedCustomWidget key={d.field} d={d} id={widget.id} />;
       }
-      return <Widget key={d.field} descriptor={{ ...d, description }} value={raw} save={save} />;
+      return <Widget key={d.field} descriptor={d} row={row} value={raw} save={save} />;
     }
   }
 }
 
-/**
- * Generic schema-driven renderer for one settings section (#1692). Builds the
- * form rows from `GET /api/settings/schema` instead of hand-written per-field
- * JSX, so adding a config field surfaces here automatically. Fields the
- * dashboard may not write (`local_only`) are skipped; `advanced` fields are
- * grouped under an "Advanced" fold to match the TUI. `custom` widgets render
- * via the custom-widget registry (`customWidgets.tsx`).
- */
-export function SchemaSection({ section, schema, values, onSaveField, advancedSubtitle, onAfterSave }: Props) {
-  const fields = schema.filter((d) => d.section === section && d.web_write.policy !== "local_only");
-  const primary = fields.filter((d) => !d.advanced);
-  const advanced = fields.filter((d) => d.advanced);
+/** Schema-driven form for one settings section; `local_only` fields are skipped, `advanced` and `tui_only` ones folded. */
+export function SchemaSection({
+  section,
+  schema,
+  values,
+  onSaveField,
+  advancedSubtitle,
+  onAfterSave,
+  focusRequest,
+  onlyFields,
+  hideFields,
+}: Props) {
+  const fields = schema.filter(
+    (d) =>
+      d.section === section &&
+      d.web_write.policy !== "local_only" &&
+      (!onlyFields || onlyFields.includes(d.field)) &&
+      !hideFields?.includes(d.field),
+  );
+  const primary = fields.filter((d) => !d.advanced && !d.tui_only);
+  const advanced = fields.filter((d) => d.advanced && !d.tui_only);
+  const tuiOnly = fields.filter((d) => d.tui_only);
 
-  // Wrap onSaveField so a successful save in this section runs the optional
-  // section-level hook once. Custom widgets receive this same `save`, so their
-  // own success-gated effects compose with it.
+  const targetField = focusRequest && focusRequest.section === section ? focusRequest.field : null;
+  const targetAdvanced = !!targetField && advanced.some((d) => d.field === targetField);
+  const targetTuiOnly = !!targetField && tuiOnly.some((d) => d.field === targetField);
+  const targetRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!targetField || !targetRef.current) return;
+    const el = targetRef.current;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    const raf = requestAnimationFrame(() =>
+      el.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" }),
+    );
+    return () => cancelAnimationFrame(raf);
+  }, [targetField]);
+
+  const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode) => {
+    const isTarget = d.field === targetField;
+    return (
+      <div
+        key={d.field}
+        ref={isTarget ? targetRef : undefined}
+        data-settings-field={`${d.section}.${d.field}`}
+        className={isTarget ? "animate-settings-highlight" : undefined}
+      >
+        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)}>
+          {(row) => node(row)}
+        </SettingRow>
+      </div>
+    );
+  };
+
   const makeSave =
     (d: SettingsFieldDescriptor) =>
     async (value: unknown): Promise<boolean> => {
       const result = onSaveField(d.section, d.field, value);
       const ok = result instanceof Promise ? await result : result !== false;
-      // The setting is already persisted; a failing post-save hook (e.g. a
-      // serverAbout refresh that errors) must not turn a successful save into
-      // a failed one.
+      // The setting is already persisted, so a failing hook must not report failure.
       if (ok && onAfterSave) {
         try {
           await onAfterSave(d, value);
@@ -204,10 +271,30 @@ export function SchemaSection({ section, schema, values, onSaveField, advancedSu
 
   return (
     <div className="space-y-4">
-      {primary.map((d) => renderField(d, values, makeSave(d)))}
+      {primary.length > 0 && (
+        // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
+        <div className={CARD}>
+          <div className="divide-y divide-surface-700/40">
+            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+          </div>
+        </div>
+      )}
       {advanced.length > 0 && (
-        <CollapsibleSection title="Advanced" subtitle={advancedSubtitle}>
-          {advanced.map((d) => renderField(d, values, makeSave(d)))}
+        <CollapsibleSection title="Advanced" subtitle={advancedSubtitle} defaultOpen={targetAdvanced}>
+          <div className="divide-y divide-surface-700/40">
+            {advanced.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+          </div>
+        </CollapsibleSection>
+      )}
+      {tuiOnly.length > 0 && (
+        <CollapsibleSection
+          title="Terminal UI"
+          subtitle="Only the aoe terminal app reads these; they do not change this dashboard."
+          defaultOpen={targetTuiOnly}
+        >
+          <div className="divide-y divide-surface-700/40">
+            {tuiOnly.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+          </div>
         </CollapsibleSection>
       )}
     </div>

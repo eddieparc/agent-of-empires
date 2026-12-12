@@ -9,9 +9,17 @@ use crate::tui::components::checkbox::{checkbox_line, CheckboxStyle};
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::styles::Theme;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupDeleteAction {
+    MoveToParent,
+    #[default]
+    MoveToDefault,
+    DeleteSessions,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GroupDeleteOptions {
-    pub delete_sessions: bool,
+    pub action: GroupDeleteAction,
     pub delete_worktrees: bool,
     pub force_delete_worktrees: bool,
     pub delete_branches: bool,
@@ -40,12 +48,20 @@ impl GroupDeleteOptionsDialog {
         has_managed_worktrees: bool,
         has_containers: bool,
     ) -> Self {
+        let action = if group_path.contains('/') {
+            GroupDeleteAction::MoveToParent
+        } else {
+            GroupDeleteAction::MoveToDefault
+        };
         Self {
             group_path,
             session_count,
             has_managed_worktrees,
             has_containers,
-            options: GroupDeleteOptions::default(),
+            options: GroupDeleteOptions {
+                action,
+                ..Default::default()
+            },
             focused_field: 0,
             focusable_rects: Vec::new(),
             hover: HoverState::default(),
@@ -53,13 +69,7 @@ impl GroupDeleteOptionsDialog {
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<GroupDeleteOptions>> {
-        let pos = ratatui::layout::Position::from((col, row));
-        let hit = self
-            .focusable_rects
-            .iter()
-            .find(|(_, rect)| rect.contains(pos))
-            .map(|(field, _)| *field)?;
-        self.focused_field = hit;
+        self.focused_field = super::hit(&self.focusable_rects, col, row)?;
         self.toggle_focused_field();
         Some(DialogResult::Continue)
     }
@@ -73,20 +83,34 @@ impl GroupDeleteOptionsDialog {
         self.hover.update(col, row, &rects)
     }
 
-    /// Mirror the Space-key branch's per-field toggle / radio logic so a
-    /// click produces byte-identical state changes.
+    fn actions(&self) -> &[GroupDeleteAction] {
+        if self.group_path.contains('/') {
+            &[
+                GroupDeleteAction::MoveToParent,
+                GroupDeleteAction::MoveToDefault,
+                GroupDeleteAction::DeleteSessions,
+            ]
+        } else {
+            &[
+                GroupDeleteAction::MoveToDefault,
+                GroupDeleteAction::DeleteSessions,
+            ]
+        }
+    }
+
     fn toggle_focused_field(&mut self) {
+        if let Some(action) = self.actions().get(self.focused_field).copied() {
+            if action == GroupDeleteAction::DeleteSessions {
+                self.options.action = action;
+            } else {
+                self.options = GroupDeleteOptions {
+                    action,
+                    ..Default::default()
+                };
+            }
+            return;
+        }
         match self.focused_field {
-            0 => {
-                self.options.delete_sessions = false;
-                self.options.delete_worktrees = false;
-                self.options.force_delete_worktrees = false;
-                self.options.delete_branches = false;
-                self.options.delete_containers = false;
-            }
-            1 => {
-                self.options.delete_sessions = true;
-            }
             f if Some(f) == self.worktree_field_index() => {
                 self.options.delete_worktrees = !self.options.delete_worktrees;
                 if !self.options.delete_worktrees {
@@ -107,10 +131,10 @@ impl GroupDeleteOptionsDialog {
     }
 
     fn max_field(&self) -> usize {
-        if !self.options.delete_sessions {
-            return 2; // move(0), delete(1)
+        let mut count = self.actions().len();
+        if self.options.action != GroupDeleteAction::DeleteSessions {
+            return count;
         }
-        let mut count = 2; // move(0), delete(1)
         if self.has_managed_worktrees {
             count += 2; // worktree checkbox + branch checkbox
             if self.options.delete_worktrees {
@@ -124,39 +148,35 @@ impl GroupDeleteOptionsDialog {
     }
 
     fn worktree_field_index(&self) -> Option<usize> {
-        if self.options.delete_sessions && self.has_managed_worktrees {
-            Some(2)
+        if self.options.action == GroupDeleteAction::DeleteSessions && self.has_managed_worktrees {
+            Some(self.actions().len())
         } else {
             None
         }
     }
 
     fn force_field_index(&self) -> Option<usize> {
-        if self.options.delete_sessions
+        if self.options.action == GroupDeleteAction::DeleteSessions
             && self.has_managed_worktrees
             && self.options.delete_worktrees
         {
-            Some(3)
+            Some(self.actions().len() + 1)
         } else {
             None
         }
     }
 
     fn branch_field_index(&self) -> Option<usize> {
-        if self.options.delete_sessions && self.has_managed_worktrees {
-            if self.options.delete_worktrees {
-                Some(4) // after force checkbox
-            } else {
-                Some(3)
-            }
+        if self.options.action == GroupDeleteAction::DeleteSessions && self.has_managed_worktrees {
+            Some(self.actions().len() + 1 + usize::from(self.options.delete_worktrees))
         } else {
             None
         }
     }
 
     fn container_field_index(&self) -> Option<usize> {
-        if self.options.delete_sessions && self.has_containers {
-            let base = 2;
+        if self.options.action == GroupDeleteAction::DeleteSessions && self.has_containers {
+            let base = self.actions().len();
             let mut offset = 0;
             if self.has_managed_worktrees {
                 offset += 2; // worktree + branch
@@ -174,34 +194,17 @@ impl GroupDeleteOptionsDialog {
         match key.code {
             KeyCode::Esc => DialogResult::Cancel,
             KeyCode::Enter => DialogResult::Submit(self.options.clone()),
-            KeyCode::Tab => {
-                self.focused_field = (self.focused_field + 1) % self.max_field();
+            KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => {
+                self.focused_field =
+                    super::cycle_focus(self.focused_field, self.max_field(), false);
                 DialogResult::Continue
             }
-            KeyCode::BackTab => {
-                let max = self.max_field();
-                self.focused_field = if self.focused_field == 0 {
-                    max - 1
-                } else {
-                    self.focused_field - 1
-                };
+            KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => {
+                self.focused_field = super::cycle_focus(self.focused_field, self.max_field(), true);
                 DialogResult::Continue
             }
             KeyCode::Char(' ') => {
                 self.toggle_focused_field();
-                DialogResult::Continue
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                let max = self.max_field();
-                self.focused_field = if self.focused_field == 0 {
-                    max - 1
-                } else {
-                    self.focused_field - 1
-                };
-                DialogResult::Continue
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.focused_field = (self.focused_field + 1) % self.max_field();
                 DialogResult::Continue
             }
             _ => DialogResult::Continue,
@@ -210,11 +213,12 @@ impl GroupDeleteOptionsDialog {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.focusable_rects.clear();
-        let show_worktree_option = self.options.delete_sessions && self.has_managed_worktrees;
+        let deleting = self.options.action == GroupDeleteAction::DeleteSessions;
+        let show_worktree_option = deleting && self.has_managed_worktrees;
         let show_force_option = show_worktree_option && self.options.delete_worktrees;
-        let show_container_option = self.options.delete_sessions && self.has_containers;
+        let show_container_option = deleting && self.has_containers;
         let dialog_width = 50;
-        let mut dialog_height = 11; // Base height
+        let mut dialog_height = 9 + self.actions().len() as u16;
         if show_worktree_option {
             dialog_height += 2; // worktree + branch checkboxes
             if show_force_option {
@@ -225,26 +229,15 @@ impl GroupDeleteOptionsDialog {
             dialog_height += 1;
         }
 
-        let dialog_area = super::centered_rect(area, dialog_width, dialog_height);
-
-        frame.render_widget(Clear, dialog_area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.error))
-            .title(" Delete Group ")
-            .title_style(Style::default().fg(theme.error).bold());
-
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
+        let block = super::toned_dialog_block(" Delete Group ", theme.error, theme.error);
+        let (_, inner) =
+            super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
 
         let mut constraints = vec![
             Constraint::Length(2), // Group info
             Constraint::Length(1), // Spacer
-            Constraint::Length(1), // Move option
-            Constraint::Length(1), // Delete option
         ];
+        constraints.extend(self.actions().iter().map(|_| Constraint::Length(1)));
         if show_worktree_option {
             constraints.push(Constraint::Length(1)); // Worktree checkbox
             if show_force_option {
@@ -282,44 +275,35 @@ impl GroupDeleteOptionsDialog {
         ]);
         frame.render_widget(Paragraph::new(info_line), chunks[0]);
 
-        // Move sessions option
-        let move_focused = self.focused_field == 0;
-        let move_selected = !self.options.delete_sessions;
-        let move_radio = if move_selected { "(•)" } else { "( )" };
-        let move_style = if move_focused {
-            Style::default().fg(theme.accent).underlined()
-        } else if move_selected {
-            Style::default().fg(theme.accent)
-        } else {
-            Style::default().fg(theme.dimmed)
-        };
-        let move_line = Line::from(vec![
-            Span::styled(move_radio, move_style),
-            Span::styled(" Move sessions to default group", move_style),
-        ]);
-        frame.render_widget(Paragraph::new(move_line), chunks[2]);
-        self.focusable_rects.push((0, chunks[2]));
-
-        // Delete sessions option
-        let delete_focused = self.focused_field == 1;
-        let delete_selected = self.options.delete_sessions;
-        let delete_radio = if delete_selected { "(•)" } else { "( )" };
-        let delete_style = if delete_focused {
-            Style::default().fg(theme.error).underlined()
-        } else if delete_selected {
-            Style::default().fg(theme.error)
-        } else {
-            Style::default().fg(theme.dimmed)
-        };
-        let delete_line = Line::from(vec![
-            Span::styled(delete_radio, delete_style),
-            Span::styled(" Delete all sessions", delete_style),
-        ]);
-        frame.render_widget(Paragraph::new(delete_line), chunks[3]);
-        self.focusable_rects.push((1, chunks[3]));
-
-        // Track current chunk index for optional checkboxes
-        let mut next_chunk = 4;
+        for (index, action) in self.actions().iter().enumerate() {
+            let focused = self.focused_field == index;
+            let selected = self.options.action == *action;
+            let radio = if selected { "(•)" } else { "( )" };
+            let color = if *action == GroupDeleteAction::DeleteSessions {
+                theme.error
+            } else {
+                theme.accent
+            };
+            let style = if focused {
+                Style::default().fg(color).underlined()
+            } else if selected {
+                Style::default().fg(color)
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            let label = match action {
+                GroupDeleteAction::MoveToParent => " Move sessions to parent group",
+                GroupDeleteAction::MoveToDefault => " Move sessions to default group",
+                GroupDeleteAction::DeleteSessions => " Delete all sessions",
+            };
+            let line = Line::from(vec![Span::styled(radio, style), Span::styled(label, style)]);
+            frame.render_widget(Paragraph::new(line), chunks[index + 2]);
+        }
+        let action_count = self.actions().len();
+        for index in 0..action_count {
+            self.focusable_rects.push((index, chunks[index + 2]));
+        }
+        let mut next_chunk = action_count + 2;
 
         let style = CheckboxStyle::delete_group(theme);
 
@@ -422,381 +406,258 @@ impl GroupDeleteOptionsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
+    use crate::tui::dialogs::test_keys::{key, shift_key};
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+    /// A dialog over a 3-session group, with or without worktrees and
+    /// containers among those sessions.
+    fn dialog(worktrees: bool, containers: bool) -> GroupDeleteOptionsDialog {
+        GroupDeleteOptionsDialog::new("work".to_string(), 3, worktrees, containers)
     }
 
-    fn shift_key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::SHIFT)
-    }
-
-    fn dialog() -> GroupDeleteOptionsDialog {
-        GroupDeleteOptionsDialog::new("work".to_string(), 3, false, false)
-    }
-
-    fn dialog_with_worktrees() -> GroupDeleteOptionsDialog {
-        GroupDeleteOptionsDialog::new("work".to_string(), 3, true, false)
-    }
-
-    fn dialog_with_containers() -> GroupDeleteOptionsDialog {
-        GroupDeleteOptionsDialog::new("work".to_string(), 3, false, true)
-    }
-
-    fn dialog_with_both() -> GroupDeleteOptionsDialog {
-        GroupDeleteOptionsDialog::new("work".to_string(), 3, true, true)
+    /// The same, already switched to delete (the mode that reveals the
+    /// per-resource checkboxes).
+    fn deleting(worktrees: bool, containers: bool) -> GroupDeleteOptionsDialog {
+        let mut d = dialog(worktrees, containers);
+        d.options.action = GroupDeleteAction::DeleteSessions;
+        d
     }
 
     #[test]
-    fn test_default_options() {
-        let options = GroupDeleteOptions::default();
-        assert!(!options.delete_sessions);
-        assert!(!options.delete_worktrees);
-        assert!(!options.force_delete_worktrees);
-        assert!(!options.delete_branches);
-        assert!(!options.delete_containers);
-    }
-
-    #[test]
-    fn test_esc_cancels() {
-        let mut dialog = dialog();
-        let result = dialog.handle_key(key(KeyCode::Esc));
-        assert!(matches!(result, DialogResult::Cancel));
-    }
-
-    #[test]
-    fn test_enter_confirms() {
-        let mut dialog = dialog();
-        let result = dialog.handle_key(key(KeyCode::Enter));
-        assert!(matches!(result, DialogResult::Submit(_)));
-    }
-
-    #[test]
-    fn test_default_is_move() {
-        let mut dialog = dialog();
-        let result = dialog.handle_key(key(KeyCode::Enter));
-        match result {
-            DialogResult::Submit(opts) => {
-                assert!(!opts.delete_sessions);
+    fn enter_submits_and_defaults_to_moving_the_sessions() {
+        let mut d = dialog(false, false);
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancel
+        ));
+        for (path, action) in [
+            ("work", GroupDeleteAction::MoveToDefault),
+            ("work/projects", GroupDeleteAction::MoveToParent),
+            ("work/projects/feature", GroupDeleteAction::MoveToParent),
+        ] {
+            let mut d = GroupDeleteOptionsDialog::new(path.to_string(), 3, false, false);
+            match d.handle_key(key(KeyCode::Enter)) {
+                DialogResult::Submit(opts) => assert_eq!(opts.action, action),
+                _ => panic!("expected Submit"),
             }
-            _ => panic!("Expected Submit"),
         }
-    }
 
-    #[test]
-    fn test_tab_cycles_fields() {
-        let mut dialog = dialog();
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_backtab_cycles_reverse() {
-        let mut dialog = dialog();
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(shift_key(KeyCode::BackTab));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(shift_key(KeyCode::BackTab));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_space_selects_delete() {
-        let mut dialog = dialog();
-        dialog.handle_key(key(KeyCode::Tab)); // Move to delete option
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(dialog.options.delete_sessions);
-    }
-
-    #[test]
-    fn test_space_selects_move() {
-        let mut dialog = dialog();
-        dialog.options.delete_sessions = true;
-        dialog.focused_field = 0;
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_sessions);
-    }
-
-    #[test]
-    fn test_worktree_checkbox_appears_when_delete_selected() {
-        let mut dialog = dialog_with_worktrees();
-        assert_eq!(dialog.max_field(), 2); // No worktree option yet
-
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.max_field(), 4); // Now worktree + branch options are available
-    }
-
-    #[test]
-    fn test_worktree_checkbox_toggle() {
-        let mut dialog = dialog_with_worktrees();
-        dialog.options.delete_sessions = true;
-        dialog.focused_field = 2;
-        assert!(!dialog.options.delete_worktrees);
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(dialog.options.delete_worktrees);
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_worktrees);
-    }
-
-    #[test]
-    fn test_tab_includes_worktree_when_delete_selected() {
-        let mut dialog = dialog_with_worktrees();
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 2); // worktree checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 3); // branch checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_up_down_navigation() {
-        let mut dialog = dialog();
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Down));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(key(KeyCode::Up));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_jk_navigation() {
-        let mut dialog = dialog();
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Char('j')));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(key(KeyCode::Char('k')));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_submit_with_delete_and_worktrees() {
-        let mut dialog = dialog_with_worktrees();
-        dialog.options.delete_sessions = true;
-        dialog.options.delete_worktrees = true;
-
-        let result = dialog.handle_key(key(KeyCode::Enter));
-        match result {
+        let mut d = deleting(true, true);
+        d.options.delete_worktrees = true;
+        d.options.force_delete_worktrees = true;
+        d.options.delete_branches = true;
+        d.options.delete_containers = true;
+        match d.handle_key(key(KeyCode::Enter)) {
             DialogResult::Submit(opts) => {
-                assert!(opts.delete_sessions);
-                assert!(opts.delete_worktrees);
-            }
-            _ => panic!("Expected Submit"),
-        }
-    }
-
-    #[test]
-    fn test_selecting_move_clears_delete_worktrees() {
-        let mut dialog = dialog_with_worktrees();
-        dialog.options.delete_sessions = true;
-        dialog.options.delete_worktrees = true;
-        dialog.options.force_delete_worktrees = true;
-        dialog.options.delete_branches = true;
-        dialog.focused_field = 0;
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_sessions);
-        assert!(!dialog.options.delete_worktrees);
-        assert!(!dialog.options.force_delete_worktrees);
-        assert!(!dialog.options.delete_branches);
-    }
-
-    #[test]
-    fn test_selecting_move_clears_delete_containers() {
-        let mut dialog = dialog_with_containers();
-        dialog.options.delete_sessions = true;
-        dialog.options.delete_containers = true;
-        dialog.focused_field = 0;
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_sessions);
-        assert!(!dialog.options.delete_containers);
-    }
-
-    #[test]
-    fn test_container_checkbox_appears_when_delete_selected() {
-        let mut dialog = dialog_with_containers();
-        assert_eq!(dialog.max_field(), 2); // No container option yet
-
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.max_field(), 3); // Now container option is available
-    }
-
-    #[test]
-    fn test_container_checkbox_toggle() {
-        let mut dialog = dialog_with_containers();
-        dialog.options.delete_sessions = true;
-        dialog.focused_field = 2; // Container is at index 2 when no worktrees
-        assert!(!dialog.options.delete_containers);
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(dialog.options.delete_containers);
-
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_containers);
-    }
-
-    #[test]
-    fn test_tab_includes_container_when_delete_selected() {
-        let mut dialog = dialog_with_containers();
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 1);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 2); // Container checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 0);
-    }
-
-    #[test]
-    fn test_both_checkboxes_when_delete_selected() {
-        let mut dialog = dialog_with_both();
-        assert_eq!(dialog.max_field(), 2); // No checkboxes yet
-
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.max_field(), 5); // worktree + branch + container checkboxes
-    }
-
-    #[test]
-    fn test_tab_includes_both_checkboxes() {
-        let mut dialog = dialog_with_both();
-        dialog.options.delete_sessions = true;
-        assert_eq!(dialog.focused_field, 0);
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 1); // Delete option
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 2); // Worktree checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 3); // Branch checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 4); // Container checkbox
-
-        dialog.handle_key(key(KeyCode::Tab));
-        assert_eq!(dialog.focused_field, 0); // Wrap around
-    }
-
-    #[test]
-    fn test_container_checkbox_at_correct_index_with_worktrees() {
-        let mut dialog = dialog_with_both();
-        dialog.options.delete_sessions = true;
-
-        // Worktree is at index 2
-        assert_eq!(dialog.worktree_field_index(), Some(2));
-        // Branch is at index 3 (after worktree)
-        assert_eq!(dialog.branch_field_index(), Some(3));
-        // Container is at index 4 (after branch)
-        assert_eq!(dialog.container_field_index(), Some(4));
-    }
-
-    #[test]
-    fn test_container_checkbox_at_correct_index_without_worktrees() {
-        let mut dialog = dialog_with_containers();
-        dialog.options.delete_sessions = true;
-
-        // No worktree
-        assert_eq!(dialog.worktree_field_index(), None);
-        // Container is at index 2
-        assert_eq!(dialog.container_field_index(), Some(2));
-    }
-
-    #[test]
-    fn test_submit_with_all_options() {
-        let mut dialog = dialog_with_both();
-        dialog.options.delete_sessions = true;
-        dialog.options.delete_worktrees = true;
-        dialog.options.force_delete_worktrees = true;
-        dialog.options.delete_branches = true;
-        dialog.options.delete_containers = true;
-
-        let result = dialog.handle_key(key(KeyCode::Enter));
-        match result {
-            DialogResult::Submit(opts) => {
-                assert!(opts.delete_sessions);
+                assert_eq!(opts.action, GroupDeleteAction::DeleteSessions);
                 assert!(opts.delete_worktrees);
                 assert!(opts.force_delete_worktrees);
                 assert!(opts.delete_branches);
                 assert!(opts.delete_containers);
             }
-            _ => panic!("Expected Submit"),
+            _ => panic!("expected Submit"),
         }
     }
 
     #[test]
-    fn test_selecting_move_clears_all_options() {
-        let mut dialog = dialog_with_both();
-        dialog.options.delete_sessions = true;
-        dialog.options.delete_worktrees = true;
-        dialog.options.force_delete_worktrees = true;
-        dialog.options.delete_branches = true;
-        dialog.options.delete_containers = true;
-        dialog.focused_field = 0;
+    fn every_navigation_key_moves_between_the_visible_rows() {
+        for (forward, back) in [
+            (key(KeyCode::Tab), shift_key(KeyCode::BackTab)),
+            (key(KeyCode::Down), key(KeyCode::Up)),
+            (key(KeyCode::Char('j')), key(KeyCode::Char('k'))),
+        ] {
+            let mut d = dialog(false, false);
+            d.handle_key(forward);
+            assert_eq!(d.focused_field, 1);
+            d.handle_key(back);
+            assert_eq!(d.focused_field, 0);
+        }
 
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_sessions);
-        assert!(!dialog.options.delete_worktrees);
-        assert!(!dialog.options.force_delete_worktrees);
-        assert!(!dialog.options.delete_branches);
-        assert!(!dialog.options.delete_containers);
+        // Tab wraps through however many checkbox rows the group's resources
+        // and the delete mode expose.
+        for (worktrees, containers, last) in [(true, false, 3), (false, true, 2), (true, true, 4)] {
+            let mut d = deleting(worktrees, containers);
+            for expected in 1..=last {
+                d.handle_key(key(KeyCode::Tab));
+                assert_eq!(d.focused_field, expected, "{worktrees} {containers}");
+            }
+            d.handle_key(key(KeyCode::Tab));
+            assert_eq!(d.focused_field, 0, "wraps");
+        }
     }
 
     #[test]
-    fn hover_highlights_row_without_moving_focus() {
-        // Stage focusable rects manually; the real ones come from render().
-        let mut dialog = dialog();
-        dialog.focusable_rects = vec![(0, Rect::new(2, 4, 40, 1)), (1, Rect::new(2, 5, 40, 1))];
-        dialog.focused_field = 0;
+    fn checkbox_rows_appear_only_while_deleting_and_keep_their_order() {
+        // Move mode offers the two mode rows alone.
+        for (worktrees, containers, deleting_max) in
+            [(true, false, 4), (false, true, 3), (true, true, 5)]
+        {
+            let mut d = dialog(worktrees, containers);
+            assert_eq!(d.max_field(), 2, "move mode has no checkboxes");
+            d.options.action = GroupDeleteAction::DeleteSessions;
+            assert_eq!(d.max_field(), deleting_max);
+        }
 
-        // Over the delete row: highlight it, focus unchanged.
-        assert!(dialog.handle_hover(5, 5));
-        assert_eq!(dialog.hover.current(), Some(Rect::new(2, 5, 40, 1)));
-        assert_eq!(dialog.focused_field, 0, "hover must not move focus");
+        let d = deleting(true, true);
+        assert_eq!(d.worktree_field_index(), Some(2));
+        assert_eq!(d.branch_field_index(), Some(3));
+        assert_eq!(d.container_field_index(), Some(4));
 
-        // Off all rows clears the highlight.
-        assert!(dialog.handle_hover(99, 99));
-        assert_eq!(dialog.hover.current(), None);
+        let d = deleting(false, true);
+        assert_eq!(d.worktree_field_index(), None);
+        assert_eq!(d.container_field_index(), Some(2));
     }
 
     #[test]
-    fn test_branch_checkbox_toggle() {
-        let mut dialog = dialog_with_worktrees();
-        dialog.options.delete_sessions = true;
-        dialog.focused_field = 3; // Branch checkbox
-        assert!(!dialog.options.delete_branches);
+    fn space_toggles_the_focused_row() {
+        // Mode row 1 switches to delete; row 0 switches back.
+        let mut d = dialog(false, false);
+        d.handle_key(key(KeyCode::Tab));
+        d.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(d.options.action, GroupDeleteAction::DeleteSessions);
+        d.focused_field = 0;
+        d.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(d.options.action, GroupDeleteAction::MoveToDefault);
 
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(dialog.options.delete_branches);
+        // (worktrees, containers, focused row, the option it owns)
+        type ToggleCase = (bool, bool, usize, fn(&GroupDeleteOptions) -> bool);
+        let rows: &[ToggleCase] = &[
+            (true, false, 2, |o| o.delete_worktrees),
+            (true, false, 3, |o| o.delete_branches),
+            (false, true, 2, |o| o.delete_containers),
+        ];
+        for (worktrees, containers, field, read) in rows {
+            let mut d = deleting(*worktrees, *containers);
+            d.focused_field = *field;
+            assert!(!read(&d.options));
+            d.handle_key(key(KeyCode::Char(' ')));
+            assert!(read(&d.options), "row {field}");
+            d.handle_key(key(KeyCode::Char(' ')));
+            assert!(!read(&d.options), "row {field}");
+        }
+    }
 
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.options.delete_branches);
+    #[test]
+    fn switching_back_to_move_clears_every_delete_option() {
+        for (path, field, action) in [
+            ("work", 0, GroupDeleteAction::MoveToDefault),
+            ("work/projects", 0, GroupDeleteAction::MoveToParent),
+            ("work/projects", 1, GroupDeleteAction::MoveToDefault),
+        ] {
+            let mut d = GroupDeleteOptionsDialog::new(path.to_string(), 3, true, true);
+            d.options = GroupDeleteOptions {
+                action: GroupDeleteAction::DeleteSessions,
+                delete_worktrees: true,
+                force_delete_worktrees: true,
+                delete_branches: true,
+                delete_containers: true,
+            };
+            d.focused_field = field;
+
+            d.handle_key(key(KeyCode::Char(' ')));
+            assert_eq!(d.options.action, action);
+            assert!(!d.options.delete_worktrees);
+            assert!(!d.options.force_delete_worktrees);
+            assert!(!d.options.delete_branches);
+            assert!(!d.options.delete_containers);
+            assert_eq!(d.max_field(), d.actions().len());
+        }
+    }
+
+    #[test]
+    fn subgroup_actions_render_in_order_and_clicks_select_them() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut d = GroupDeleteOptionsDialog::new("work/projects".to_string(), 3, true, true);
+        let theme = crate::tui::styles::load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for (index, label) in [
+            "(•) Move sessions to parent group",
+            "( ) Move sessions to default group",
+            "( ) Delete all sessions",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (field, rect) = d.focusable_rects[index];
+            assert_eq!(field, index);
+            let line: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect();
+            assert!(line.starts_with(label), "{line:?}");
+            assert_eq!(rect.y, d.focusable_rects[0].1.y + index as u16);
+        }
+
+        for (index, action) in [
+            (1, GroupDeleteAction::MoveToDefault),
+            (2, GroupDeleteAction::DeleteSessions),
+            (0, GroupDeleteAction::MoveToParent),
+        ] {
+            let (_, rect) = d.focusable_rects[index];
+            assert!(matches!(
+                d.handle_click(rect.x, rect.y),
+                Some(DialogResult::Continue)
+            ));
+            match d.handle_key(key(KeyCode::Enter)) {
+                DialogResult::Submit(options) => assert_eq!(options.action, action),
+                _ => panic!("expected Submit"),
+            }
+        }
+    }
+
+    #[test]
+    fn subgroup_navigation_and_resource_checkboxes_follow_the_three_actions() {
+        for (worktrees, containers) in [(true, false), (false, true), (true, true)] {
+            let mut d = GroupDeleteOptionsDialog::new(
+                "work/projects".to_string(),
+                3,
+                worktrees,
+                containers,
+            );
+            for (field, action) in [
+                (1, GroupDeleteAction::MoveToDefault),
+                (2, GroupDeleteAction::DeleteSessions),
+            ] {
+                d.handle_key(key(KeyCode::Tab));
+                assert_eq!(d.focused_field, field);
+                d.handle_key(key(KeyCode::Char(' ')));
+                assert_eq!(d.options.action, action);
+            }
+            if worktrees {
+                d.handle_key(key(KeyCode::Tab));
+                d.handle_key(key(KeyCode::Char(' ')));
+                assert!(d.options.delete_worktrees);
+                assert_eq!(d.force_field_index(), Some(4));
+                d.handle_key(key(KeyCode::Tab));
+                d.handle_key(key(KeyCode::Char(' ')));
+                assert!(d.options.force_delete_worktrees);
+                d.handle_key(key(KeyCode::Tab));
+                d.handle_key(key(KeyCode::Char(' ')));
+                assert!(d.options.delete_branches);
+            }
+            if containers {
+                d.handle_key(key(KeyCode::Tab));
+                d.handle_key(key(KeyCode::Char(' ')));
+                assert!(d.options.delete_containers);
+            }
+            d.handle_key(key(KeyCode::Tab));
+            assert_eq!(d.focused_field, 0);
+            d.handle_key(key(KeyCode::BackTab));
+            assert_eq!(d.focused_field, d.max_field() - 1);
+        }
+    }
+
+    #[test]
+    fn hover_highlights_a_row_without_moving_focus() {
+        let mut d = dialog(false, false);
+        // Staged manually; the real rects come from render().
+        d.focusable_rects = vec![(0, Rect::new(2, 4, 40, 1)), (1, Rect::new(2, 5, 40, 1))];
+        assert!(d.handle_hover(5, 5));
+        assert_eq!(d.hover.current(), Some(Rect::new(2, 5, 40, 1)));
+        assert_eq!(d.focused_field, 0, "hover must not move focus");
+        assert!(d.handle_hover(99, 99));
+        assert_eq!(d.hover.current(), None);
     }
 }

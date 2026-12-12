@@ -1,7 +1,7 @@
 {
   "name": "aoe-agent",
   "version": "0.0.1",
-  "description": "Multi-provider ACP agent for the Agent of Empires structured view. Wraps Vercel AI SDK 6 in an ACP server.",
+  "description": "Multi-provider ACP agent for the Agent of Empires structured view. Wraps Vercel AI SDK 7 in an ACP server.",
   "type": "module",
   "main": "src/index.ts",
   "bin": {
@@ -13,16 +13,16 @@
     "test": "node --experimental-strip-types --test test/*.ts"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.6.0"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^0.22.1",
-    "@ai-sdk/anthropic": "^3.0.81",
-    "@ai-sdk/openai": "^3.0.67",
-    "@ai-sdk/google": "^3.0.80",
-    "@ai-sdk/openai-compatible": "^2.0.48",
-    "ai": "^6.0.193",
-    "zod": "^4.4.3"
+    "@agentclientprotocol/sdk": "^1.9.0",
+    "@ai-sdk/anthropic": "^4.0.109",
+    "@ai-sdk/google": "^4.0.127",
+    "@ai-sdk/openai": "^4.0.124",
+    "@ai-sdk/openai-compatible": "^3.0.95",
+    "ai": "^7.0.182",
+    "zod": "^4.6.7"
   },
   "license": "MIT"
 }

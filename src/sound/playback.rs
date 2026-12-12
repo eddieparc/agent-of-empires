@@ -1,9 +1,10 @@
 //! Playback backend: picks afplay / paplay / aplay and runs them.
 
-use super::config::is_default_volume;
-use super::discovery::find_sound_file;
+use std::path::PathBuf;
 
-/// Get the platform-specific audio command for playing a sound file
+use super::config::is_default_volume;
+use super::SoundEvent;
+
 fn get_audio_command(path: &str, volume: f64) -> Result<(String, Vec<String>), std::io::Error> {
     if cfg!(target_os = "macos") {
         Ok((
@@ -11,7 +12,6 @@ fn get_audio_command(path: &str, volume: f64) -> Result<(String, Vec<String>), s
             vec!["-v".to_string(), format!("{:.4}", volume), path.to_string()],
         ))
     } else {
-        // Linux
         let ext = std::path::Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
@@ -19,13 +19,12 @@ fn get_audio_command(path: &str, volume: f64) -> Result<(String, Vec<String>), s
         let pa_volume = ((volume * 65536.0).round() as u32).to_string();
 
         if ext.eq_ignore_ascii_case("ogg") {
-            // Check if paplay is available
-            if which_command("paplay").is_ok() {
+            if which::which("paplay").is_ok() {
                 Ok((
                     "paplay".to_string(),
                     vec![format!("--volume={}", pa_volume), path.to_string()],
                 ))
-            } else if which_command("aplay").is_ok() {
+            } else if which::which("aplay").is_ok() {
                 tracing::warn!(target: "sound.playback", "paplay not found, using aplay (may not support .ogg files)");
                 warn_aplay_volume_once(volume);
                 Ok(("aplay".to_string(), vec![path.to_string()]))
@@ -36,11 +35,10 @@ fn get_audio_command(path: &str, volume: f64) -> Result<(String, Vec<String>), s
                 ))
             }
         } else {
-            // WAV files
-            if which_command("aplay").is_ok() {
+            if which::which("aplay").is_ok() {
                 warn_aplay_volume_once(volume);
                 Ok(("aplay".to_string(), vec![path.to_string()]))
-            } else if which_command("paplay").is_ok() {
+            } else if which::which("paplay").is_ok() {
                 Ok((
                     "paplay".to_string(),
                     vec![format!("--volume={}", pa_volume), path.to_string()],
@@ -55,9 +53,7 @@ fn get_audio_command(path: &str, volume: f64) -> Result<(String, Vec<String>), s
     }
 }
 
-/// aplay has no volume flag, so the configured volume is ignored when it's
-/// the backend. Warn the user once per process so the "slider does nothing"
-/// case isn't silent.
+/// aplay has no volume flag; warn once so the ignored setting is not silent.
 fn warn_aplay_volume_once(volume: f64) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -69,35 +65,29 @@ fn warn_aplay_volume_once(volume: f64) {
     }
 }
 
-/// Check if a command exists in PATH
-fn which_command(cmd: &str) -> Result<(), std::io::Error> {
-    std::process::Command::new("which")
-        .arg(cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("{} not found", cmd),
-                ))
-            }
-        })
+/// The players read a path, so each built-in sound is written once under the
+/// app dir. The length in the name replaces a file from an older build.
+fn sound_file(event: SoundEvent) -> std::io::Result<PathBuf> {
+    let bytes = event.wav();
+    let dir = crate::session::get_app_dir()
+        .map_err(std::io::Error::other)?
+        .join("sound-cache");
+    let path = dir.join(format!("{}-{}.wav", event.as_str(), bytes.len()));
+    if path.exists() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir)?;
+    // Written aside under a per-call name and renamed, so a concurrent play never reads a partial file.
+    static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = dir.join(format!(".{}.{}.{call}", event.as_str(), std::process::id()));
+    std::fs::write(&staging, bytes)?;
+    std::fs::rename(&staging, &path)?;
+    Ok(path)
 }
 
-/// Play a sound file by name (blocking version for testing)
-pub fn play_sound_blocking(name: &str, volume: f64) -> Result<(), std::io::Error> {
-    let Some(path) = find_sound_file(name) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Sound file not found: {}", name),
-        ));
-    };
-
-    let path_str = path.to_string_lossy().to_string();
+pub fn play_blocking(event: SoundEvent, volume: f64) -> Result<(), std::io::Error> {
+    let path_str = sound_file(event)?.to_string_lossy().to_string();
     let (cmd, args) = get_audio_command(&path_str, volume)?;
 
     let output = std::process::Command::new(cmd)
@@ -116,32 +106,19 @@ pub fn play_sound_blocking(name: &str, volume: f64) -> Result<(), std::io::Error
     }
 }
 
-/// Play a sound file by name (fire-and-forget, non-blocking)
-pub fn play_sound(name: &str, volume: f64) {
-    let Some(path) = find_sound_file(name) else {
-        tracing::debug!(target: "sound.playback", "Sound file not found: {}", name);
-        return;
-    };
-
-    let path_str = path.to_string_lossy().to_string();
-
+/// Plays on a background thread. Only the first failure warns, since a host
+/// with no audio would otherwise log one on every status change.
+pub fn play(event: SoundEvent, volume: f64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
     std::thread::spawn(move || {
-        let (cmd, args) = match get_audio_command(&path_str, volume) {
-            Ok(result) => result,
-            Err(e) => {
-                tracing::warn!(target: "sound.playback", "Audio player not available: {}", e);
-                return;
-            }
+        let Err(e) = play_blocking(event, volume) else {
+            return;
         };
-
-        let result = std::process::Command::new(cmd)
-            .args(&args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-
-        if let Err(e) = result {
-            tracing::debug!(target: "sound.playback", "Failed to play sound: {}", e);
+        if WARNED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(target: "sound.playback", sound = event.as_str(), "Sound playback failed: {e}");
+        } else {
+            tracing::warn!(target: "sound.playback", sound = event.as_str(), "Sound playback failed: {e}");
         }
     });
 }

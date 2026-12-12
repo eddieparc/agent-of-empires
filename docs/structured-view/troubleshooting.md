@@ -1,270 +1,167 @@
-# Structured view Troubleshooting
+# Structured View Troubleshooting
 
-The security model structured view enforces, followed by a field guide to every
-failure mode and how to recover. For the day-to-day interface, see
-[Structured view Interface](interface.md); for what survives a restart, see
-[Persistence & recovery](../development/internals/structured-view.md).
+A field guide to the structured view's failure modes. For the day-to-day interface see [Interface](interface.md); for the security model and what survives a restart, see [Structured View Internals](../development/internals/structured-view.md).
 
-## Security
-
-- Agents never touch the disk directly. They go through ACP's
-  `fs/read_text_file` / `fs/write_text_file`, and aoe reads/writes on their
-  behalf, enforcing the sandbox roots (the session's worktree plus any explicit
-  `--repo` paths).
-- Terminal commands run in the session's worktree, or inside the
-  `aoe-sandbox-<id>` container (via `docker exec`) when sandbox is enabled.
-- Approval nonces are server-generated and single-use; aoe never reveals them
-  to the agent, so a compromised agent cannot synthesise approvals.
-- Auth tokens (`AOE_TOKEN`) are not forwarded to the agent subprocess.
-
-### Sandbox containers
-
-Structured view sessions honor the wizard's **Run in a safe container** toggle.
-When enabled, the ACP agent runs inside the same `aoe-sandbox-<id>` Docker
-container the tmux view uses, and the daemon wraps the agent argv in
-`docker exec`.
-
-The published `aoe-sandbox` image bundles the ACP adapters structured view
-sessions need (`claude-agent-acp`, `codex-acp`, `pi-acp`) alongside the
-underlying CLIs whose binaries already provide ACP themselves (`opencode acp`,
-`gemini --acp`, `vibe-acp`). Custom sandbox images must include the same
-adapters or the `docker exec` invocation fails with exit status 127 and the ACP
-handshake times out after 30s.
-
-## Troubleshooting
+## Prerequisites
 
 ### `aoe acp doctor` says Node is missing
 
-Install Node.js 20 or newer:
+Install Node.js 22 or newer (`brew install node`, `apt install nodejs`, `nvm install 22`) and re-run `aoe acp doctor`. For a non-standard location, set `AOE_ACP_NODE=/path/to/node` or `acp.node_path` in `config.toml`.
 
-- macOS: `brew install node`
-- Linux: `apt install nodejs` or `nvm install 20`
-- Windows: download from <https://nodejs.org/>
+### An adapter is missing or too old
 
-Then re-run `aoe acp doctor` to verify. If you have Node installed in a
-non-standard location, set `AOE_ACP_NODE=/path/to/node` or configure
-`acp.node_path` in `config.toml`.
+aoe refuses to start a session whose adapter is below the version floor and reports the exact requirement. Install the official adapter (`npm install -g @agentclientprotocol/claude-agent-acp@latest`), then `claude auth login` if you have not.
 
-### `aoe acp doctor` says aoe-agent is missing
+`aoe-agent` ships inside the `aoe` binary and installs into the data dir on demand: `aoe acp doctor --fix --adapter aoe-agent`. It needs Node 22.6+. An `aoe` upgrade that changes its bundled sources makes an installed copy stale, and sessions refuse it until `doctor --fix` reinstalls it.
 
-`aoe-agent` ships with the aoe binary. If the doctor reports it missing, your
-install is incomplete. Reinstall aoe via your package manager (e.g.,
-`brew reinstall aoe`).
+When you pick an Agent whose adapter aoe pins (Claude, Codex or Pi) and it isn't installed, the New Session form offers **Install it**. Like `aoe acp doctor --fix --adapter`, it installs the pinned version into aoe's data directory, downloading Node first if needed, and changes nothing global, so it doesn't need `acp.allow_agent_install`. A successful install queues every session blocked on that adapter for a respawn. A dashboard with a passphrase asks for it first.
 
-### `aoe acp doctor` says claude-code adapter is missing
+For a session that already exists, the dashboard shows the same thing inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
 
-aoe requires `claude-agent-acp` v0.44.0 or newer. Install the official adapter:
+- **An npm adapter, with installs allowed:** **Update & restart** runs the agent's `npm install -g` on the host as the daemon user and respawns, queueing every other session blocked on that adapter for a respawn too. In a sandboxed session the same button installs inside the session's container instead. That fixes this session only; refresh the sandbox image so new sessions don't hit it. If the install fails, the screen shows npm's exit code, or why there is none, with **Try again**, the command to run by hand, and npm's output under **Details**.
+- **Installs not allowed yet:** step 1 is to turn on `acp.allow_agent_install`, and the button stays disabled until it's on. The setting is **off by default**, because a global install runs the package's lifecycle scripts as the daemon user. It is `local_only`, so the dashboard can't turn it on: enable it from the TUI settings (Advanced) or the config file. The screen notices the change when you come back to the tab.
+- **A sandbox container that isn't running:** for an npm adapter, **Start the container** first; the update comes back once it runs. For an adapter you install by hand, step 1 is **Check again**, which starts the container so the command can run inside it.
+- **Not installable from here:** the command to run by hand, with **Copy**, then **Check again**, which respawns the worker and re-runs the version check.
+- **A sandboxed session, in any of these states:** **Recreate container** restarts the session on a new container from the current local image, after the same confirmation as **More > Recreate container** in its context menu. Anything outside the working directory and the mounted folders is lost. See [Sandbox](../guides/sandbox.md#available-images).
+- **Read-only and CityHall dashboards** show the command only. Restart the agent from the TUI.
 
-```bash
-npm install -g @agentclientprotocol/claude-agent-acp@latest
-```
+### A sandboxed session's container is gone
 
-Then run `claude login` if you haven't already. If an older version is pinned by
-an internal mirror, ship 0.44.0 from the mirror or run the `@latest` install
-above before starting `aoe serve`.
+When a sandboxed session's container was removed, its agent can't restart in it, so the session stops with a screen saying the container is gone. **Recreate container** builds a new one from the current local image, after the same confirmation as **More > Recreate container**, and the session starts again. **New Session in** _Project_ opens the new session dialog for the same Project, Agent and Group instead. Sending is blocked until then, because a send would start the session on a new container without that warning. Read-only and CityHall dashboards ask you to have the owner recreate it. Recreate isn't offered for an archived or trashed session, or one that's being created or deleted, so the screen says to unarchive it from the sidebar, restore it from Trash, or wait first.
 
 ### "Failed to start structured view agent" while the adapter is installed
 
-`aoe serve` captures the launching shell's PATH at startup. If the adapter lives
-under a node-version-manager dir (nvm, fnm, mise, asdf) and the node version on
-the daemon's PATH doesn't match, the spawn fails with
-`agent spawn failed: No such file or directory`.
+`aoe serve` captures the launching shell's `PATH` at startup. If the adapter lives under a node-version-manager directory (nvm, fnm, mise, asdf) and the node version on the daemon's `PATH` does not match, the spawn fails with `No such file or directory`. Restart `aoe serve` from a shell where `which claude-agent-acp` resolves, or symlink the binary into `/usr/local/bin` or `~/.local/bin`.
 
-Either restart `aoe serve` from a shell where `which claude-agent-acp`
-resolves, or symlink the binary into a standard dir (`/usr/local/bin`,
-`~/.local/bin`, etc.).
+### Native binary launch failure
 
-### "Project path no longer exists" banner
+A banner reading `Claude Code native binary at ... exists but failed to launch` means the adapter found its bundled native sub-binary but the kernel rejected `execve`. Reinstalling the adapter does not help. The causes:
 
-The session's working directory was renamed, moved, or deleted out from under
-`aoe serve` (most often a `git worktree move` or a manual `mv`). Two ways to
-recover:
+1. **Architecture mismatch.** The filename ends in a target triple (`...-linux-arm64/claude`); if the host or container reports a different `uname -m`, the loader refuses it. Most often an arm64 host pulling an amd64 image without `--platform`.
+2. **Missing dynamic loader or old glibc** in a slim base image. `ldd <binary>` inside the container reports the gap.
+3. **A `node_modules` bind-mounted across architectures.**
 
-1. **Restore the directory at the path the banner shows** (e.g.
-   `git worktree move <new> <old>`, or recreate the dir), then click **Retry**.
-   Transcript continuity is preserved.
-2. **Stop `aoe serve`**, edit `project_path` for this session in
-   `~/.agent-of-empires/profiles/<profile>/sessions.json` to point at the new
-   location (update `worktree_info.branch` too if the branch was renamed), then
-   start `aoe serve` again. History and `acp_session_id` are preserved; the
-   conversation resumes against the new path.
+Use **Open agent log** on the banner, or `aoe acp logs --session <id>`, for the verbatim adapter error, and compare `file <binary>` with `uname -m` inside the container. Fix it by re-pulling the image with `--platform linux/<host-arch>` or installing the adapter inside the container rather than bind-mounting it.
 
-Reinstalling the adapter does not help here; the adapter is fine, the cwd is
-gone.
+## During a session
+
+### "Project path no longer exists"
+
+The session's working directory was renamed, moved, or deleted out from under `aoe serve`. Three ways back:
+
+1. **Restart `aoe serve`.** For a managed worktree moved with `git worktree move`, the daemon repairs `project_path` from `git worktree list` at startup. That does not cover a plain `mv` (see the [worktrees guide](../guides/worktrees.md#when-the-directory-moves-outside-aoe)), does not happen while the daemon keeps running, and is skipped on a read-only daemon.
+2. **Restore the directory** at the path the banner names, then click **Retry**. Transcript continuity is preserved.
+3. **Stop the daemon and edit `project_path`** for the session in `sessions.json` (and `worktree_info.branch` if the branch was renamed), then start it again. History and `acp_session_id` are preserved.
 
 ### Agent stopped responding to cancel
 
-If the agent ignores `session/cancel` mid-tool-call, aoe restarts the worker and
-resumes the transcript. The structured view shows "Agent stopped responding to
-cancel. Restarting worker; your transcript will be preserved" while the respawn
-is in flight, and the banner clears once the new worker is online.
-
-Follow-up prompts the daemon refused while the original turn was still in flight
-show in the composer as amber "Rejected" pills with a Retry button; clicking
-Retry re-dispatches the prompt against the freshly-respawned worker.
+If the agent ignores `session/cancel` mid-tool, aoe restarts the worker and resumes the transcript, showing a banner until the respawn lands. Follow-up prompts the daemon refused while the original turn was in flight appear as amber "Rejected" pills with a Retry button.
 
 ### Tool card stuck "running" after a stop
 
-Stopping the agent while a tool call is mid-execution settles that tool's card
-to a muted **stopped** state: the elapsed-time timer freezes and the badge
-leaves the orange "running" state. This is intentional. "stopped" is neither
-"done" nor "failed"; the tool's real outcome was never reported. The same
-applies on reload and when the backend switches agents mid-turn.
+Stopping mid-tool settles that card into a muted **stopped** state: the timer freezes and the badge leaves "running". That is deliberate, since "stopped" is neither done nor failed and the tool's real outcome was never reported.
 
-### Rate-limit recovery
+### "Force end turn" button under the spinner
 
-When the active backend hits its rate limit, aoe parks the session rather than
-respawning into the same limit. The dashboard shows a banner with the reset
-time and a primary **Continue in another agent** CTA. Clicking it opens a picker
-of the structured view ACP registry (claude / codex / opencode / gemini / vibe
-/ pi / aoe-agent by default, plus anything you've added), preselects `codex`
-when installed, switches on confirm, and pre-fills the composer with a recap of
-the prior conversation (including your last prompt if it triggered the limit).
-Review and send manually; it is not auto-sent.
+If the agent finished but the spinner keeps rattling, a **Force end turn** button appears beneath it; clicking it clears the spinner and cancels the agent. It only appears for a silent model with no tool running, and the view auto-recovers on its own if you do nothing. It stays hidden while a tool is in flight, while a question or approval card awaits you, and during a `/compact` (where the spinner reads "Compaction in progress" instead), because compaction runs for a minute or more with no output and force-ending it would discard the summarization.
 
-#### Optional auto-resume after reset
+### A `/compact` ran while the session was idle
 
-If you would rather stay on the same backend and have AoE pick the session back
-up automatically once the limit clears, enable the opt-in setting (off by
-default):
+`claude-agent-acp` 0.101.0+ compacts a session on its own 54 minutes after the last request, when that request used the 1h prompt cache, the context holds at least 200k tokens, and nothing is running. The transcript shows it as a normal compaction that ends without a prompt from you. To turn it off, set `idleCompaction: false` in Claude settings (`autoCompactEnabled: false` also stops it).
+
+### "Restarting worker" after a turn looked done
+
+Some adapters finish a turn, stream the final message and end-of-turn usage, but never send the protocol's turn-complete acknowledgement. When the usage arrived and no background or scheduled task was running, the daemon ends the turn cleanly. A genuine stall still restarts the worker and shows the banner; the transcript is preserved either way.
+
+### The view feels stuck with no events
+
+- Read `aoe acp logs --session <id>`, or **Open agent log** on the red startup-error banner.
+- Check the connection chrome at the top of the view for reconnect status.
+- A new session whose agent hasn't started after 30 seconds offers **Restart** on its startup line, which replaces the start in progress. A message you sent while it was starting is delivered once after Restart. If the replacement fails to start, that message is stopped; send it again once the agent is ready.
+- A repeatedly-failing worker is parked with a red "session parked" banner: retry from the dashboard or run `aoe acp restart <session>`.
+
+The view auto-reconnects with exponential backoff if the WebSocket drops and resumes the transcript where it left off. A **Reconnecting…** line shows only once a drop outlasts two seconds, and not while the dashboard's Daemon unreachable banner already says so; once the attempts are exhausted it offers **Reconnect**, and returning the tab to the foreground reconnects immediately.
+
+### Approval card vanished without resolving
+
+Approvals expire after `approval_timeout_secs` (default 300). The agent receives a structured cancellation and typically asks again. Raise the timeout if your approvals legitimately take longer.
+
+## Rate limits and agent hand-off
+
+When the active backend hits an account-level limit (rate, usage, five-hour, weekly, or billing), aoe parks the session rather than respawning into the same limit. A banner above the composer shows the reset time, or the agent's own wording when it reported no clock, and whether auto-resume is on. **Try again** respawns the same agent now, for when you've added usage; once the reset has passed with auto-resume off, it reads **Resume now**. **Switch Agent** appears when another installed agent is allowed to take over. It opens a picker over those agents only, switches on confirm, and pre-fills the composer with a recap of the prior conversation (including the prompt that triggered the limit). Review and send it yourself; nothing is auto-sent.
+
+### Auto-resume after reset
+
+To stay on the same backend instead, opt in. The banner's **Turn on** link opens this setting for the session's profile:
 
 ```toml
 [acp]
 rate_limit_auto_resume = true
-rate_limit_auto_resume_grace_secs = 15   # cushion added to the reported reset time
 ```
 
-Both keys are editable in the structured view settings (TUI and web dashboard,
-under "Advanced") and can be overridden per profile. The reset time survives an
-`aoe serve` restart. The manual "Continue in another agent" and reconnect paths
-stay available regardless of the setting.
+Resume fires once the reset plus a 15-second cushion passes, and the reset time survives an `aoe serve` restart. The reset is the one the agent reported or, failing that, the one the limit message names. With neither, the first retry is an hour after the park and each further attempt waits twice as long (1h, 2h, 4h, 8h, 16h), so a quota exhausted for days is retried on a matching schedule. The park survives a resume that fails to start.
+
+Each resume re-sends the interrupted prompt, so it gives up after five re-sends that all come back rate-limited, spanning 31 hours. The banner then reads "Auto-resume stopped" and the session stays put. Recovering from the park resets the count, as do a completed turn and an agent switch; manual **Try again** and **Resume now** retries never count against it.
 
 ### Switching agents manually
 
-The same hand-off is available at any time, not just during a rate limit. This
-matters when you handed a session off (say, claude to codex during a rate limit)
-and later want to return to the original agent.
+The same hand-off is available any time, which is how you return to the original agent after a rate-limit switch.
 
-- **Web dashboard:** right-click a structured view session in the sidebar and
-  pick "Switch agent". It opens the same picker and switches on confirm. The
-  composer is pre-filled with a recap; review and send manually.
-- **CLI:** `aoe acp switch-agent <session> <target>` (run `aoe acp agents` to
-  list valid target keys). Pass `--model <name>` to override the model the new
-  agent starts with.
+- **Web**: right-click the session and pick "Switch agent". The picker lists built-in agents only.
+- **CLI**: `aoe acp switch-agent <session> <target>` (`aoe acp agents` lists the target keys; `--model <name>` overrides the model it starts with). A custom agent with an `agent_acp_cmd` is a valid target even though neither surface lists it.
 
-The transcript divider reads `Switched structured view agent from <from> to <to>
-(manual)`, distinct from the `(rate_limited)` divider the recovery flow emits.
+The transcript divider reads `Switched structured view agent from <from> to <to> (manual)`, distinct from the `(rate_limited)` one the recovery flow emits.
 
-### Native binary launch failure
+### Switching accounts manually
 
-When the structured view banner shows an error of the form
+An account is a tool name with its own `[session.agent_config_dir]` entry (see [Swapping the engine on a restart](../guides/session-resume.md#swapping-the-engine-on-a-restart)). `aoe acp switch-account <session> <tool>` restarts the worker as that account and keeps the conversation: the transcript is copied into the new account's store and the worker resumes it. The same swap is `aoe session restart <session> --tool <tool>`.
 
-```text
-Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch.
+In the web dashboard, **Switch account** sits in the usage-limit banner next to **Try again** and in the session's sidebar menu. It opens a picker over the configured tool names that can take the conversation over (names only; `agent_config_dir` paths stay in the aoe config and are not editable from the web), explains the transcript copy and the uncached first turn, and restarts on confirm. A refusal is shown as the server worded it, and nothing changes. The dialog shows the current tool and the label and plan the agent reported, never the email.
+
+- A session parked on a rate limit continues with the interrupted prompt as its next turn, once, and the park's auto-resume budget is disarmed like a manual **Try again**. A session that is not parked gets no new turn.
+- `switch-account` refuses and changes nothing where the swap would start a fresh conversation: the tool runs a different agent, the agent has no known transcript layout (only Claude does), the session has no recorded conversation, or a sandboxed session still has its store move pending. `restart --tool` keeps the parking swap in those cases.
+- The first turn on the new account re-reads the whole context uncached, because the prompt cache belongs to the account.
+
+### Automatic account failover
+
+With a second account of the same agent, a rate-limited session can continue on it instead of waiting for the reset. Give each account its own `[session.agent_config_dir]` entry and map each custom name to the built-in agent with `[session.agent_detect_as]` (see [One CLI, two accounts](../guides/configuration.md#one-cli-two-accounts)); a name without both is ignored. Then opt in per profile, and list the accounts to use in order:
+
+```toml
+[acp]
+rate_limit_failover = true
+rate_limit_failover_accounts = ["claude-a", "claude-b"]
 ```
 
-the adapter found its bundled Claude Code native sub-binary on disk but `execve`
-was rejected by the kernel. Reinstalling `claude-agent-acp` does not help; the
-binary is already there.
+When a host session parks on a rate limit, the first listed account other than its own that is not known to be limited takes over. The session swaps exactly as in [Switching accounts manually](#switching-accounts-manually): the conversation is carried over, and the interrupted prompt is re-sent once as the next turn. The timed auto-resume does not also fire for that park.
 
-The common causes:
+- The swap starts within a couple of seconds of the park. Until it lands, the session list carries `rate_limit_failover_to` with the account it is moving to, so a client can show the switch instead of the choice. The field is absent when failover is off, already tried, or no account has headroom. A session parked while the whole pool was limited fails over on a later pass once an account frees up, as long as its timed resume has not fired.
+- Limits are remembered per account, by its config directory, and shared by every session. A limit on one session's account keeps the other sessions from failing over into it, and an entry lapses at the reported reset. Each quota window the agent names (five-hour, seven-day) keeps its own deadline, and an account has headroom again only once every window has reset. An account that turns out to be rate limited when the session moves to it gets that limit recorded against itself, and the session stays on its own park and tries the next account. With the failover on, a park with no reset from the agent or its message follows the one-hour, doubling schedule of auto-resume, unless its account already has a reported deadline in force for the same window, which then applies instead; an estimate never shortens a reported deadline.
+- An account that fails to log in (a worker failing with `Authentication required`) is skipped for an hour.
+- Names that run another agent than the session, or have no `[session.agent_config_dir]` entry that resolves, are ignored with a warning: a pool account never falls back to the environment or the default directory.
+- The normal banner stays, and nothing changes, for sandboxed sessions, agents without a transcript layout (only Claude has one), a session with no recorded conversation, and when no listed account has headroom. A pool that is entirely limited leaves the session parked with the banner; with `rate_limit_auto_resume` on (default off) it waits for the reset under the usual auto-resume budget and ends in "Auto-resume stopped".
+- At most two failover restarts run at once; others retry on the next pass.
+- A swap that fails for a reason that may pass (a worker still stopping, a failed start) is attempted up to three times in all, with a growing delay between attempts, and the account change is undone so the session stays on its own account. After that, or after a refusal by design, the session stays parked, and the usual auto-resume schedule applies if `rate_limit_auto_resume` is on.
+- The session stays on the new account; there is no automatic switch back.
+- The setting is local-only: the web dashboard does not show or write it.
 
-1. **Architecture mismatch.** The binary's filename ends in a target triple
-   (`...-linux-arm64/claude`, `...-linux-x64/claude`). If the host or container
-   reports a different arch via `uname -m`, the loader refuses it. Most often an
-   `arm64` host pulling an `amd64` image without `--platform`.
-2. **Missing dynamic loader or old glibc.** Slim base images sometimes ship
-   without `/lib64/ld-linux-x86-64.so.2` or with a glibc too old. `ldd <binary>`
-   from inside the container reports the gap.
-3. **Bind-mounted `node_modules` across arch.** A host `arm64` binary cannot
-   launch in an `amd64` container and vice versa.
+You are responsible for complying with the agent provider's terms for the accounts you configure.
 
-Use **Open agent log** on the red startup banner for the verbatim adapter error,
-or run `aoe acp logs --session <id>`. To inspect the binary:
+## `/clear` collapsed earlier turns
 
-```sh
-docker exec <container> file /usr/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-*/claude
-docker exec <container> uname -m
-```
+`/clear` wipes the model's context on the adapter side but preserves the visible transcript: the view appends a "Conversation cleared" divider, resets the plan, mode, approvals, and usage, then folds everything above the divider behind a `Show N earlier turns` banner. The slash palette and mode picker stay populated.
 
-If the file's arch line does not match `uname -m`, either re-pull the image with
-`--platform linux/<host-arch>` or install `claude-agent-acp` inside the
-container (rather than bind-mounting from the host).
+For claude and codex a clear starts a genuinely new agent conversation rather than clearing in place, so it survives a worker restart: after an idle-out or daemon restart the next prompt resumes the post-clear conversation. The trade-off is that a clear is refused while background sub-agents or tool calls are still draining, since switching conversations mid-drain would file their output under the new one. Wait and send it again. A clear can also fail outright if the new conversation cannot start (an MCP server that will not re-initialize), leaving the existing conversation untouched.
 
-### Structured view feels "stuck" with no events
+A `/clear` queued mid-turn (or an agent's alias, such as `/new`) fires as its own send when the turn ends, so `foo`, `/clear`, `bar` lands as three prompts; the queued strip shows an amber `fires separately` divider between rows landing in different sub-batches. The session cost in the composer footer counts from the most recent `/clear` or `/compact`, not the session's lifetime.
 
-- Check `aoe acp logs --session <id>`, or **Open agent log** on the red
-  startup-error banner in the dashboard.
-- Check the dashboard's connection chrome at the top of the view; it shows
-  reconnect status if the WebSocket is degraded.
-- A repeatedly-failing worker is parked with a red "session parked" banner.
-  Retry from the dashboard or run `aoe acp restart <session>`.
+## Diff viewer is blank
 
-### "Force end turn" button under the spinner
+If the Changes panel shows a file's header but no diff body, with no error and a clean console, a page-restyling browser extension is almost certainly overriding the styling: the diff renders into a shadow DOM and "dark mode for every site" extensions reach into it and make the rows invisible. This is most common on Firefox. Confirm in Troubleshoot Mode, then disable the extension for the dashboard or allowlist the dashboard's origin.
 
-If the agent finished a turn but the working spinner is still rattling, a small
-**Force end turn** button appears beneath it. Click it to clear the spinner and
-cancel the agent. It only appears for a silent model with no tool running, and
-the view auto-recovers on its own if you do nothing. During a healthy turn, or
-while a tool is in flight, the button stays hidden.
+## Editing settings asks for the passphrase again
 
-### Editing settings asks for the passphrase again
+Day-to-day flows (prompts, cancels, approvals, mode switches, worker restarts, terminal attach) never re-prompt; editing persisted config does. See [step-up elevation](../guides/web-dashboard.md#security).
 
-When passphrase login is configured, the daily-use structured view flows
-(sending prompts, cancelling turns, resolving approvals, switching mode,
-restarting workers, attaching terminals) do NOT prompt for the passphrase again.
-Your session cookie plus the device-binding secret are sufficient. See #1137.
+## Sharing debug logs
 
-Editing the persisted config IS gated. Saving the global settings panel,
-creating / deleting / renaming a profile, editing a profile's settings, or
-changing the default profile requires that your login session has been
-"elevated" within the last 15 minutes. The first such action after a fresh page
-load surfaces an inline passphrase prompt; subsequent edits inside the same
-window go through without re-prompting.
-
-### WebSocket auto-reconnect and keepalive
-
-The view auto-reconnects with exponential backoff if the WebSocket drops, and
-resumes the transcript from where it left off so it stays continuous. The banner
-shows `Reconnecting (N/7) in Xs...` while the auto-retry is armed, and a manual
-**Reconnect** button after the attempts exhaust. Returning the tab to the
-foreground triggers an immediate reconnect.
-
-### Approval card vanished without resolving
-
-Approvals expire after `approval_timeout_secs` (default 300). The agent receives
-a structured cancellation; you'll typically see a follow-up message asking
-again. Bump the timeout if you're in a context where approvals legitimately take
-longer.
-
-### `/clear` collapsed earlier turns
-
-When you run `/clear` in a structured view session, the model's context is wiped
-on the adapter side but the visible transcript is preserved. The view appends a
-"Conversation cleared" divider, resets the active plan, current mode, in-flight
-approvals, and usage snapshot, then folds every row above the divider behind a
-disclosure banner: `Show N earlier turns (cleared, not in the model's memory)`.
-Click the banner to expand the older transcript for your own reference; the
-model still won't see those turns. See
-[#1101](https://github.com/agent-of-empires/agent-of-empires/issues/1101).
-
-The slash-command palette and mode picker stay populated across a `/clear`.
-
-A `/clear` queued mid-turn (or any agent's clear alias, e.g. codex / opencode
-`/new`) fires as its own send when the turn ends. An ordering like `foo`,
-`/clear`, `bar` lands as three separate prompts; the queued-prompt strip shows
-an amber `fires separately` divider between rows that will land in different
-sub-batches. See #1356.
-
-The session cost figure in the composer footer reads "since the most recent
-`/clear` (or `/compact`)" rather than session-lifetime cumulative. See #1354.
-
-### Sharing debug logs
-
-`AOE_LOG_LEVEL=debug` (or the legacy `AGENT_OF_EMPIRES_DEBUG=1`) writes agent
-stderr verbatim to `debug.log` under the app data dir. We scrub common API-key
-prefixes (Anthropic `sk-...`, GitHub `ghp_...`, AWS `AKIA...`, `Bearer <token>`,
-etc.) before they hit disk, but the scrub is best-effort; a hand-rolled secret
-with no recognisable shape will pass through. Before attaching `debug.log` to a
-bug report, skim it for anything that looks like a credential and replace it
-with `<redacted>` if needed.
+`AOE_LOG_LEVEL=debug` writes agent stderr verbatim to `debug.log` in the app data dir. Common API-key shapes (`sk-...`, `ghp_...`, `AKIA...`, `Bearer <token>`) are scrubbed before they hit disk, but the scrub is best-effort: a hand-rolled secret with no recognizable shape passes through. Skim the file before attaching it to a bug report.

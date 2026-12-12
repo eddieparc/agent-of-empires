@@ -1,1416 +1,158 @@
-//! Status detection for agent sessions
+//! Pane status detection: configured status rules, then agent manifests.
 
 use crate::session::Status;
 
+use super::detect::{
+    CapturePolicy, Detection, Detector, HookObservation, Observation, ObservationKey,
+};
 use super::utils::strip_ansi;
 
-const SPINNER_CHARS: &[&str] = &[
-    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠘", "⠣", "⠆", "⠳", "⠰", "⠞", "⣻",
-];
-const LIVE_ACTIVITY_WORDS: &[&str] = &[
-    "analyzing",
-    "applying",
-    "building",
-    "editing",
-    "executing",
-    "fetching",
-    "generating",
-    "grepping",
-    "processing",
-    "reading",
-    "running",
-    "searching",
-    "testing",
-    "thinking",
-    "working",
-    "writing",
-];
-const COMPLETED_ACTIVITY_MARKERS: &[&str] = &[
-    "complete",
-    "completed",
-    "done",
-    "finished",
-    "success",
-    "successful",
-    "successfully",
-];
-
-fn has_any_spinner(lines: &[&str]) -> bool {
-    lines
-        .iter()
-        .any(|line| SPINNER_CHARS.iter().any(|s| line.contains(s)))
-}
-
-fn has_live_activity_word(text_lower: &str) -> bool {
-    LIVE_ACTIVITY_WORDS
-        .iter()
-        .any(|word| status_line_starts_with_phrase(text_lower.trim(), word))
-}
-
-fn has_spinner_activity_line(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        let line_lower = line.to_lowercase();
-        has_any_spinner(&[*line])
-            && LIVE_ACTIVITY_WORDS
-                .iter()
-                .any(|word| line_lower.contains(word))
-    })
-}
-
-fn contains_approval_prompt(text_lower: &str, extra: &[&str]) -> bool {
-    const BASE: &[&str] = &["(y/n)", "[y/n]", "approve", "allow"];
-    BASE.iter()
-        .chain(extra.iter())
-        .any(|p| text_lower.contains(p))
-}
-
-fn matches_input_prompt(non_empty_lines: &[&str], take_n: usize, tool_prompts: &[&str]) -> bool {
-    for line in non_empty_lines.iter().rev().take(take_n) {
-        let clean_line = strip_ansi(line).trim().to_string();
-        if clean_line == ">" {
-            return true;
-        }
-        if tool_prompts.iter().any(|p| clean_line == *p) {
-            return true;
-        }
-        if clean_line.starts_with("> ") && !clean_line.contains("esc") && clean_line.len() < 100 {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn detect_status_from_content(content: &str, tool: &str) -> Status {
-    // Strip ANSI escape codes before passing to detectors. capture-pane is
-    // called with -e (to preserve colors for the TUI preview), but color codes
-    // interspersed in text like "esc interrupt" break plain substring matches.
+/// Configured rules for `(profile, tool)` outrank the built-in detector.
+pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
+    // capture-pane runs with -e, so colors would split plain substring matches.
     let clean = strip_ansi(content);
+    if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
+        return status;
+    }
+    // A launch-only declaration hides the fallback from the agent list, but a
+    // pane running that fallback still needs its detector: without it a Running
+    // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
     crate::agents::get_agent(tool)
+        .or_else(|| crate::plugin::bundled_agents::definition(tool))
         .map(|a| (a.detect_status)(&clean))
         .unwrap_or(Status::Idle)
 }
 
-/// Spinner frame characters Claude Code rotates through next to its active
-/// verb. macOS uses `· ✢ ✳ ✶ ✻ ✽`, other platforms swap `✽` for `*`, and
-/// reduced-motion mode renders a static `●`.
-const CLAUDE_SPINNER_CHARS: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*', '●'];
-
-/// Claude Code status is primarily detected via hooks (file-based) installed
-/// in `~/.claude/settings.json`. When hooks aren't reachable (first few
-/// seconds before a hook fires, custom `--cmd` wrappers, `docker exec` into
-/// a user-managed container that aoe didn't provision), the dispatcher falls
-/// back to this pane-based detector.
-///
-/// The dispatcher strips ANSI before calling us, so we only match on
-/// human-readable text shapes:
-///   1. The interrupt hint ("esc to interrupt" / "ctrl+c to interrupt").
-///   2. The live token counter ("(4s · ↓ 88 tokens)") that only renders
-///      while a turn is generating.
-///   3. The spinner+verb shape ("✶ Working…") on a recent line.
-///
-/// The `…` in shape (3) is what distinguishes active from completed lines.
-/// Claude renders active verbs as gerunds with a trailing `…` (`Working…`)
-/// and past-tense completions without one (`Worked for 1m 52s`), so we
-/// don't need a separate past-tense verb list.
-pub fn detect_claude_status(content: &str) -> Status {
-    // Claude often leaves the bottom of the pane blank (cursor parked below
-    // the spinner line, or a small response in a tall pane), so we filter
-    // empty lines first and look at the last 30 non-empty lines. Matches
-    // the pattern used by detect_opencode_status and friends.
-    let non_empty: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-    let recent: Vec<&str> = non_empty.iter().rev().take(30).rev().copied().collect();
-    let recent_joined = recent.join("\n");
-    let recent_lower = recent_joined.to_lowercase();
-
-    // A blocking approval prompt has to outrank the spinner. Claude keeps its
-    // live "Working…" line rendered *below* the permission prompt while it
-    // waits for the user, so a sandboxed session (whose in-container hook
-    // status the host can't read, see `claude_poll_fn_sandboxed`) would
-    // otherwise match the spinner and report Running the whole time it is
-    // blocked. See #1913.
-    if claude_has_approval_prompt(&recent, &recent_lower) {
-        return Status::Waiting;
-    }
-
-    if recent_lower.contains("esc to interrupt") || recent_lower.contains("ctrl+c to interrupt") {
-        return Status::Running;
-    }
-
-    if has_claude_live_token_counter(&recent_joined) {
-        return Status::Running;
-    }
-
-    for line in &recent {
-        if claude_line_is_active_spinner(line) {
-            return Status::Running;
-        }
-    }
-
-    Status::Idle
+/// One policy and detector selection shared by polling and CLI captures.
+pub struct DetectionPlan<'a> {
+    profile: &'a str,
+    rules_tool: &'a str,
+    detector: Option<&'static Detector>,
+    /// Reads the mode line even when configured rules decide the status.
+    mode_detector: &'static Detector,
 }
 
-/// Detect the live token counter Claude Code prints during generation,
-/// e.g. `(4s · ↓ 88 tokens)`. The `s · ↓ N tokens` substring is unique to
-/// the active counter; an idle pane never contains it.
-fn has_claude_live_token_counter(content: &str) -> bool {
-    let mut search = content;
-    while let Some(pos) = search.find("s · ↓") {
-        let after = search[pos + "s · ↓".len()..].trim_start();
-        let mut digits_end = 0;
-        for (i, c) in after.char_indices() {
-            if c.is_ascii_digit() {
-                digits_end = i + c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if digits_end > 0 && after[digits_end..].trim_start().starts_with("tokens") {
-            return true;
-        }
-        // Advance past this match so we don't loop on the same position.
-        search = &search[pos + "s · ↓".len()..];
-    }
-    false
-}
-
-/// Match the `<frame> <Verb…>` shape on a single pane line. The ellipsis must
-/// be inside the first word after the frame char so we match `Working…` but
-/// not past-tense completions (`Worked for 1m 52s`, no `…`) or rendered
-/// markdown bullets (`* Cooked an amazing dish today…`, `…` is several words
-/// in).
-fn claude_line_is_active_spinner(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !CLAUDE_SPINNER_CHARS.contains(&first) {
-        return false;
-    }
-    let rest = chars.as_str().trim_start();
-    if rest.is_empty() {
-        return false;
-    }
-
-    let first_word_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-    let first_word = &rest[..first_word_end];
-    let starts_uppercase = first_word.chars().next().is_some_and(|c| c.is_uppercase());
-    starts_uppercase && first_word.contains('…')
-}
-
-/// Claude renders a blocking approval prompt when a tool needs the user's
-/// permission (Bash command, file edit, plan exit, ...). Every variant pairs
-/// a yes/no question ("Do you want to proceed?", "Do you want to make this
-/// edit to <file>?", "Would you like to proceed?") with a numbered choice
-/// menu. Requiring both keeps an assistant-authored numbered list from being
-/// mistaken for a prompt. `recent_lower` is the lowercased join of `recent`.
-fn claude_has_approval_prompt(recent: &[&str], recent_lower: &str) -> bool {
-    let has_question = recent_lower.contains("do you want to")
-        || recent_lower.contains("would you like to proceed");
-    has_question
-        && recent
-            .iter()
-            .any(|line| claude_line_is_numbered_choice(line))
-}
-
-/// A numbered menu option, optionally preceded by the `❯`/`>` selection
-/// cursor: `❯ 1. Yes`, `2. No`, `3. No, and tell Claude ...`.
-fn claude_line_is_numbered_choice(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let rest = trimmed
-        .strip_prefix('❯')
-        .or_else(|| trimmed.strip_prefix('>'))
-        .map(str::trim_start)
-        .unwrap_or(trimmed);
-    let mut chars = rest.chars();
-    matches!(chars.next(), Some('1'..='9')) && matches!(chars.next(), Some('.'))
-}
-
-/// Strip ANSI and scan the recent pane lines for an approval prompt. Shares
-/// the same recent-window shape as `detect_claude_status`; this entry point
-/// exists for callers that hold raw (un-stripped) `capture-pane -e` output.
-fn claude_pane_has_approval_prompt(raw_content: &str) -> bool {
-    let clean = strip_ansi(raw_content);
-    let non_empty: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
-    let recent: Vec<&str> = non_empty.iter().rev().take(30).rev().copied().collect();
-    let recent_lower = recent.join("\n").to_lowercase();
-    claude_has_approval_prompt(&recent, &recent_lower)
-}
-
-/// When Claude's status hook reports Running, the pane can still be parked on a
-/// blocking approval prompt. Claude keeps its live spinner rendered below the
-/// prompt and re-emits running-mapped hook events (`PreToolUse`,
-/// `UserPromptSubmit`) while the prompt is up, so the last hook write stays
-/// `running` even though the agent is blocked on the user. Mirrors
-/// `reconcile_codex_hook_status`: downgrade Running -> Waiting when the pane
-/// shows an approval prompt, otherwise trust the hook. See #1913.
-pub(crate) fn reconcile_claude_hook_status(hook_status: Status, raw_content: &str) -> Status {
-    if hook_status == Status::Running && claude_pane_has_approval_prompt(raw_content) {
-        return Status::Waiting;
-    }
-    hook_status
-}
-
-pub fn detect_opencode_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if last_lines_lower.contains("esc to interrupt") || last_lines_lower.contains("esc interrupt") {
-        return Status::Running;
-    }
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &["continue?", "proceed?", "enter to select", "esc to cancel"],
-    ) {
-        return Status::Waiting;
-    }
-
-    for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("❯") && trimmed.len() > 2 {
-            let after_cursor = trimmed.get(3..).unwrap_or("").trim_start();
-            if after_cursor.starts_with("1.")
-                || after_cursor.starts_with("2.")
-                || after_cursor.starts_with("3.")
-            {
-                return Status::Waiting;
-            }
-        }
-    }
-    if lines.iter().any(|line| {
-        line.contains("❯") && (line.contains(" 1.") || line.contains(" 2.") || line.contains(" 3."))
-    }) {
-        return Status::Waiting;
-    }
-
-    if matches_input_prompt(&non_empty_lines, 10, &[">>"]) {
-        return Status::Waiting;
-    }
-
-    // Completion indicators + input prompt nearby
-    let completion_indicators = [
-        "complete",
-        "done",
-        "finished",
-        "ready",
-        "what would you like",
-        "what else",
-        "anything else",
-        "how can i help",
-        "let me know",
-    ];
-    let has_completion = completion_indicators
-        .iter()
-        .any(|ind| last_lines_lower.contains(ind));
-    if has_completion {
-        for line in non_empty_lines.iter().rev().take(10) {
-            let clean = strip_ansi(line).trim().to_string();
-            if clean == ">" || clean == ">>" {
-                return Status::Waiting;
-            }
-        }
-    }
-
-    Status::Idle
-}
-
-pub fn detect_vibe_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    // Vibe uses Textual TUI which can render text vertically (one char per line).
-    // Join recent single-char lines to reconstruct words for detection.
-    let recent_text: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(50)
-        .rev()
-        .map(|l| l.trim())
-        .collect::<Vec<&str>>()
-        .join("");
-    let recent_text_lower = recent_text.to_lowercase();
-
-    if last_lines_lower.contains("↑↓ navigate")
-        || last_lines_lower.contains("enter select")
-        || last_lines_lower.contains("esc reject")
-    {
-        return Status::Waiting;
-    }
-
-    if last_lines.contains("⚠") && last_lines_lower.contains("command") {
-        return Status::Waiting;
-    }
-
-    let approval_options = [
-        "yes and always allow",
-        "no and tell the agent",
-        "› 1.",
-        "› 2.",
-        "› 3.",
-    ];
-    for option in &approval_options {
-        if last_lines_lower.contains(option) {
-            return Status::Waiting;
-        }
-    }
-
-    for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("›") && trimmed.len() > 2 {
-            return Status::Waiting;
-        }
-    }
-
-    for spinner in SPINNER_CHARS {
-        if recent_text.contains(spinner) {
-            return Status::Running;
-        }
-    }
-
-    let activity_indicators = [
-        "running",
-        "reading",
-        "writing",
-        "executing",
-        "processing",
-        "generating",
-        "thinking",
-    ];
-    for indicator in &activity_indicators {
-        if recent_text_lower.contains(indicator) {
-            return Status::Running;
-        }
-    }
-
-    if recent_text.ends_with("…") || recent_text.ends_with("...") {
-        return Status::Running;
-    }
-
-    Status::Idle
-}
-
-/// Fallback Codex status detection from pane text. Strategy, in priority order:
-///
-///   1. Structured Plan-mode radio prompts win immediately, since Codex
-///      sometimes renders these alongside a stale spinner from earlier in the
-///      turn.
-///   2. Running is detected from the *current turn block* only, i.e. the lines
-///      below the most recent `─ Worked for ... ─` divider. This stops stale
-///      `• Working ...` markers from a previous turn leaking into a turn that
-///      has already completed.
-///   3. Within the current block we look for two shapes: a bullet-prefixed
-///      live status line carrying an `esc to interrupt` hint (anywhere in the
-///      block), or a bare activity verb / spinner+verb in the last ~10 lines.
-///   4. Waiting is detected from approval prompts and numbered `›`/`❯`
-///      choices. A normal free-form prompt means the turn is done.
-///
-/// All comparisons are case-insensitive (content is lowercased on entry).
-pub fn detect_codex_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if codex_has_plan_radio_prompt(&non_empty_lines) {
-        return Status::Waiting;
-    }
-
-    if codex_has_running_signal(&non_empty_lines) {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &[
-            "continue?",
-            "proceed?",
-            "execute?",
-            "run command?",
-            "enter to select",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    if codex_has_recent_numbered_choice_prompt(&non_empty_lines) {
-        return Status::Waiting;
-    }
-
-    if codex_has_interrupted_turn_without_new_activity(&non_empty_lines) {
-        return Status::Idle;
-    }
-
-    Status::Idle
-}
-
-pub(crate) fn reconcile_codex_hook_status(hook_status: Status, raw_content: &str) -> Status {
-    if hook_status != Status::Running {
-        return hook_status;
-    }
-
-    detect_codex_hook_gap_status(raw_content).unwrap_or(hook_status)
-}
-
-fn detect_codex_hook_gap_status(raw_content: &str) -> Option<Status> {
-    let clean = strip_ansi(raw_content);
-    let content = clean.to_lowercase();
-    let non_empty_lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    // A cancelled Plan-mode radio prompt remains in scrollback above the
-    // interruption marker, so the newer interruption must win here.
-    if codex_has_interrupted_turn_without_new_activity(&non_empty_lines) {
-        return Some(Status::Idle);
-    }
-
-    if codex_has_plan_radio_prompt(&non_empty_lines)
-        || codex_has_recent_numbered_choice_prompt(&non_empty_lines)
-    {
-        return Some(Status::Waiting);
-    }
-
-    if codex_has_completed_turn_prompt(&non_empty_lines) {
-        return Some(Status::Idle);
-    }
-
-    if codex_has_completed_review_prompt(&non_empty_lines) {
-        return Some(Status::Idle);
-    }
-
-    None
-}
-
-fn codex_has_plan_radio_prompt(non_empty_lines: &[&str]) -> bool {
-    let recent_start = non_empty_lines.len().saturating_sub(40);
-    let recent = &non_empty_lines[recent_start..];
-
-    let Some(question_index) = recent.iter().rposition(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("question ") && trimmed.contains("unanswered")
-    }) else {
-        return false;
-    };
-    let Some(choice_index) = recent
-        .iter()
-        .rposition(|line| codex_line_has_numbered_choice_cursor(line.trim()))
-    else {
-        return false;
-    };
-    let Some(submit_hint_index) = recent
-        .iter()
-        .rposition(|line| line.contains("enter to submit answer"))
-    else {
-        return false;
-    };
-
-    if !(question_index <= choice_index && choice_index <= submit_hint_index) {
-        return false;
-    }
-
-    !codex_has_running_signal(&recent[submit_hint_index + 1..])
-}
-
-fn codex_line_has_numbered_choice_cursor(line: &str) -> bool {
-    let Some(rest) = line
-        .strip_prefix("❯")
-        .or_else(|| line.strip_prefix("›"))
-        .map(str::trim_start)
-    else {
-        return false;
-    };
-
-    let mut chars = rest.chars();
-    matches!(chars.next(), Some('1'..='9')) && matches!(chars.next(), Some('.'))
-}
-
-fn codex_has_recent_numbered_choice_prompt(non_empty_lines: &[&str]) -> bool {
-    let recent_start = non_empty_lines.len().saturating_sub(10);
-    let recent = &non_empty_lines[recent_start..];
-    let Some(choice_index) = recent
-        .iter()
-        .rposition(|line| codex_line_has_numbered_choice_cursor(line.trim()))
-    else {
-        return false;
-    };
-    let lines_after_choice = &recent[choice_index + 1..];
-
-    !codex_has_running_signal(lines_after_choice)
-        && !codex_has_non_numbered_cursor_prompt(lines_after_choice)
-}
-
-fn codex_has_non_numbered_cursor_prompt(non_empty_lines: &[&str]) -> bool {
-    non_empty_lines
-        .iter()
-        .any(|line| codex_is_non_numbered_cursor_prompt(line.trim()))
-}
-
-fn codex_has_tail_non_numbered_cursor_prompt(non_empty_lines: &[&str]) -> bool {
-    let Some(prompt_index) = non_empty_lines
-        .iter()
-        .rposition(|line| codex_is_non_numbered_cursor_prompt(line.trim()))
-    else {
-        return false;
-    };
-
-    non_empty_lines[prompt_index + 1..]
-        .iter()
-        .all(|line| codex_is_terminal_footer_line(line.trim()))
-}
-
-fn codex_is_non_numbered_cursor_prompt(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("❯").or_else(|| line.strip_prefix("›")) else {
-        return false;
-    };
-
-    !rest.trim_start().is_empty() && !codex_line_has_numbered_choice_cursor(line)
-}
-
-// The footer Codex prints under its input prompt looks like
-// `gpt-5.5 xhigh fast · ~/project`. The model-prefix list is intentionally
-// narrow so unrelated lines (e.g. assistant prose containing ` · `) don't
-// accidentally satisfy the tail check. If Codex ships a new model family
-// prefix this list needs to grow; the safe failure mode is that the hook
-// keeps reporting Running until it catches up on its own.
-fn codex_is_terminal_footer_line(line: &str) -> bool {
-    line.contains(" · ")
-        && (line.starts_with("gpt-") || line.starts_with("o3") || line.starts_with("o4"))
-}
-
-fn codex_has_interrupted_turn_without_new_activity(non_empty_lines: &[&str]) -> bool {
-    let Some(marker_index) = codex_interruption_marker_end_index(non_empty_lines) else {
-        return false;
-    };
-
-    let lines_after_marker = &non_empty_lines[marker_index + 1..];
-    if codex_has_running_signal(lines_after_marker)
-        || codex_has_plan_radio_prompt(lines_after_marker)
-        || codex_has_recent_numbered_choice_prompt(lines_after_marker)
-        || codex_has_approval_prompt(lines_after_marker)
-        || codex_cursor_prompt_count(lines_after_marker) > 1
-    {
-        return false;
-    }
-
-    true
-}
-
-fn codex_has_completed_turn_prompt(non_empty_lines: &[&str]) -> bool {
-    codex_has_idle_prompt_after_marker(non_empty_lines, |line| {
-        codex_is_completed_work_divider(line.trim())
-    })
-}
-
-fn codex_has_completed_review_prompt(non_empty_lines: &[&str]) -> bool {
-    codex_has_idle_prompt_after_marker(non_empty_lines, |line| {
-        line.trim().contains("<< code review finished >>")
-    })
-}
-
-fn codex_has_idle_prompt_after_marker(
-    non_empty_lines: &[&str],
-    is_marker: impl Fn(&str) -> bool,
-) -> bool {
-    let Some(marker_index) = non_empty_lines.iter().rposition(|line| is_marker(line)) else {
-        return false;
-    };
-
-    let lines_after_marker = &non_empty_lines[marker_index + 1..];
-    !codex_has_running_signal(lines_after_marker)
-        && !codex_has_plan_radio_prompt(lines_after_marker)
-        && !codex_has_recent_numbered_choice_prompt(lines_after_marker)
-        && !codex_has_approval_prompt(lines_after_marker)
-        && codex_has_tail_non_numbered_cursor_prompt(lines_after_marker)
-}
-
-fn codex_interruption_marker_end_index(non_empty_lines: &[&str]) -> Option<usize> {
-    const INTERRUPTED_MARKER: &str =
-        "conversation interrupted - tell the model what to do differently";
-    const MAX_MARKER_LINES: usize = 4;
-
-    for start in (0..non_empty_lines.len()).rev() {
-        let end_exclusive = (start + MAX_MARKER_LINES).min(non_empty_lines.len());
-        let mut joined = String::new();
-
-        for (end, line) in non_empty_lines
-            .iter()
-            .enumerate()
-            .take(end_exclusive)
-            .skip(start)
-        {
-            if !joined.is_empty() {
-                joined.push(' ');
-            }
-            joined.push_str(codex_interruption_line_body(line));
-
-            if collapse_ascii_whitespace(&joined).contains(INTERRUPTED_MARKER) {
-                return Some(end);
-            }
-        }
-    }
-
-    None
-}
-
-fn codex_interruption_line_body(line: &str) -> &str {
-    let trimmed = line.trim_start();
-    trimmed
-        .strip_prefix('■')
-        .map(str::trim_start)
-        .unwrap_or(trimmed)
-}
-
-fn collapse_ascii_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn codex_has_approval_prompt(non_empty_lines: &[&str]) -> bool {
-    let text = non_empty_lines.join("\n");
-    contains_approval_prompt(
-        &text,
-        &[
-            "continue?",
-            "proceed?",
-            "execute?",
-            "run command?",
-            "enter to select",
-            "esc to cancel",
-        ],
-    )
-}
-
-fn codex_cursor_prompt_count(non_empty_lines: &[&str]) -> usize {
-    non_empty_lines
-        .iter()
-        .filter(|line| {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("❯")
-                .or_else(|| trimmed.strip_prefix("›"))
-            else {
-                return false;
-            };
-            !rest.trim_start().is_empty()
+impl<'a> DetectionPlan<'a> {
+    /// `rules_tool` keys configured rules; `agent` follows the hook identity.
+    pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
+        let detector = super::detect::detector(agent)?;
+        Some(Self {
+            profile,
+            rules_tool,
+            detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
+            mode_detector: detector,
         })
-        .count()
+    }
+
+    /// Configured rules carry no identity or age bound, so a verdict from them cannot be reused.
+    pub fn uses_configured_rules(&self) -> bool {
+        self.detector.is_none()
+    }
+
+    /// Identifies the detector in force; differs when an alias edit swaps it.
+    pub fn detector_id(&self) -> Option<usize> {
+        self.detector
+            .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
+    /// True when a manifest rule other than a hook or the title can read idle; a sandboxed resume
+    /// is watched until it does, so adding one changes that agent's resume timing.
+    pub fn screen_can_read_idle(&self) -> bool {
+        self.detector.is_some_and(Detector::screen_can_read_idle)
+    }
+
+    pub fn capture_policy(&self) -> CapturePolicy {
+        self.detector.map_or_else(
+            super::detect::plain_capture_policy,
+            Detector::capture_policy,
+        )
+    }
+
+    /// Hook ages at which a manifest rule's verdict can change without a hook write.
+    pub fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.detector
+            .into_iter()
+            .flat_map(|detector| detector.hook_age_bounds())
+    }
+
+    pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
+        self.detector
+            .and_then(|detector| detector.observation_key(observation))
+    }
+
+    /// `clean` is the original ANSI-stripped capture, before any surface masking.
+    pub fn detect<'capture>(
+        &self,
+        clean: &'capture str,
+        observation: &Observation<'capture>,
+    ) -> Detection<'capture> {
+        if let Some(status) = super::status_rules::detect(self.profile, self.rules_tool, clean) {
+            return Detection {
+                status: Some(status),
+                visible: true,
+                rule: "configured_status_rule",
+                diagnostic: None,
+                mode: self.mode_detector.mode_label(clean),
+            };
+        }
+        self.detector.map_or_else(
+            || Detection {
+                mode: self.mode_detector.mode_label(clean),
+                ..Detection::idle_by_default()
+            },
+            |detector| detector.detect(clean, observation),
+        )
+    }
 }
 
-fn codex_line_starts_with_activity(line: &str) -> bool {
-    let trimmed = codex_status_line_body(line);
-    ["working", "thinking", "processing", "generating"]
-        .iter()
-        .any(|activity| status_line_starts_with_phrase(trimmed, activity))
+/// Run an agent's manifest over one capture, Idle when no rule matches.
+pub fn detect_via_manifest(
+    agent: &str,
+    raw_content: &str,
+    osc_title: &str,
+    hook: Option<HookObservation>,
+) -> Status {
+    super::detect::detect(
+        agent,
+        &strip_ansi(raw_content),
+        &Observation::new(osc_title, hook, true),
+    )
+    .and_then(|d| d.status)
+    .unwrap_or(Status::Idle)
 }
 
-fn codex_line_starts_with_live_interrupt_activity(line: &str) -> bool {
-    let trimmed = codex_status_line_body(line);
-    [
-        "working",
-        "thinking",
-        "processing",
-        "generating",
-        "running command",
-        "starting mcp servers",
-    ]
-    .iter()
-    .any(|activity| status_line_starts_with_phrase(trimmed, activity))
-}
-
-fn codex_line_has_activity_spinner(line: &str) -> bool {
-    let trimmed = codex_status_line_body(line);
-    let Some(rest) = SPINNER_CHARS
-        .iter()
-        .find_map(|spinner| trimmed.strip_prefix(spinner))
-    else {
-        return false;
+macro_rules! manifest_detectors {
+    ($($name:ident => $agent:literal),* $(,)?) => {
+        $(pub fn $name(raw_content: &str) -> Status {
+            detect_via_manifest($agent, raw_content, "", None)
+        })*
     };
-
-    codex_line_starts_with_activity(rest)
 }
 
-fn codex_status_line_body(line: &str) -> &str {
-    let trimmed = line.trim_start();
-    trimmed
-        .strip_prefix("•")
-        .map(str::trim_start)
-        .unwrap_or(trimmed)
+// Stable `fn` pointers for the agent registry.
+manifest_detectors! {
+    detect_claude_status => "claude",
+    detect_opencode_status => "opencode",
+    detect_vibe_status => "vibe",
+    detect_codex_status => "codex",
+    detect_cursor_status => "cursor",
+    detect_copilot_status => "copilot",
+    detect_pi_status => "pi",
+    detect_omp_status => "omp",
+    detect_droid_status => "droid",
+    detect_hermes_status => "hermes",
+    detect_gemini_status => "gemini",
+    detect_qwen_status => "qwen",
+    detect_antigravity_status => "antigravity",
 }
 
-const CODEX_RECENT_ACTIVITY_WINDOW: usize = 10;
-
-fn codex_has_running_signal(non_empty_lines: &[&str]) -> bool {
-    for (index, line) in codex_current_block_lines(non_empty_lines).enumerate() {
-        let trimmed = line.trim();
-
-        if trimmed == "esc to interrupt" || trimmed == "ctrl+c to interrupt" {
-            return true;
-        }
-
-        if codex_line_starts_with_live_interrupt_activity(trimmed)
-            && (trimmed.contains("esc to interrupt") || trimmed.contains("ctrl+c to interrupt"))
-        {
-            return true;
-        }
-
-        if index < CODEX_RECENT_ACTIVITY_WINDOW
-            && (codex_line_starts_with_activity(trimmed)
-                || codex_line_has_activity_spinner(trimmed))
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn codex_current_block_lines<'a>(
-    non_empty_lines: &'a [&'a str],
-) -> impl Iterator<Item = &'a str> + 'a {
-    non_empty_lines
-        .iter()
-        .rev()
-        .copied()
-        .take_while(|line| !codex_is_completed_work_divider(line.trim()))
-}
-
-fn codex_is_completed_work_divider(line: &str) -> bool {
-    line.trim_start_matches('─')
-        .trim_start()
-        .starts_with("worked for")
-}
-
-/// Shared with Codex (`codex_line_starts_with_activity`,
-/// `codex_line_starts_with_live_interrupt_activity`) as well as the Cursor and
-/// Antigravity fallbacks, so the completion-marker suppression applies to every
-/// caller. The completion list is kept small and explicit to avoid swallowing
-/// legitimate activity descriptions that happen to contain past-tense words.
-fn status_line_starts_with_phrase(line: &str, phrase: &str) -> bool {
-    let Some(rest) = line.strip_prefix(phrase) else {
-        return false;
-    };
-    let has_valid_boundary = rest
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_whitespace() || c == '.' || c == '…' || c == ':');
-    has_valid_boundary && !activity_tail_has_completion_marker(rest)
-}
-
-fn activity_tail_has_completion_marker(rest: &str) -> bool {
-    let tail =
-        rest.trim_start_matches(|c: char| c.is_whitespace() || c == '.' || c == '…' || c == ':');
-    if tail.is_empty() {
-        return false;
-    }
-
-    tail.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .take(5)
-        .map(str::to_lowercase)
-        .any(|word| COMPLETED_ACTIVITY_MARKERS.contains(&word.as_str()))
-}
-
-/// Cursor agent status is detected via hooks first, but pane parsing is still
-/// needed when hooks are missing or the Cursor CLI is executing a long-running
-/// turn between hook writes.
-pub fn detect_cursor_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let recent: Vec<&str> = {
-        let non_empty: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-        non_empty.iter().rev().take(30).rev().copied().collect()
-    };
-    let recent_lower = recent.join("\n");
-
-    if contains_approval_prompt(
-        &recent_lower,
-        &[
-            "permission required",
-            "approval required",
-            "allow command",
-            "allow this command",
-            "run this command",
-            "enter to approve",
-            "enter to select",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    // The interrupt hint, spinner, and verb-prefixed activity line all live on
-    // or below Cursor's bottom status bar while a turn is running. Restricting
-    // the check to the last follow-up prompt and the lines below it mirrors the
-    // boundary already used elsewhere and keeps stale scrollback (e.g. a
-    // `ctrl+c to stop` from the previous turn) from re-triggering Running.
-    let active_region = cursor_active_region(&recent);
-    let active_joined = active_region.join("\n");
-
-    if active_joined.contains("ctrl+c to stop")
-        || active_joined.contains("ctrl+c to interrupt")
-        || active_joined.contains("esc to interrupt")
-    {
-        return Status::Running;
-    }
-
-    if has_spinner_activity_line(active_region) {
-        return Status::Running;
-    }
-
-    if active_region
-        .iter()
-        .any(|line| has_live_activity_word(line))
-    {
-        return Status::Running;
-    }
-
-    if cursor_has_follow_up_prompt(&recent) {
-        return Status::Idle;
-    }
-
-    if cursor_has_background_task(&recent_lower) {
-        return Status::Running;
-    }
-
+/// Agents whose status comes from hooks alone render no pane shape to parse.
+pub fn detect_hook_only_status(_content: &str) -> Status {
     Status::Idle
 }
 
-fn cursor_has_background_task(text_lower: &str) -> bool {
-    text_lower.contains("background task") || text_lower.contains("background tasks")
-}
-
-fn cursor_has_follow_up_prompt(lines: &[&str]) -> bool {
-    cursor_last_follow_up_prompt_index(lines).is_some()
-}
-
-/// The active region is the last follow-up prompt plus the lines below it.
-/// Cursor renders its live status bar (interrupt hint, spinner, verb-prefixed
-/// activity) on this prompt line or just below; anything above belongs to the
-/// previous turn's scrollback and must not be treated as a live signal.
-fn cursor_active_region<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
-    match cursor_last_follow_up_prompt_index(lines) {
-        Some(index) => &lines[index..],
-        None => lines,
-    }
-}
-
-fn cursor_last_follow_up_prompt_index(lines: &[&str]) -> Option<usize> {
-    lines
-        .iter()
-        .rposition(|line| cursor_is_follow_up_prompt(line))
-}
-
-fn cursor_is_follow_up_prompt(line: &str) -> bool {
-    let clean_line = line.trim();
-    clean_line == "→" || clean_line.starts_with("→ add a follow-up")
-}
-
-/// Copilot CLI status detection via tmux pane parsing.
-/// Copilot CLI is a full-screen TUI. It shows "Thinking" while the model is
-/// processing and displays tool approval prompts when actions need confirmation.
-pub fn detect_copilot_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if last_lines_lower.contains("thinking")
-        || last_lines_lower.contains("working")
-        || last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-    {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &[
-            "continue?",
-            "run command?",
-            "allow this tool",
-            "approve for the rest",
-            "enter to select",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    if matches_input_prompt(&non_empty_lines, 10, &["copilot>"]) {
-        return Status::Waiting;
-    }
-
-    Status::Idle
-}
-
-/// Pi coding agent status detection via tmux pane parsing.
-/// Pi always auto-approves tool use (no approval gates), so we only detect
-/// Running vs Idle/Waiting-for-input states.
-pub fn detect_pi_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-    {
-        return Status::Running;
-    }
-
-    // Check for input prompt before activity indicators: words like
-    // "reading" or "writing" linger in scrollback after the agent finishes.
-    if matches_input_prompt(&non_empty_lines, 5, &["pi>"]) {
-        return Status::Waiting;
-    }
-
-    let activity_indicators = ["thinking", "working", "reading", "writing", "executing"];
-    for indicator in &activity_indicators {
-        if last_lines_lower.contains(indicator) {
-            return Status::Running;
-        }
-    }
-
-    Status::Idle
-}
-
-/// Factory Droid CLI status detection via tmux pane parsing.
-/// Droid uses an interactive REPL similar to other coding agents. It shows
-/// activity indicators while processing and prompts for input when idle.
-pub fn detect_droid_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-        || last_lines_lower.contains("thinking")
-        || last_lines_lower.contains("working")
-        || last_lines_lower.contains("executing")
-    {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &[
-            "continue?",
-            "proceed?",
-            "execute?",
-            "enter to select",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    if matches_input_prompt(&non_empty_lines, 10, &["droid>"]) {
-        return Status::Waiting;
-    }
-
-    Status::Idle
-}
-
-/// Hermes (NousResearch) status detection via tmux pane parsing.
-/// Used as a fallback when the YAML hook system hasn't written a status file yet.
-/// Detects spinner faces (◜ ◠ ✧), tool execution prefix (┊), thinking verbs,
-/// dangerous-command approval prompt, and input prompt (❯ / ⚡).
-pub fn detect_hermes_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-
-    // Hermes spinner faces animate during LLM calls; only present while active
-    // (unicode, unaffected by to_lowercase).
-    const HERMES_SPINNERS: &[&str] = &["◜", "◠", "✧"];
-    if lines
-        .iter()
-        .any(|line| HERMES_SPINNERS.iter().any(|s| line.contains(s)))
-    {
-        return Status::Running;
-    }
-
-    // While running, Hermes replaces the input prompt with
-    // "❯ Ctrl+C to interrupt…". Check this before the idle-prompt
-    // detection below so we don't misidentify Running as Waiting.
-    if non_empty_lines
-        .iter()
-        .rev()
-        .take(5)
-        .any(|l| l.contains("ctrl+c to interrupt"))
-    {
-        return Status::Running;
-    }
-
-    // Input prompt ❯ (default skin) or ⚡ (cyberpunk skin) on its own means
-    // the agent finished its turn and is ready for the next message — Idle,
-    // not Waiting (which in AoE means "needs user approval for a dangerous
-    // command"). Placed before scrollback activity words to avoid false-positive
-    // Running from a previous turn.
-    for line in non_empty_lines.iter().rev().take(5) {
-        let clean = strip_ansi(line).trim().to_string();
-        if clean == "❯" || clean.starts_with("❯ ") || clean == "⚡" || clean.starts_with("⚡ ")
-        {
-            return Status::Idle;
-        }
-    }
-
-    // Active streaming lines are prefixed with ┊; check recent lines only
-    // to avoid triggering on scrollback from a completed turn.
-    if non_empty_lines
-        .iter()
-        .rev()
-        .take(10)
-        .any(|l| l.contains("┊"))
-    {
-        return Status::Running;
-    }
-
-    // Thinking verbs from the default skin and community Hermes skins.
-    let activity_indicators = [
-        "reasoning",
-        "pondering",
-        "contemplating",
-        "forging",
-        "plotting",
-        "jacking in",
-        "decrypting",
-        "uploading",
-        "processing",
-        "analyzing",
-        "computing",
-        "evaluating",
-    ];
-    for indicator in &activity_indicators {
-        if last_lines.contains(indicator) {
-            return Status::Running;
-        }
-    }
-
-    // Dangerous-command approval prompt.
-    if contains_approval_prompt(
-        &last_lines,
-        &["choice [o/s/a/d]:", "[o]nce", "dangerous command"],
-    ) {
-        return Status::Waiting;
-    }
-
-    Status::Idle
-}
-
-/// Kiro CLI status is detected via hooks (JSON-based), not tmux pane parsing.
-/// This stub exists so the agent registry has a valid function pointer.
-pub fn detect_kiro_status(_content: &str) -> Status {
-    Status::Idle
-}
-
-/// settl status is detected via hooks (TOML-based), not tmux pane parsing.
-/// This stub exists so the agent registry has a valid function pointer.
-pub fn detect_settl_status(_content: &str) -> Status {
-    Status::Idle
-}
-
-pub fn detect_gemini_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-    let last_lines_lower = last_lines.to_lowercase();
-
-    if last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-    {
-        return Status::Running;
-    }
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &["execute?", "enter to select", "esc to cancel"],
-    ) {
-        return Status::Waiting;
-    }
-
-    // Gemini's input prompt is a bare `>` with nothing after it, so we don't
-    // share matches_input_prompt (which also fires on `> something` lines).
-    for line in non_empty_lines.iter().rev().take(10) {
-        let clean_line = strip_ansi(line).trim().to_string();
-        if clean_line == ">" {
-            return Status::Waiting;
-        }
-    }
-
-    Status::Idle
-}
-
-/// Qwen Code status detection via tmux pane parsing.
-/// Qwen Code is a fork of Gemini CLI, so the running/waiting markers mirror
-/// Gemini's: braille spinner + "esc to interrupt" while working, approval
-/// prompts and a numbered `❯` selection menu while waiting.
-pub fn detect_qwen_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines_lower: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-
-    if last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-    {
-        return Status::Running;
-    }
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &[
-            "execute?",
-            "run command?",
-            "enter to select",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    // Numbered selection menu cursor. Qwen renders `›` (U+203A) by default but
-    // also `❯` (U+276F) in some themes; the shared helpers don't cover either.
-    for line in &lines {
-        let trimmed = line.trim();
-        let after_cursor = trimmed
-            .strip_prefix("›")
-            .or_else(|| trimmed.strip_prefix("❯"));
-        if let Some(rest) = after_cursor {
-            let rest = rest.trim_start();
-            if rest.starts_with("1.") || rest.starts_with("2.") || rest.starts_with("3.") {
-                return Status::Waiting;
-            }
-        }
-    }
-
-    if matches_input_prompt(&non_empty_lines, 10, &["qwen>"]) {
-        return Status::Waiting;
-    }
-
-    Status::Idle
-}
-
-pub fn detect_antigravity_status(raw_content: &str) -> Status {
-    let content = raw_content.to_lowercase();
-    let lines: Vec<&str> = content.lines().collect();
-    let non_empty_lines: Vec<&str> = lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-
-    let last_lines_lower: String = non_empty_lines
-        .iter()
-        .rev()
-        .take(30)
-        .rev()
-        .copied()
-        .collect::<Vec<&str>>()
-        .join("\n");
-
-    if last_lines_lower.contains("not signed in")
-        || last_lines_lower.contains("signing in")
-        || last_lines_lower.contains("authorization url")
-        || last_lines_lower.contains("authorization code")
-        || last_lines_lower.contains("google sign-in")
-    {
-        return Status::Waiting;
-    }
-
-    // "Approval Required" is the actual header Antigravity renders above tool
-    // permission prompts. The substring "approve" does NOT appear in
-    // "approval", so the base contains_approval_prompt list misses it; match
-    // explicitly. "deny access" is the rejection button rendered alongside.
-    // "awaiting user approval" is the status line shown while the agent is
-    // blocked on the user's decision.
-    if last_lines_lower.contains("approval required")
-        || last_lines_lower.contains("awaiting user approval")
-        || last_lines_lower.contains("deny access")
-    {
-        return Status::Waiting;
-    }
-
-    if contains_approval_prompt(
-        &last_lines_lower,
-        &[
-            "permission request",
-            "do you trust the contents",
-            "yes, i trust this folder",
-            "execute?",
-            "run command?",
-            "enter to select",
-            "enter confirm",
-            "esc to cancel",
-        ],
-    ) {
-        return Status::Waiting;
-    }
-
-    if last_lines_lower.contains("esc to interrupt")
-        || last_lines_lower.contains("ctrl+c to interrupt")
-        || last_lines_lower.contains("ctrl+c to stop")
-    {
-        return Status::Running;
-    }
-
-    if has_any_spinner(&lines) {
-        return Status::Running;
-    }
-
-    if non_empty_lines
-        .iter()
-        .rev()
-        .take(10)
-        .any(|line| has_live_activity_word(line))
-    {
-        return Status::Running;
-    }
-
-    Status::Idle
+pub fn detect_native_only_status(_content: &str) -> Status {
+    Status::Unknown
 }
 
 #[cfg(test)]
@@ -1418,21 +160,315 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_detect_cursor_status_running_on_live_activity() {
-        let content = "\
+    #[serial_test::serial]
+    fn detection_plan_puts_configured_rules_and_the_title_in_reach() {
+        const PROFILE: &str = "detection-plan-test";
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("deploy to prod?".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+
+        let running = "\u{2736} Working\u{2026} (5s)\ndeploy to prod?\n";
+        assert_eq!(
+            detect_via_manifest("claude", running, "", None),
+            Status::Running,
+            "fixture invariant: the manifest alone reads this screen as Running"
+        );
+        let detection = DetectionPlan::for_manifest(PROFILE, "claude", "claude")
+            .expect("claude has a manifest")
+            .detect(running, &Observation::new("", None, true));
+        assert_eq!(detection.status, Some(Status::Waiting));
+        assert_eq!(detection.rule, "configured_status_rule");
+
+        // Configured rules decide the status, never whether the mode line is read.
+        let rule = "\u{2500}".repeat(40);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        for (body, status) in [
+            ("deploy to prod?", Status::Waiting),
+            ("turn over", Status::Idle),
+        ] {
+            let screen =
+                format!("{body}\n{rule}\n\u{276F} \n{rule}\n  \u{23F5}\u{23F5} auto mode on");
+            let detection = plan.detect(&screen, &Observation::new("", None, true));
+            assert_eq!(
+                (detection.status, detection.mode),
+                (Some(status), Some("auto mode on")),
+                "{body}"
+            );
+        }
+
+        let idle_screen = "turn over\n";
+        let titled =
+            DetectionPlan::for_manifest("no-rules-profile-for-title-test", "claude", "claude")
+                .expect("claude has a manifest")
+                .detect(idle_screen, &Observation::new("\u{2807}", None, true));
+        assert_eq!(titled.status, Some(Status::Running));
+        assert_eq!(titled.rule, "osc_title_working");
+        assert_eq!(
+            detect_via_manifest("claude", idle_screen, "", None),
+            Status::Idle,
+            "the same capture without the title is what the CLI used to report"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detection_plan_forwards_the_manifest_hook_age_bounds() {
+        const PROFILE: &str = "hook-bounds-test";
+        let secs = std::time::Duration::from_secs;
+        let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
+        let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
+        expected.sort();
+        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        let mut bounds: Vec<_> = plan.hook_age_bounds().collect();
+        bounds.sort();
+        assert_eq!(bounds, expected);
+
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("x".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        assert_eq!(plan.hook_age_bounds().count(), 0);
+    }
+
+    fn claude_rule_matches(rule: &str, content: &str) -> bool {
+        super::super::detect::rule_matches("claude", rule, &strip_ansi(content), "", None)
+    }
+
+    fn vibe_rule_matches(rule: &str, content: &str) -> bool {
+        super::super::detect::rule_matches("vibe", rule, &strip_ansi(content), "", None)
+    }
+
+    fn stale_wait() -> Option<super::super::detect::HookObservation> {
+        hook(Status::Waiting, secs(600))
+    }
+
+    fn claude_rule(content: &str) -> &'static str {
+        super::super::detect::detect(
+            "claude",
+            &strip_ansi(content),
+            &Observation::new("", None, true),
+        )
+        .expect("claude has a manifest")
+        .rule
+    }
+
+    fn claude_fresh_bound() -> std::time::Duration {
+        super::super::detect::rule_max_age("claude", "hook_running_fresh")
+            .expect("hook_running_fresh declares a bound")
+    }
+
+    fn hook(
+        status: Status,
+        age: Option<std::time::Duration>,
+    ) -> Option<super::super::detect::HookObservation> {
+        Some(super::super::detect::HookObservation { status, age })
+    }
+
+    fn secs(n: u64) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(n))
+    }
+
+    fn assert_all(detect: fn(&str) -> Status, expected: Status, fixtures: &[&str]) {
+        for (i, content) in fixtures.iter().enumerate() {
+            assert_eq!(detect(content), expected, "fixture {i}: {content}");
+        }
+    }
+
+    fn assert_hook_all(
+        agent: &str,
+        hook: Option<super::super::detect::HookObservation>,
+        expected: Status,
+        panes: &[&str],
+    ) {
+        for (i, pane) in panes.iter().enumerate() {
+            assert_eq!(
+                detect_via_manifest(agent, pane, "", hook),
+                expected,
+                "{agent} fixture {i}: {pane}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_fixture_table() {
+        assert_all(detect_pi_status, Status::Running, &[PI_RUNNING_PANE]);
+        assert_all(
+            detect_pi_status,
+            Status::Idle,
+            &[PI_FINISHED_PANE_WITH_ACTIVITY_PROSE],
+        );
+        assert_all(detect_omp_status, Status::Idle, &[
+            // activity timer without interrupt row
+                "Completed response.\n⠸ 1s > historical timing\n╰─",
+            // indented prose is not an interrupt row
+                "  Completed response.\n⠸ 1s > historical timing\n╰─",
+            // interrupt row without activity timer
+                "⎋ Working…\nπ > idle status\n╰─",
+            // digitless timer
+                "⎋ Working…\n⠸ .s > model status\n╰─",
+            // multi-decimal timer
+                "⎋ Working…\n⠸ 1..2s > model status\n╰─",
+            // leading-zero timer
+                "⎋ Working…\n⠸ 01s > model status\n╰─",
+            // duration prose below interrupt row
+                "⎋ Working…\nThe probe took 1s > historical timing\n╰─",
+            // stale interrupt rows around completed output
+                "⎋ Working…\nDone. Wrote 3 files.\nesc Working...",
+            // duration prose with a single-cell prefix
+                "esc Working...\nx 30m saved per run",
+            // active band pushed above current composer
+                "⎋ Working…\n⠸ 1s > model status\nCompleted response.\n╭── π > idle ─╮\n╰─           ─╯",
+            // persistent elapsed segment
+                "⎋ Working…\nπ > RCA Slow Turn > ⏱ 5m\n╰─",
+            // clock-only first segment
+                "  ⎋ Working…\n\n❯\n ⏱ 5m · RCA Slow Turn",
+            // nerd clock-only first segment
+                "  󱊷 Working…\n\n❯\n  5m  RCA Slow Turn",
+            // ascii clock-only first segment
+                "  esc Working...\n\n>\n t: 5m > RCA Slow Turn",
+            // decorated nerd clock-only first segment
+                "  󱊷 Working…\n\n❯\n  5m  RCA Slow Turn",
+            // decorated unicode clock-only first segment
+                "  ⎋ Working…\n❯\n╭── ⏱ 5m ─╮\n╰─",
+            // stale band with parked pi footer
+                "─ Continue Autonomous · ⏱ 2h4m ─\n❯\n───────────────────────────────────\n π · 🖥 host",
+            // parked claude shape at prompt
+                "❯\n───────────────────────────────────\n π · 🖥 host",
+            // stale parked spinner with prose mentioning esc to cancel
+                "Some tool output: press (esc to cancel) to abort\n\
+                 ❯\n\
+                 ───────────────────────────────────\n\
+                  ⠏ 28s · 🖥 host",
+        ]);
+        // Selector hints without an approval panel are prose, not a prompt.
+        let box_ = "╭── π ─╮\n╰─ ─╯";
+        let selector_hints = [
+            format!("Quoted UI:\nApprove and execute\nRefine plan\nSave and quit\ntab regions · esc cancel\n{box_}"),
+            format!("The instructions said: Enter select · n note\n{box_}"),
+            "╭── π  > approve and execute the migration ─╮\n│ then refine plan wording                    │\n╰─                                           ─╯".to_string(),
+            format!("Options were:\n> Approve and execute\nor Refine plan\n{box_}"),
+            format!("| > Approve and execute |\n|   Refine plan |\n|   Save and quit |\nPlan approved.\nrunning step 1\ndone\n{box_}"),
+            format!("I approve and execute\nthen refine plan things\n{box_}"),
+            format!("│ up/down navigate  enter select  esc cancel │\n{box_}"),
+            format!("│ up/down navigate  enter select  esc cancel │\nI will approve or deny later\n{box_}"),
+            format!("I would approve and execute refine plan steps\n{box_}"),
+            "╭── π > GPT-5.6 Sol ─╮\n│ Enter select · n note while documenting the UI │\n│ second draft line │\n╰──────────────────╯"
+                .to_string(),
+            "│ Enter submit · ↑/↓ scroll · current prompt to answer │\n╭── \u{f0d57} > ─╮"
+                .to_string(),
+            format!("press enter to select an option\n{box_}"),
+        ];
+        assert_all(
+            detect_omp_status,
+            Status::Idle,
+            &selector_hints
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        assert_all(
+            detect_omp_status,
+            Status::Waiting,
+            &[
+                "\
+╭─ Ask ────────────────────────────────────────╮
+│                                              │
+│ Which database for the new service?          │
+│                                              │
+│  ❯ PostgreSQL                                │
+│    SQLite                                    │
+│    Other (type your own)                     │
+│                                              │
+│ Enter select · n note · ↑/↓ move · Esc       │
+│                                              │
+╰──────────────────────────────────────────────╯",
+                "\
+| Space toggle · Enter next · ↑/↓ move · Esc   |
++----------------------------------------------+",
+                "\
+│ Enter submit · ↑/↓ scroll · Esc              │
+╰──────────────────────────────────────────────╯",
+                "\
+│ Finish or clear the current prompt to answer · Esc cancel │
+╰──────────────────────────────────────────────╯",
+                "\
+╭─ Ask ────────────────────────────────────────╮
+│ Enter select · n note · ↑/↓ move · Esc       │
+╰──────────────────────────────────────────────╯
+╭── π > draft ─────────────────────────────────╮
+╰──────────────────────────────────────────────╯",
+                "\
+╭─ Ask ────────────────────────────────────────╮
+│ Finish or clear the current prompt to answer · Esc cancel │
+╰──────────────────────────────────────────────╯
+╭── π > draft ─────────────────────────────────╮
+╰──────────────────────────────────────────────╯",
+            ],
+        );
+        assert_all(
+            detect_claude_status,
+            Status::Waiting,
+            &[
+                CLAUDE_FOLDER_TRUST_PROMPT,
+                CLAUDE_FOLDER_TRUST_PROMPT_WRAPPED,
+                CLAUDE_FOLDER_TRUST_PROMPT_NARROW,
+            ],
+        );
+        // A trust prompt echoed during a live turn is not the dialog.
+        let bodies = [
+            " \u{276f} 1. Yes, I trust this folder\n   2. No, exit",
+            "     \u{276f} 1. Yes, I trust this folder\n       2. No, exit",
+            "  \u{276f} 1. Yes, I trust this folder\n    2. No, exit\n     test result: FAILED",
+            " 1. Yes, I trust this folder is what you pick, and then\n 2. the session starts",
+        ];
+        let mut echoed = Vec::new();
+        for body in bodies {
+            let pane = format!(
+                "\u{25cf} The first-run dialog reads:\n \
+                 Quick safety check: Is this a project you created or one you trust?\n\
+                 {body}\n \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)\n   \
+                 esc to interrupt\n"
+            );
+            echoed.push(pane);
+        }
+        assert_all(
+            detect_claude_status,
+            Status::Running,
+            &echoed.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_all(
+            detect_cursor_status,
+            Status::Running,
+            &[
+                "\
   Grepped \"legacy_engine\" in .
 
  ⠘⠣ Reading  6.66k tokens
 
   → Add a follow-up                                      ctrl+c to stop
 
-  Composer 2.5 · 48.2%                                  Auto-run";
-        assert_eq!(detect_cursor_status(content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_running_on_calling_spinner() {
-        let content = "\
+  Composer 2.5 · 48.2%                                  Auto-run",
+                "\
  ⠀⠞ Calling  23.62k tokens
 
 
@@ -1440,211 +476,190 @@ mod tests {
 
 
   Composer 2.5 · 55.7% · 49 files edited  Auto-run
-";
-        assert_eq!(detect_cursor_status(content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_idle_on_background_task_after_follow_up_prompt() {
-        let content = "\
-  → Add a follow-up
-
-
-  1 background task
-  Composer 2.5 · 39.2% · 20 files edited  Auto-run
-";
-        assert_eq!(detect_cursor_status(content), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_running_on_background_task_without_prompt() {
-        let content = "\
+",
+                "\
   Started processing the request.
 
   1 background task
   Composer 2.5 · 39.2% · 20 files edited  Auto-run
-";
-        assert_eq!(detect_cursor_status(content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_running_on_editing_spinner() {
-        let content = "\
+",
+                "\
   ┌──────────────────────────────┐
   │ Editing src/app/submit/page.tsx
   └──────────────────────────────┘
 
- ⠘⠆ Editing  39.76k tokens";
-        assert_eq!(detect_cursor_status(content), Status::Running);
-    }
+ ⠘⠆ Editing  39.76k tokens",
+            ],
+        );
+        assert_all(
+            detect_cursor_status,
+            Status::Idle,
+            &[
+                "  changes were allowed, shallow copy approved\n\n  \u{2192} Add a follow-up",
+                "\
+  → Add a follow-up
 
-    #[test]
-    fn test_detect_cursor_status_waiting_for_permission_prompt() {
-        let content = "\
-Run this command?
 
-> Allow this command
-  Deny
-
-enter to select · esc to cancel";
-        assert_eq!(detect_cursor_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_idle_on_completed_output() {
-        let content = "\
+  1 background task
+  Composer 2.5 · 39.2% · 20 files edited  Auto-run
+",
+                "\
   Finished the requested changes.
 
   → Add a follow-up
 
-  Composer 2.5 · 60.9% · 4 files edited                 Auto-run";
-        assert_eq!(detect_cursor_status(content), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_cursor_status_idle_on_completed_activity_phrases() {
-        for content in [
-            "Running tests completed successfully.\n\n→ Add a follow-up",
-            "Reading config.toml finished.\n\n→ Add a follow-up",
-            "Editing src/app.rs done.\n\n→ Add a follow-up",
-            "Testing finished with success.\n\n→ Add a follow-up",
-        ] {
-            assert_eq!(detect_cursor_status(content), Status::Idle);
-        }
-    }
-
-    #[test]
-    fn test_detect_cursor_status_idle_on_completed_activity_without_prompt() {
-        // Exercises activity_tail_has_completion_marker directly: no follow-up
-        // prompt line is present, so the result depends on the verb-prefixed
-        // line being suppressed because of the completion marker that follows.
-        for content in [
-            "Running tests completed successfully.\n  Composer 2.5",
-            "Reading config.toml finished.\n  Composer 2.5",
-            "Editing src/app.rs done.\n  Composer 2.5",
-            "Testing finished with success.\n  Composer 2.5",
-        ] {
-            assert_eq!(detect_cursor_status(content), Status::Idle);
-        }
-    }
-
-    #[test]
-    fn test_detect_cursor_status_idle_on_stale_spinner_before_follow_up_prompt() {
-        let content = "\
+  Composer 2.5 · 60.9% · 4 files edited                 Auto-run",
+                "\
  ⠘⠆ Editing  39.76k tokens
 
   Updated src/app/submit/page.tsx
 
   → Add a follow-up
 
-  Composer 2.5 · 56.1% · 26 files edited  Auto-run";
-        assert_eq!(detect_cursor_status(content), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_claude_status_idle_on_plain_text() {
-        // No spinner, no interrupt hint, no token counter: Idle.
-        assert_eq!(detect_claude_status(""), Status::Idle);
-        assert_eq!(detect_claude_status("Some output\n> "), Status::Idle);
-        assert_eq!(
-            detect_claude_status("file saved successfully"),
-            Status::Idle
+  Composer 2.5 · 56.1% · 26 files edited  Auto-run",
+            ],
         );
-    }
+        assert_all(
+            detect_cursor_status,
+            Status::Waiting,
+            &["\
+Run this command?
 
-    #[test]
-    fn test_detect_claude_status_running_on_interrupt_hint() {
-        // The most reliable signal: Claude prints an interrupt hint while
-        // a turn is generating.
-        assert_eq!(
-            detect_claude_status("✶ Working…\n  esc to interrupt"),
-            Status::Running
+> Allow this command
+  Deny
+
+enter to select · esc to cancel"],
         );
-        assert_eq!(
-            detect_claude_status("Generating...\nctrl+c to interrupt"),
-            Status::Running
+        assert_all(
+            detect_claude_status,
+            Status::Idle,
+            &[
+                "",
+                "Some output\n> ",
+                "file saved successfully",
+                "✻ Worked for 1m 52s",
+                "● Cooked for 30s",
+                "· Brewed for 2m 10s",
+                "* foo…",
+                "* Cooked an amazing dish today…",
+                "· Some random response text ending with…",
+                "\
+\u{25cf} The detector asks: Is this a project you created or
+ one you trust? That phrase is the third arm.
+ 1. the first arm
+ 2. the second arm
+",
+                "\
+ Q: what is this
+ a project you created or one you trust is one you can vouch for.
+ 1. yes
+",
+                "\
+✻ Churned for 1m 40s\n\
+❯ \n\
+  ◯ general-purpose  Summarize tmux module pub fns    1m 14s · ↓ 40.4k tokens",
+            ],
         );
-    }
+        assert_all(
+            detect_claude_status,
+            Status::Running,
+            &[
+                "✶ Working…\n  esc to interrupt",
+                "Generating...\nctrl+c to interrupt",
+                "✶ Working… (4s · ↓ 88 tokens)",
+                "● Cooking… (12s · ↓ 1234 tokens)",
+                "✶ Working…",
+                "✻ Herding…",
+                "● Pondering…",
+                "· Sautéing…",
+                "● Working…",
+                "\
+● The fixture renders these options:
+  ❯ 1. Static plugin (comparator stays core)
+    2. True-worker extraction
+  and then the footer line:
+  ⎿ 2052   Enter to select · ↑/↓ to navigate · Esc to cancel
 
-    #[test]
-    fn test_detect_claude_status_running_on_live_token_counter() {
-        // The (Xs · ↓ N tokens) counter only renders during generation.
-        assert_eq!(
-            detect_claude_status("✶ Working… (4s · ↓ 88 tokens)"),
-            Status::Running
+✶ Herding… (12s · ↓ 1234 tokens)
+  esc to interrupt",
+                "\
+  The footer reads \"Enter to select · ↑/↓ to navigate\" while parked.
+
+✶ Working… (4s · ↓ 88 tokens)
+  esc to interrupt",
+                "\
+  Here is the plan:
+  1. Read the config
+  2. Patch the parser
+
+✶ Working… (4s · ↓ 88 tokens)
+  esc to interrupt",
+                "\
+\u{25cf} The detector asks: Is this a project you created or
+ one you trust? That phrase is the third arm.
+ 1. the first arm
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+",
+                "\
+\u{25cf} The prompt asks: Is this a project you created or one you trust?
+ The highlighted option reads Yes, I trust this folder.
+ 1. the first arm
+ 2. the second arm
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+",
+                "\
+ \u{25cf} the answer the user gives is Yes,
+ I trust this folder more than the upstream mirror. Is this a project
+ you created or one you trust? was the wording.
+ 1. unrelated
+ \u{2736} Working\u{2026} (3s)
+   esc to interrupt
+",
+                "\
+  2812 \u{276f} 1. Yes, I trust this folder
+  2813   2. No, exit
+\u{25cf} That is the fixture. Is this a project you created or one you trust?
+ 1. an unrelated list item
+ \u{2736} Working\u{2026} (4s)
+   esc to interrupt
+",
+                "\
+\u{25cf} Here is what the docs show:
+> 1. Yes, I trust this folder
+> 2. No, exit
+\u{25cf} And the question was: Is this a project you created or one you trust?
+ \u{273b} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+",
+                "\
+\u{25cf} That is the fixture. Is this a project you created or one you trust?
+ 1. an unrelated list item
+  2812 \u{276f} 1. Yes, I trust this folder
+  2813   2. No, exit
+ \u{273b} Working\u{2026} (4s)
+   esc to interrupt
+",
+                "\
+\u{25cf} The plan:
+ 1. read the prompt, which asks: Is this a project you created or one you trust?
+ the highlighted option is Yes, I trust this folder
+ and then we proceed.
+ \u{273b} Working\u{2026} (9s)
+   esc to interrupt
+",
+                "\
+✻ Waiting for 1 background agent to finish\n\
+❯ \n\
+  ◯ general-purpose  Summarize tmux module pub fns    19s · ↓ 36.4k tokens",
+            ],
         );
-        assert_eq!(
-            detect_claude_status("● Cooking… (12s · ↓ 1234 tokens)"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_claude_status_running_on_spinner_verb_shape() {
-        // <frame> <Verb…> is the live spinner line.
-        assert_eq!(detect_claude_status("✶ Working…"), Status::Running);
-        assert_eq!(detect_claude_status("✻ Herding…"), Status::Running);
-        assert_eq!(detect_claude_status("● Pondering…"), Status::Running);
-        assert_eq!(detect_claude_status("· Sautéing…"), Status::Running);
-        // Reduced-motion mode renders a static ●.
-        assert_eq!(detect_claude_status("● Working…"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_claude_status_idle_on_past_tense_completion() {
-        // Same frame char, but "Worked for 1m 52s" means the turn is done.
-        assert_eq!(detect_claude_status("✻ Worked for 1m 52s"), Status::Idle);
-        assert_eq!(detect_claude_status("● Cooked for 30s"), Status::Idle);
-        assert_eq!(detect_claude_status("· Brewed for 2m 10s"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_claude_status_ignores_lowercase_after_frame() {
-        // "* foo…" (e.g. a markdown bullet that happens to end with an
-        // ellipsis) should not be mistaken for an active spinner. Active
-        // verbs are always capitalized.
-        assert_eq!(detect_claude_status("* foo…"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_claude_status_ignores_markdown_bullet_with_trailing_ellipsis() {
-        // Rendered markdown bullets can start with a frame char and a
-        // capitalized word and end with a trailing `…`. The live spinner
-        // line always has the ellipsis inside the first word
-        // (`Cooking…`), not several words later, so we don't flag this
-        // as Running.
-        assert_eq!(
-            detect_claude_status("* Cooked an amazing dish today…"),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_claude_status("· Some random response text ending with…"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_claude_status_finds_signal_above_blank_padding() {
-        // Real `tmux capture-pane -S -50` typically returns 50 lines even
-        // when the agent has only painted 2-3 lines at the top, with the
-        // rest blank. The detector must skip blank lines, not just look at
-        // the literal last N lines, or it'll miss every signal.
-        let mut content = String::from("✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt\n");
-        for _ in 0..40 {
-            content.push('\n');
-        }
-        assert_eq!(detect_claude_status(&content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_claude_status_waiting_on_bash_permission_prompt() {
-        // Regression for #1913: a sandboxed Claude session reaches the
-        // pane fallback (the host can't read the in-container hook status),
-        // and Claude keeps its live spinner line rendered *below* the
-        // approval prompt while it waits. The prompt must outrank the
-        // spinner or the session reports Running (green) the whole time
-        // it is blocked on the user.
-        let content = "\
+        assert_all(
+            detect_claude_status,
+            Status::Waiting,
+            &[
+                "\
   Bash command
 
     SANDBOX=aoe-sandbox-ee1a86c7
@@ -1657,446 +672,95 @@ enter to select · esc to cancel";
   Esc to cancel · Tab to amend
 
 ✶ Herding… (53s · ↓ 7.0k tokens)
-  Tip: Use /bts to ask a quick side question without interrupting Claude's current work";
-        assert_eq!(detect_claude_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_claude_status_waiting_on_edit_permission_prompt() {
-        let content = "\
+  Tip: Use /bts to ask a quick side question without interrupting Claude's current work",
+                "\
   Do you want to make this edit to src/main.rs?
   ❯ 1. Yes
     2. Yes, allow all edits during this session (shift+tab)
     3. No, and tell Claude what to do differently (esc)
 
-✶ Cooking… (8s · ↓ 412 tokens)";
-        assert_eq!(detect_claude_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_claude_status_waiting_on_plan_exit_prompt() {
-        let content = "\
+✶ Cooking… (8s · ↓ 412 tokens)",
+                "\
   Would you like to proceed?
   ❯ 1. Yes, and auto-accept edits
     2. Yes, and manually approve edits
-    3. No, keep planning";
-        assert_eq!(detect_claude_status(content), Status::Waiting);
-    }
+    3. No, keep planning",
+                "\
+  PREMISE GATE (your call, not auto-decided).
+  So which shape do you actually want?
 
-    #[test]
-    fn test_detect_claude_status_running_not_confused_by_numbered_prose() {
-        // A numbered list in assistant prose must not be mistaken for an
-        // approval prompt: without a "do you want to" / "would you like to
-        // proceed" question, the live spinner still wins.
-        let content = "\
-  Here is the plan:
-  1. Read the config
-  2. Patch the parser
+  ❯ 1. Static plugin (comparator stays core)
+    2. True-worker extraction (as first scoped)
+    3. Don't extract; ship the valuable byproducts
 
-✶ Working… (4s · ↓ 88 tokens)
-  esc to interrupt";
-        assert_eq!(detect_claude_status(content), Status::Running);
-    }
+  Enter to select · ↑/↓ to navigate · Esc to cancel",
+                "\
+  How should the encryption key be managed?
 
-    #[test]
-    fn test_reconcile_claude_hook_status_waiting_on_approval_prompt() {
-        // The hook reports Running (PreToolUse fired) but the pane is parked
-        // on a permission prompt with the spinner still alive below it. The
-        // reconciler must downgrade to Waiting. ANSI is preserved here to
-        // exercise the strip path the live capture goes through. See #1913.
-        let pane = "\x1b[1m  Do you want to proceed?\x1b[0m\n\
-  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend\n\
-\x1b[38;5;174m✶\x1b[0m Herding… (53s · ↓ 7.0k tokens)";
-        assert_eq!(
-            reconcile_claude_hook_status(Status::Running, pane),
-            Status::Waiting
+  ❯ 1. Require OTARI_SECRET_KEY
+    2. Auto-generate KEK to a file
+    3. Auto-generate KEK in DB
+
+  Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
+            ],
         );
-    }
-
-    #[test]
-    fn test_reconcile_claude_hook_status_keeps_running_without_prompt() {
-        let pane = "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt";
-        assert_eq!(
-            reconcile_claude_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_claude_hook_status_passes_non_running_through() {
-        // A Notification(permission_prompt) hook that does fire writes
-        // Waiting directly; the reconciler must not second-guess it, and an
-        // Idle/Waiting hook is trusted as-is even with no pane evidence.
-        assert_eq!(
-            reconcile_claude_hook_status(Status::Waiting, ""),
-            Status::Waiting
-        );
-        assert_eq!(
-            reconcile_claude_hook_status(Status::Idle, "Do you want to proceed?\n1. Yes"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_claude_status_handles_v2_1_118_per_word_ansi() {
-        // Regression for #890: Claude Code v2.1.118 wraps each word in ANSI
-        // color escapes. After the dispatcher strips ANSI we should still
-        // see the spinner+verb shape and the interrupt hint.
-        let ansi_running = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
-        assert_eq!(
-            detect_status_from_content(ansi_running, "claude"),
+        assert_all(
+            detect_opencode_status,
             Status::Running,
-            "Per-word ANSI coloring must not prevent Running detection for Claude Code"
+            &[
+                "Processing your request\nesc to interrupt",
+                "Working... esc interrupt",
+                "Generating ⠋",
+                "Loading ⠹",
+            ],
         );
-    }
-
-    #[test]
-    fn test_detect_status_from_content_unknown_tool_returns_idle() {
-        let status = detect_status_from_content("Processing ⠋", "unknown_tool");
-        assert_eq!(status, Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_status_strips_ansi_before_matching() {
-        // capture-pane -e injects ANSI color codes between characters, which
-        // can split signal strings like "esc interrupt" so they no longer match
-        // as plain substrings. The dispatcher must strip ANSI before calling
-        // any agent detector.
-        let ansi_running =
-            "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m";
-        assert_eq!(
-            detect_status_from_content(ansi_running, "opencode"),
+        assert_all(
+            detect_opencode_status,
+            Status::Waiting,
+            &[
+                "allow this action? [y/n]",
+                "continue? (y/n)",
+                "△ Permission required\n  Allow once   Allow always   Reject",
+                "task complete.\n>",
+                "ready for input\n> ",
+                "done! what else can i help with?\n>",
+                "Select:\n❯ 1. Option A\n  2. Option B",
+                "Task complete! What else can I help with?\n>",
+                "Ready\n>>",
+            ],
+        );
+        assert_all(
+            detect_opencode_status,
+            Status::Idle,
+            &[
+                "some random output",
+                "file saved successfully",
+                "The approved plan remains:",
+                "the config will allow overrides",
+                "No permission required to run the tests.",
+            ],
+        );
+        assert_all(
+            detect_vibe_status,
+            Status::Idle,
+            &[
+                "some random output",
+                "file saved successfully",
+                "Done!",
+                "main · 3 files changed",
+            ],
+        );
+        assert_all(
+            detect_codex_status,
             Status::Running,
-            "ANSI codes around 'esc interrupt' should not prevent Running detection"
-        );
-
-        let ansi_spinner = "\x1b[38;2;255;255;255m⠋\x1b[0m generating";
-        assert_eq!(
-            detect_status_from_content(ansi_spinner, "opencode"),
-            Status::Running,
-            "ANSI codes around spinner chars should not prevent Running detection"
-        );
-    }
-
-    #[test]
-    fn test_detect_opencode_status_running() {
-        assert_eq!(
-            detect_opencode_status("Processing your request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_opencode_status("Working... esc interrupt"),
-            Status::Running
-        );
-        assert_eq!(detect_opencode_status("Generating ⠋"), Status::Running);
-        assert_eq!(detect_opencode_status("Loading ⠹"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_opencode_status_waiting() {
-        assert_eq!(
-            detect_opencode_status("allow this action? [y/n]"),
-            Status::Waiting
-        );
-        assert_eq!(detect_opencode_status("continue? (y/n)"), Status::Waiting);
-        assert_eq!(detect_opencode_status("approve changes"), Status::Waiting);
-        assert_eq!(detect_opencode_status("task complete.\n>"), Status::Waiting);
-        assert_eq!(
-            detect_opencode_status("ready for input\n> "),
-            Status::Waiting
-        );
-        assert_eq!(
-            detect_opencode_status("done! what else can i help with?\n>"),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_detect_opencode_status_idle() {
-        assert_eq!(detect_opencode_status("some random output"), Status::Idle);
-        assert_eq!(
-            detect_opencode_status("file saved successfully"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_opencode_status_numbered_selection() {
-        let content = "Select:\n❯ 1. Option A\n  2. Option B";
-        assert_eq!(detect_opencode_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_opencode_status_completion_with_prompt() {
-        let content = "Task complete! What else can I help with?\n>";
-        assert_eq!(detect_opencode_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_opencode_status_double_prompt() {
-        assert_eq!(detect_opencode_status("Ready\n>>"), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_vibe_status_running() {
-        // Braille spinners
-        assert_eq!(detect_vibe_status("processing ⠋"), Status::Running);
-        assert_eq!(detect_vibe_status("⠹"), Status::Running);
-
-        // Activity indicators
-        assert_eq!(detect_vibe_status("Running bash"), Status::Running);
-        assert_eq!(detect_vibe_status("Reading file"), Status::Running);
-        assert_eq!(detect_vibe_status("Writing changes"), Status::Running);
-        assert_eq!(detect_vibe_status("Generating code"), Status::Running);
-
-        // Vertical text (Vibe's Textual TUI renders one char per line)
-        assert_eq!(
-            detect_vibe_status("⠋\nR\nu\nn\nn\ni\nn\ng\nb\na\ns\nh\n…"),
-            Status::Running
-        );
-
-        // Ellipsis indicates ongoing activity
-        assert_eq!(detect_vibe_status("Working…"), Status::Running);
-        assert_eq!(detect_vibe_status("Loading..."), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_vibe_status_waiting() {
-        // Vibe's approval prompt navigation hints
-        assert_eq!(
-            detect_vibe_status("↑↓ navigate  Enter select  ESC reject"),
-            Status::Waiting
-        );
-        // Tool approval warning
-        assert_eq!(
-            detect_vibe_status("⚠ bash command\nExecute this?"),
-            Status::Waiting
-        );
-        // Approval options
-        assert_eq!(
-            detect_vibe_status(
-                "› Yes\n  Yes and always allow bash for this session\n  No and tell the agent"
-            ),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_detect_vibe_status_idle() {
-        assert_eq!(detect_vibe_status("some random output"), Status::Idle);
-        assert_eq!(detect_vibe_status("file saved successfully"), Status::Idle);
-        assert_eq!(detect_vibe_status("Done!"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running() {
-        assert_eq!(
-            detect_codex_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_codex_status("thinking about your request"),
-            Status::Running
-        );
-        assert_eq!(detect_codex_status("working on task"), Status::Running);
-        assert_eq!(detect_codex_status("generating ⠋"), Status::Running);
-        assert_eq!(
-            detect_codex_status("⠋ thinking about your request"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_codex_status("• Working (4s • esc to interrupt)"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_codex_status_waiting() {
-        assert_eq!(
-            detect_codex_status("run this command? (y/n)"),
-            Status::Waiting
-        );
-        assert_eq!(detect_codex_status("approve changes?"), Status::Waiting);
-        assert_eq!(
-            detect_codex_status("execute this action? [y/n]"),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle() {
-        assert_eq!(detect_codex_status("file saved"), Status::Idle);
-        assert_eq!(detect_codex_status("random output text"), Status::Idle);
-        assert_eq!(
-            detect_codex_status("based on your working example, aliases are safest"),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_codex_status("braille spinner characters like ⠋, ⠙, etc."),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_codex_status("• I found the shared API base and the routing map"),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_codex_status("• Starting MCP servers can take a while"),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_codex_status("• Running command examples can be misleading"),
-            Status::Idle
-        );
-        assert_eq!(detect_codex_status("ready\ncodex>"), Status::Idle);
-        assert_eq!(detect_codex_status("done\n>"), Status::Idle);
-        assert_eq!(
-            detect_codex_status("› Find and fix a bug in @filename"),
-            Status::Idle
-        );
-        assert_eq!(
-            detect_codex_status("› Run /review on my current changes"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle_for_normal_prompt_tails() {
-        let lithuanians = r#"
-• Fixed and staged src/tui/home/render.rs:695. The margin span now uses Span::raw(" "), avoiding clippy::repeat_once.
-
-  Verification passed: cargo clippy --lib -- -D warnings.
-
-
-› Find and fix a bug in @filename
-
-  gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        let persians = r#"
-• You picked: Banana.
-
-
-› Run /review on my current changes
-
-  gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(lithuanians), Status::Idle);
-        assert_eq!(detect_codex_status(persians), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle_after_interruption() {
-        let pane = r#"
-  If your API supports an array/operator filter like value_in, then this could be shorter,
-  but based on your working example, aliases are the safest GraphQL-native way to query all of them in one request.
-
-
-› asdasd
-
-
-■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
-
-
-› dasdasd
-
-  gpt-5.5 medium · ~/tomatom/connector-plus-shopty/shopty
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_waiting_after_stale_interruption_before_approval() {
-        let pane = r#"
-■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
-
-› Try again
-
-run this command? (y/n)
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle_after_stale_interruption_before_prompt() {
-        let pane = r#"
-■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
-
-› Try again
-
-• No action taken.
-
-› What next?
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle_after_completed_turn() {
-        let pane = r#"
-  Note: git status still shows MM src/tmux/status_detection.rs, meaning earlier staged changes exist and this latest fix is
-  unstaged on top.
-
-• Working (4s • esc to interrupt)
-
-─ Worked for 1m 22s ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-
-› asd
-
-
-• No action taken.
-
-  gpt-5.5 high · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_idle_with_spinner_examples_in_scrollback() {
-        let pane = r#"
-  tmux capture-pane -p -e -S -50
-
-  Then it strips ANSI and runs the detector for that agent.
-  See src/tmux/session.rs:290 and src/tmux/
-  status_detection.rs:38.
-
-  For Codex specifically, active work is detected from:
-
-  - esc to interrupt
-  - ctrl+c to interrupt
-  - recent status-like lines starting with working, thinking,
-    processing, or generating
-  - braille spinner characters like ⠋, ⠙, etc.
-
-  That logic is in src/tmux/status_detection.rs:344.
-
-  If those running signals are not present, it then checks
-  waiting signals like approvals or numbered choices.
-  If none match, it falls back to Idle.
-
-  So this is not OS process-state detection like “is the
-  process using CPU.” It is mostly agent UI/state detection
-  from hooks or tmux pane text.
-
-──────────────────────────────────────────────────────────────
-
-
-› Run /review on my current changes
-
-  gpt-5.5 high · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running_with_prompt_below_activity_line() {
-        let pane = r#"
+            &[
+                "processing request\nesc to interrupt",
+                "thinking about your request",
+                "working on task",
+                "generating ⠋",
+                "⠋ thinking about your request",
+                "• Working (4s • esc to interrupt)",
+                r#"
 │ model:     gpt-5.4-mini medium   /model to change │
 │ directory: ~/tomatom/connector-plus-shopty/shopty │
 ╰───────────────────────────────────────────────────╯
@@ -2127,14 +791,8 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Summarize recent commits
 
   gpt-5.4-mini medium · ~/tomatom/connector-plus-shopty/shopty
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running_with_verbose_command_output() {
-        let pane = r#"
+"#,
+                r#"
 › Run the tests
 
 • Running command: cargo test (18s • esc to interrupt)
@@ -2157,14 +815,8 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Summarize recent commits
 
   gpt-5.5 high · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running_while_starting_mcp_servers() {
-        let pane = r#"
+"#,
+                r#"
   Note: git status still shows MM src/tmux/status_detection.rs, meaning earlier staged changes exist and this latest fix is
   unstaged on top.
 
@@ -2195,14 +847,8 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Run /review on my current changes
 
   gpt-5.5 high · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running_with_verbose_mcp_startup_output() {
-        let pane = r#"
+"#,
+                r#"
 › Run /review on my current changes
 
 • Starting MCP servers (1/2): sentry (31s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close
@@ -2225,45 +871,8 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Summarize recent commits
 
   gpt-5.5 high · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(detect_codex_status(pane), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_codex_status_request_user_input() {
-        // Regression test for codex `request_user_input` (Plan-mode radio UI).
-        // The hint line contains "esc to interrupt", which previously
-        // short-circuited to Running before any Waiting heuristic could fire.
-        let pane = "\
-  Question 1/1 (1 unanswered)
-  Which fruit do you want?
-
-  › 1. Banana (Recommended)  Choose banana.
-    2. Orange                Choose orange.
-    3. Apple                 Choose apple.
-    4. None of the above     Optionally, add details in notes (tab).
-
-  tab to add notes | enter to submit answer | esc to interrupt
-";
-        assert_eq!(detect_codex_status(pane), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_codex_status_request_user_input_radio_only() {
-        // `›` (U+203A) menu cursor should also flip to Waiting on its own,
-        // independent of the hint-line tokens.
-        let pane = "\
-  › 1. Yes
-    2. No
-    3. Maybe
-";
-        assert_eq!(detect_codex_status(pane), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_codex_status_running_after_stale_radio_prompt() {
-        let pane = r#"
+"#,
+                r#"
   Question 1/1 (1 unanswered)
   Do you want apple, banana, orange, or something else?
 
@@ -2277,14 +886,945 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Apple
 
 • Working (4s • esc to interrupt)
-"#;
+"#,
+            ],
+        );
+        assert_all(
+            detect_codex_status,
+            Status::Waiting,
+            &[
+                "run this command? (y/n)",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+                "execute this action? [y/n]",
+                r#"
+■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
 
-        assert_eq!(detect_codex_status(pane), Status::Running);
+› Try again
+
+run this command? (y/n)
+"#,
+                "\
+  Question 1/1 (1 unanswered)
+  Which fruit do you want?
+
+  › 1. Banana (Recommended)  Choose banana.
+    2. Orange                Choose orange.
+    3. Apple                 Choose apple.
+    4. None of the above     Optionally, add details in notes (tab).
+
+  tab to add notes | enter to submit answer | esc to interrupt
+",
+                "\
+  › 1. Yes
+    2. No
+    3. Maybe
+",
+            ],
+        );
+        assert_all(
+            detect_codex_status,
+            Status::Idle,
+            &[
+                "file saved",
+                "random output text",
+                "based on your working example, aliases are safest",
+                "braille spinner characters like ⠋, ⠙, etc.",
+                "• I found the shared API base and the routing map",
+                "• Starting MCP servers can take a while",
+                "• Running command examples can be misleading",
+                "ready\ncodex>",
+                "done\n>",
+                "› Find and fix a bug in @filename",
+                "› Run /review on my current changes",
+                r#"
+• Fixed and staged src/tui/home/render.rs:695. The margin span now uses Span::raw(" "), avoiding clippy::repeat_once.
+
+  Verification passed: cargo clippy --lib -- -D warnings.
+
+
+› Find and fix a bug in @filename
+
+  gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
+"#,
+                r#"
+• You picked: Banana.
+
+
+› Run /review on my current changes
+
+  gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
+"#,
+                r#"
+  If your API supports an array/operator filter like value_in, then this could be shorter,
+  but based on your working example, aliases are the safest GraphQL-native way to query all of them in one request.
+
+
+› asdasd
+
+
+■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
+
+
+› dasdasd
+
+  gpt-5.5 medium · ~/tomatom/connector-plus-shopty/shopty
+"#,
+                r#"
+■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
+
+› Try again
+
+• No action taken.
+
+› What next?
+"#,
+                r#"
+  Note: git status still shows MM src/tmux/status_detection.rs, meaning earlier staged changes exist and this latest fix is
+  unstaged on top.
+
+• Working (4s • esc to interrupt)
+
+─ Worked for 1m 22s ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+› asd
+
+
+• No action taken.
+
+  gpt-5.5 high · ~/appsSource/agent-of-empires
+"#,
+                r#"
+  tmux capture-pane -p -e -S -50
+
+  Then it strips ANSI and runs the detector for that agent.
+  See src/tmux/session.rs:290 and src/tmux/
+  status_detection.rs:38.
+
+  For Codex specifically, active work is detected from:
+
+  - esc to interrupt
+  - ctrl+c to interrupt
+  - recent status-like lines starting with working, thinking,
+    processing, or generating
+  - braille spinner characters like ⠋, ⠙, etc.
+
+  That logic is in src/tmux/status_detection.rs:344.
+
+  If those running signals are not present, it then checks
+  waiting signals like approvals or numbered choices.
+  If none match, it falls back to Idle.
+
+  So this is not OS process-state detection like “is the
+  process using CPU.” It is mostly agent UI/state detection
+  from hooks or tmux pane text.
+
+──────────────────────────────────────────────────────────────
+
+
+› Run /review on my current changes
+
+  gpt-5.5 high · ~/appsSource/agent-of-empires
+"#,
+            ],
+        );
+        assert_all(
+            detect_gemini_status,
+            Status::Running,
+            &[
+                "processing request\nesc to interrupt",
+                "generating ⠋",
+                "working ⠹",
+            ],
+        );
+        assert_all(
+            detect_gemini_status,
+            Status::Waiting,
+            &[
+                "run this command? (y/n)",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+                "execute this action? [y/n]",
+                "ready\n>",
+            ],
+        );
+        assert_all(
+            detect_gemini_status,
+            Status::Idle,
+            &["file saved", "random output text"],
+        );
+        assert_all(
+            detect_copilot_status,
+            Status::Running,
+            &[
+                "processing request\nesc to interrupt",
+                "Thinking about your request",
+                "working ⠋",
+                "loading ⠹",
+                "┃\n◎ Working esc cancel    MAI-Code-1-Flash",
+            ],
+        );
+        assert_all(
+            detect_copilot_status,
+            Status::Waiting,
+            &[
+                "run command? (y/n)",
+                "Allow this tool to run?",
+                "Do you want to run this command?\n\u{276f} 1. Yes\n  \
+                    2. Yes, and approve `ls` for the rest of the running session\n  \
+                    3. No, and tell Copilot what to do differently (Esc)",
+                "pick an option\nenter to select",
+                "done\n>",
+                "done\ncopilot>",
+                "answer text\n┃\n/ commands · ? help · tab next tab",
+                "> summarize the readme\n\
+                    ◎ Working esc cancel    MAI-Code-1-Flash\n\
+                    Here is the summary. ⠋\n\
+                    It covers setup and usage.\n\
+                    More detail follows here.\n\
+                    ┃\n\
+                    / commands · ? help · tab next tab",
+                "> summarize the readme\n\
+                           ◎ Working esc cancel\n\
+                           Here is the summary.\n\
+                           It covers setup and usage.\n\
+                           More detail follows here.\n\
+                           >",
+            ],
+        );
+        assert_all(
+            detect_copilot_status,
+            Status::Idle,
+            &[
+                "file saved",
+                "random output text",
+                "need more? help is available; use tab next tab to switch",
+                "You can approve it for the rest of the running session, or tell Copilot what to do differently.",
+            ],
+        );
+        assert_all(
+            detect_pi_status,
+            Status::Running,
+            &[
+                "generating ⠋",
+                "loading ⠹",
+                "processing request\nesc to interrupt",
+                "thinking about code",
+                "reading file.ts",
+            ],
+        );
+        assert_all(
+            detect_pi_status,
+            Status::Waiting,
+            &[
+                "done\n>",
+                "ready\n> ",
+                "complete\npi>",
+                "reading config.toml\nDone.\n>",
+            ],
+        );
+        assert_all(
+            detect_pi_status,
+            Status::Idle,
+            &["file saved", "random output text"],
+        );
+        assert_all(
+            detect_droid_status,
+            Status::Running,
+            &[
+                "processing request\nesc to interrupt",
+                "thinking about your request",
+                "working on task",
+                "executing command",
+                "generating ⠋",
+            ],
+        );
+        assert_all(
+            detect_droid_status,
+            Status::Waiting,
+            &[
+                "run this command? (y/n)",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+                "execute this action? [y/n]",
+                "Command to approve\n  ls -la\n\n\u{276f} Yes, allow\n  Yes, and always allow low\n  \
+                    No, cancel\n\n\u{2191}\u{2193} navigate \u{b7} Enter select \u{b7} Esc cancel",
+                "ready\ndroid>",
+                "done\n>",
+            ],
+        );
+        assert_all(
+            detect_droid_status,
+            Status::Idle,
+            &[
+                "file saved",
+                "random output text",
+                "Yes, allow it only after review\nNo, cancel the job if it hangs",
+            ],
+        );
+        assert_all(
+            detect_hermes_status,
+            Status::Running,
+            &[
+                "◜ (｡•́︿•̀｡) pondering... (1.2s)",
+                "◠ (⊙_⊙) contemplating... (2.4s)",
+                "✧٩(ˊᗜˋ*)و✧ got it! (3.1s)",
+                "┊ 💻 terminal 'ls -la' (0.3s)",
+                "┊ 🔍 web_search (1.2s)",
+                "reasoning…",
+                "pondering the question",
+                "analyzing the codebase",
+                "computing result",
+                "┊ some response\n❯ Ctrl+C to interrupt…",
+                "─ (¬‿¬) reasoning…\n❯ Ctrl+C to interrupt…",
+            ],
+        );
+        assert_all(
+            detect_hermes_status,
+            Status::Idle,
+            &[
+                "some output\n❯",
+                "some output\n❯ ",
+                "some output\n⚡",
+                // No prompt: `ready_prompt` would outrank the approval rule.
+                "changes were allowed, shallow copy approved",
+                "pondering the question\ntask complete\n❯",
+                "anything",
+                "",
+                "task completed successfully",
+            ],
+        );
+        assert_all(
+            detect_qwen_status,
+            Status::Running,
+            &[
+                "processing request\nesc to interrupt",
+                "⠋ Thinking about your request",
+                "working ⠋",
+                "loading ⠹",
+                "⠹ Generating code\nesc to interrupt",
+                "⠧ Reading file.rs",
+            ],
+        );
+        assert_all(
+            detect_qwen_status,
+            Status::Waiting,
+            &[
+                "run command? (y/n)",
+                "Allow execution of: 'ls'?\n\u{25cf} 1. Yes, allow once",
+                "pick an option\nenter to select",
+                "done\n>",
+                "done\nqwen>",
+                "Select:\n❯ 1. Option A\n  2. Option B",
+                "Select Authentication Method\n› 1. Alibaba ModelStudio",
+            ],
+        );
+        assert_all(
+            detect_qwen_status,
+            Status::Idle,
+            &["file saved", "random output text"],
+        );
+        assert_all(
+            detect_antigravity_status,
+            Status::Waiting,
+            &[
+                "\
+     ▄▀▀▄
+    ▀▀▀▀▀▀
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+ ⣻  Signing in...",
+                "\
+Accessing workspace:
+
+/tmp/aoe-agy-smoke-proj
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                         Gemini 3.5 Flash (High)",
+                "run command? (y/n)",
+                "\
+read_file
+path: /workspace/secrets.env
+
+⚠ Approval Required
+
+> Yes, just this once
+  Yes, allow always
+  No, deny access",
+                "I'll read that file now.\n awaiting user approval.",
+                "\
+\u{2503} self needs approval for Bash
+\u{2503} \u{25cf} Bash(free -m)
+\u{2503}
+\u{2503} ctrl+k approve \u{b7} alt+j manage",
+            ],
+        );
+        assert_all(
+            detect_antigravity_status,
+            Status::Running,
+            &[
+                "processing request\nesc to interrupt",
+                "⠋ Thinking about your request",
+                "\
+  Applying patch to src/session/instance.rs
+
+  → Add a follow-up                                      ctrl+c to stop",
+                "\
+  Generated summary for the previous step.
+
+  Editing src/session/instance.rs",
+            ],
+        );
+        assert_all(
+            detect_antigravity_status,
+            Status::Idle,
+            &[
+                "file saved",
+                "random output text",
+                "Running tests completed successfully.",
+                "Reading config.toml finished.",
+                "Editing src/session/instance.rs done.",
+                "Testing finished with success.",
+            ],
+        );
+        let completed = [
+            "Running tests completed successfully.",
+            "Reading config.toml finished.",
+            "Editing src/app.rs done.",
+            "Testing finished with success.",
+        ];
+        for tail in ["\n\n→ Add a follow-up", "\n  Composer 2.5"] {
+            for phrase in completed {
+                assert_eq!(
+                    detect_cursor_status(&format!("{phrase}{tail}")),
+                    Status::Idle,
+                    "{phrase}{tail}"
+                );
+            }
+        }
+        assert_all(
+            detect_hermes_status,
+            Status::Waiting,
+            &[
+                "⚠️  DANGEROUS COMMAND: rm -rf /tmp\n[o]nce  |  [s]ession  |  [a]lways  |  [d]eny\nChoice [o/s/a/D]:",
+                "dangerous command detected\nproceed?",
+            ],
+        );
+        assert_all(
+            detect_omp_status,
+            Status::Idle,
+            &["plain command output", "", " \n\t\n"],
+        );
+        assert_all(
+            detect_vibe_status,
+            Status::Waiting,
+            &[
+                "↑↓ navigate  Enter select  ESC reject",
+                "⚠ bash command\nExecute this?",
+                "› Yes\n  Yes and always allow bash for this session\n  No and tell the agent",
+            ],
+        );
+        let padded = format!(
+            "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt\n{}",
+            "\n".repeat(40)
+        );
+        assert_eq!(detect_claude_status(&padded), Status::Running);
+
+        // ANSI is stripped before matching, including Claude 2.1.118's per-word colouring.
+        for (tool, pane, expected) in [
+            (
+                "claude",
+                "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m",
+                Status::Running,
+            ),
+            (
+                "opencode",
+                "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m",
+                Status::Running,
+            ),
+            (
+                "opencode",
+                "\x1b[38;2;255;255;255m⠋\x1b[0m generating",
+                Status::Running,
+            ),
+            ("unknown_tool", "Processing ⠋", Status::Idle),
+        ] {
+            assert_eq!(
+                detect_status_from_content_in("", pane, tool),
+                expected,
+                "{tool}: {pane:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_reconcile_codex_hook_status_waiting_for_plan_radio_input() {
-        let pane = r#"
+    fn test_detect_claude_status_running_on_abbreviated_token_counter() {
+        let long_turn_pane = "\
+● Clippy clean on both; waiting on the base-commit control.\n\
+  Ran 2 shell commands\n\
+✻ Judging #3413 feedback… (22m 8s · ↓ 44.7k tokens)\n\
+┌─────\n\
+❯\n\
+└─────\n\
+  ⏵⏵ auto mode on";
+        let cases = [
+            ("issue pane", long_turn_pane),
+            (
+                "k suffix",
+                "✶ Summarizing the findings… (53s · ↓ 7.0k tokens)",
+            ),
+            (
+                "m suffix",
+                "✶ Summarizing the findings… (4s · ↓ 1.2m tokens)",
+            ),
+            ("g suffix", "✶ Summarizing the findings… (4s · ↓ 3g tokens)"),
+            (
+                "integer k, no decimal",
+                "✶ Summarizing the findings… (4s · ↓ 512k tokens)",
+            ),
+            (
+                "wrap between duration and arrow",
+                "(22m 8s\n↓ 44.7k tokens)",
+            ),
+            ("wrap inside seconds", "(22m 8\ns · ↓ 44.7k tokens)"),
+        ];
+        for (name, pane) in cases {
+            assert_eq!(detect_claude_status(pane), Status::Running, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_has_claude_live_token_counter_variants() {
+        let cases = [
+            ("plain integer", "(4s · ↓ 88 tokens)", true),
+            ("multi-digit", "(12s · ↓ 1234 tokens)", true),
+            ("decimal with k", "(53s · ↓ 7.0k tokens)", true),
+            ("plain decimal", "(4s · ↓ 44.7 tokens)", true),
+            ("integer with k", "(4s · ↓ 512k tokens)", true),
+            ("decimal with m", "(4s · ↓ 1.2m tokens)", true),
+            ("integer with g", "(4s · ↓ 3g tokens)", true),
+            ("two-digit fraction", "(4s · ↓ 1.23m tokens)", true),
+            (
+                "wrapped before paren",
+                "✻ Judging #3413 feedback… (4s · ↓ 88 tokens\n)",
+                true,
+            ),
+            (
+                "prose on the following line",
+                "(4s · ↓ 88 tokens)\nRan 2 shell commands",
+                true,
+            ),
+            (
+                "wrapped across lines",
+                "✶ Summarizing the findings… (22m 8s · ↓ 44.7k\ntokens)",
+                true,
+            ),
+            ("empty duration", "(s · ↓ 88 tokens)", false),
+            ("unit without own digits", "(22m s · ↓ 88 tokens)", false),
+            ("no count", "(4s · ↓ tokens)", false),
+            ("comma separator", "(4s · ↓ 12,345 tokens)", false),
+            ("uppercase suffix", "(4s · ↓ 44.7K tokens)", false),
+            ("non-digit count", "(4s · ↓ many tokens)", false),
+            ("no opening paren", "summary: 4s · ↓ 88 tokens)", false),
+            (
+                "prose before the duration",
+                "see issue s · ↓ 88 tokens)",
+                false,
+            ),
+            ("double dot", "(4s · ↓ 44..7k tokens)", false),
+            ("no digit after dot", "(4s · ↓ 44.tokens)", false),
+            ("punctuation after paren", "(4s · ↓ 7.0k tokens),", false),
+            ("quote after paren", "(4s · ↓ 88 tokens)\",", false),
+            (
+                "decoy anchor then real counter",
+                "  ⏵⏵ bypass permissions on · ← for agents · ↓ to manage\n(4s · ↓ 88 tokens)",
+                true,
+            ),
+            ("bare arrow in prose", "watch the ↓ 88 tokens) chart", false),
+            ("prose after paren", "(4s · ↓ 88 tokens) renders", false),
+            (
+                "next line completes shape",
+                "● The helper reads s · ↓ 42 tokens\n) -> Status {",
+                false,
+            ),
+            (
+                "middle dot arrow without duration",
+                "chart · ↓ 88 tokens)",
+                false,
+            ),
+            ("b suffix", "(4s · ↓ 512b tokens)", false),
+        ];
+        for (name, content, expected) in cases {
+            assert_eq!(
+                claude_rule_matches("live_token_counter", content),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    /// Pane shape against the hook's last word, for Claude Code.
+    #[test]
+    fn claude_hook_reconciliation_table() {
+        let parked_over_completion = "\
+✻ Sautéed for 39s\n\
+──────────────────────────────\n\
+❯ stop the monitor\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage";
+        let monitor_over_completion = "\
+✻ Sautéed for 39s · 1 monitor still running\n\
+──────────────────────────────\n\
+❯ stop the monitor\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage";
+        let streaming_over_prompt = "\
+  prose still being generated by the model\n\
+──────────────────────────────\n\
+❯ stop the monitor\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage";
+        let clear_hint = "\
+  PR #484 is green across all checks and ready for your call on merging.\n\
+✻ Crunched for 10m 12s\n\
+                                              new task? /clear to save 131.6k tokens\n\
+──────────────────────────────\n\
+❯ merge it\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #484 · ← for agents";
+        let labeled_separator = "\
+✻ Worked for 43s\n\
+─────────────────────── rebrand-chord-charts-primary ──\n\
+❯ merge it and confirm the deploy\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents";
+        let streaming_over_chrome = "\
+  prose still being generated by the model\n\
+                                              new task? /clear to save 131.6k tokens\n\
+─────────────────────── rebrand-chord-charts-primary ──\n\
+❯ merge it\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #484 · ← for agents";
+        let running_stale = hook(Status::Running, secs(120));
+        let fresh_bound = claude_fresh_bound();
+        let parked_at_prompt = "❯ \n\n  ? for shortcuts · ← for agents";
+        // A standing waiting hook holds on a blank pane.
+        assert_hook_all("claude", stale_wait(), Status::Waiting, &["", "   \n\n"]);
+        assert_hook_all(
+            "claude",
+            hook(Status::Idle, None),
+            Status::Idle,
+            &["✻ Worked for 1m 52s\n❯\n  ? for shortcuts", "  \n \n"],
+        );
+        // A stale running hook yields to parked evidence under a typed prompt,
+        // never to a blank pane, prose still streaming, or a running monitor.
+        assert_hook_all(
+            "claude",
+            running_stale,
+            Status::Idle,
+            &[parked_over_completion, clear_hint, labeled_separator],
+        );
+        assert_hook_all(
+            "claude",
+            running_stale,
+            Status::Running,
+            &[
+                "   \n\n  ",
+                streaming_over_prompt,
+                streaming_over_chrome,
+                monitor_over_completion,
+            ],
+        );
+        // The freshness bound is exclusive.
+        assert_hook_all(
+            "claude",
+            hook(Status::Running, Some(fresh_bound)),
+            Status::Idle,
+            &[parked_at_prompt],
+        );
+        assert_hook_all(
+            "claude",
+            hook(
+                Status::Running,
+                Some(fresh_bound - std::time::Duration::from_secs(1)),
+            ),
+            Status::Running,
+            &[parked_at_prompt],
+        );
+        let running = hook(Status::Running, None);
+        let idle = hook(Status::Idle, None);
+        let running_fresh = hook(Status::Running, secs(1));
+        let running_stale = hook(Status::Running, secs(120));
+        let running_old = hook(Status::Running, secs(300));
+        assert_hook_all(
+            "claude",
+            running,
+            Status::Waiting,
+            &[
+                // waiting on ask user question
+                "\x1b[1m  Which approach do you prefer?\x1b[0m\n\
+\x1b[1m❯ 1. First\x1b[0m\n    2. Second\n\n\
+  Enter to select · ↑/↓ to navigate · Esc to cancel",
+                // waiting on approval prompt
+                "\x1b[1m  Do you want to proceed?\x1b[0m\n\
+  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend\n\
+\x1b[38;5;174m✶\x1b[0m Herding… (53s · ↓ 7.0k tokens)",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running,
+            Status::Running,
+            &[
+                // keeps running without prompt
+                "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt",
+                // keeps running when new turn follows interrupt
+                "  ⎿  Interrupted · What should Claude do instead?\n\
+● Picking up where we left off\n\
+✶ Herding… (3s · ↓ 42 tokens)\n  esc to interrupt",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            idle,
+            Status::Running,
+            &[
+                // running pane upgrades to running
+                "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            idle,
+            Status::Waiting,
+            &[
+                // blocking prompt upgrades to waiting
+                "\
+  Do you want to proceed?\n\
+  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            idle,
+            Status::Idle,
+            &[
+                // resists echoed running text
+                "\
+●  Read(src/tmux/status_detection.rs)\n\
+  ⎿  2472:        let pane = \"✶ Working… (4s · ↓ 88 tokens)\\n  esc to interrupt\";\n\
+  ⎿  +    if collapsed.contains(\"esc to interrupt\") {\n\
+✻ Worked for 12s\n\
+❯\n\
+  ? for shortcuts",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            stale_wait(),
+            Status::Idle,
+            &[
+                // cleared on esc cancel
+                "\x1b[1m> Tell me about the weather\x1b[0m\n\
+● I'll pull that up.\n\n\
+What should Claude do instead?\n❯\n  ? for shortcuts",
+                // cleared at ready prompt
+                "● Done for now.\n\n❯\n  ? for shortcuts",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            stale_wait(),
+            Status::Running,
+            &[
+                // resumed turn reads running
+                "✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            stale_wait(),
+            Status::Waiting,
+            &[
+                // keeps waiting while question on screen
+                "\x1b[1m  Which approach do you prefer?\x1b[0m\n\
+❯ 1. First\n    2. Second\n\n\
+  Enter to select · ↑/↓ to navigate · Esc to cancel",
+                // keeps waiting while approval on screen
+                "\x1b[1m  Do you want to proceed?\x1b[0m\n\
+  ❯ 1. Yes\n    2. No\n\n  Esc to cancel · Tab to amend",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running,
+            Status::Idle,
+            &[
+                // idle on esc interrupt
+                "\x1b[2m  ⎿  Interrupted · What should Claude do instead?\x1b[0m\n\n\
+\x1b[1m❯ \x1b[0m\n\n  ? for shortcuts · ← for agents",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running_fresh,
+            Status::Running,
+            &[
+                // trusts fresh running at idle prompt
+                "❯ \n\n  ? for shortcuts · ← for agents",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running_stale,
+            Status::Idle,
+            &[
+                // idle on stale running at idle prompt
+                "\x1b[1m❯ \x1b[0m\n\n  ? for shortcuts · ← for agents",
+                // idle after background agent finished
+                "\
+  The agent flagged two things worth noting about the module surface.\n\
+✻ Churned for 1m 40s\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents · ↓ to manage\n\
+  ● main\n\
+  ◯ general-purpose  Summarize tmux module pub fns    1m 14s · ↓ 40.4k tokens",
+                // ignores prose background wait mention
+                "\
+● Waiting for background agent results before summarizing.\n\
+* Waiting for 2 background agents to finish before merging\n\
+❯ \n\
+  ? for shortcuts · ← for agents",
+                // idle with frozen integer strip counter
+                "\
+✻ Churned for 12s\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents · ↓ to manage\n\
+  ● main\n\
+  ◯ general-purpose  Quick lookup    19s · ↓ 728 tokens",
+                // idle in bypass mode with ghost text
+                "\
+✻ Churned for 1m 40s\n\
+──────────────────────────────\n\
+❯ Explain how the vt.rs VtChannel is shared across viewers\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+                // idle with typed text after turn end
+                "\
+✻ Cooked for 49s\n\
+──────────────────────────────\n\
+❯ this is some unsubmitted text i am typing while the agent works\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running_old,
+            Status::Running,
+            &[
+                // keeps running on background agent wait
+                "\
+● Agent(Summarize tmux module pub fns)\n\
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)\n\
+● The background agent is running. I'll wait for its completion notification.\n\
+✻ Waiting for 1 background agent to finish\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents · ↓ to manage\n\
+  ● main\n\
+  ◯ general-purpose  Summarize tmux module pub fns    19s · ↓ 36.4k tokens",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running_stale,
+            Status::Running,
+            &[
+                // running with typed text while streaming
+                "\
+  signals onto a single channel. Applied to terminals, the idea was seductive: what if a\n\
+  single physical terminal could host several independent logical sessions, each behaving\n\
+  as though it had the machine to itself?\n\
+──────────────────────────────\n\
+❯ this is some unsubmitted text i am typing while the agent works\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+                // running in bypass mode while active
+                "\
+✽ Crunching… (19s · ↓ 166 tokens)\n\
+  ⎿  Tip: Use /memory to view and manage Claude memory\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← for agents",
+                // running during compaction
+                "\
+✢ Compacting conversation… (17s)\n\
+❯ \n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc\n\
+  to interrupt · ← for agents",
+                // running with wrapped interrupt hint
+                "\
+❯ \n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc\n\
+  to interrupt · ← for agents",
+                // stale running keeps running while active
+                "✶ Working… (90s · ↓ 4.1k tokens)\n  esc to interrupt",
+            ],
+        );
+        assert_hook_all(
+            "claude",
+            running_stale,
+            Status::Waiting,
+            &[
+                // waiting outranks mode cycle footer
+                "\
+Do you want to proceed?\n\
+❯ 1. Yes\n\
+  2. No\n\
+──────────────────────────────\n\
+  ⏸ plan mode on (shift+tab to cycle) · ← for agents",
+            ],
+        );
+
+        // Non-running hooks pass through whatever the pane shows.
+        assert_hook_all(
+            "claude",
+            hook(Status::Waiting, None),
+            Status::Waiting,
+            &[""],
+        );
+        assert_hook_all(
+            "claude",
+            hook(Status::Idle, None),
+            Status::Idle,
+            &["Do you want to proceed?\n1. Yes"],
+        );
+    }
+
+    /// Pane shape against the hook's last word, for Codex.
+    #[test]
+    fn codex_hook_reconciliation_table() {
+        let running_now = hook(Status::Running, secs(0));
+        assert_hook_all(
+            "codex",
+            running_now,
+            Status::Waiting,
+            &[
+                // waiting for plan radio input
+                r#"
 │                                                    │
 │ model:     gpt-5.5 xhigh   fast   /model to change │
 │ directory: ~/appsSource/agent-of-empires           │
@@ -2314,31 +1854,22 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
     4. None of the above    Optionally, add details in notes (tab).
 
   tab to add notes | enter to submit answer | esc to interrupt
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_waiting_for_radio_only_input() {
-        let pane = "\
+"#,
+                // waiting for radio only input
+                "\
   › 1. Yes
     2. No
     3. Maybe
-";
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Waiting
+",
+            ],
         );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_ignores_stale_radio_prompt_before_activity() {
-        let pane = r#"
+        assert_hook_all(
+            "codex",
+            running_now,
+            Status::Running,
+            &[
+                // ignores stale radio prompt before activity
+                r#"
   Question 1/1 (1 unanswered)
   Do you want apple, banana, orange, or something else?
 
@@ -2352,17 +1883,52 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
 › Apple
 
 • Working (4s • esc to interrupt)
-"#;
+"#,
+                // keeps running after completed turn with new activity
+                r#"
+<< Code review finished >>
 
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
+─ Worked for 7m 40s ──────────────────────────────────────────
+
+› Implement the fix
+
+• Working (4s • esc to interrupt)
+"#,
+                // keeps running after completed turn with plain new output
+                r#"
+─ Worked for 7m 40s ──────────────────────────────────────────
+
+› Implement the fix
+
+I’ll inspect the status detection path first and then adjust the idle override.
+"#,
+                // ignores stale interruption before activity
+                r#"
+■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to
+report the issue.
+
+› Try again
+
+• Working (4s • esc to interrupt)
+"#,
+                // ignores stale interruption before approval
+                r#"
+■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to
+report the issue.
+
+› Try again
+
+run this command? (y/n)
+"#,
+            ],
         );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_cancelled_radio_prompt() {
-        let pane = r#"
+        assert_hook_all(
+            "codex",
+            running_now,
+            Status::Idle,
+            &[
+                // idle after cancelled radio prompt
+                r#"
   Question 1/1 (1 unanswered)
   Do you want apple, banana, orange, or something else?
 
@@ -2381,17 +1947,9 @@ report the issue.
 › Write tests for @filename
 
   gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_wrapped_esc_interruption() {
-        let pane = r#"
+"#,
+                // idle after wrapped esc interruption
+                r#"
 › something
 
 
@@ -2403,17 +1961,9 @@ report the issue.
 › Write tests for @filename
 
   gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_wrapped_interruption_without_glyph() {
-        let pane = r#"
+"#,
+                // idle after wrapped interruption without glyph
+                r#"
 › something
 
 
@@ -2425,17 +1975,9 @@ report the issue.
 › Write tests for @filename
 
   gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_esc_interruption() {
-        let pane = r#"
+"#,
+                // idle after esc interruption
+                r#"
 ╭────────────────────────────────────────────────────╮
 │ >_ OpenAI Codex (v0.130.0)                         │
 │                                                    │
@@ -2456,17 +1998,9 @@ report the issue.
 › Write tests for @filename
 
   gpt-5.5 xhigh fast · ~/appsSource/agent-of-empires
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_completed_review() {
-        let pane = r#"
+"#,
+                // idle after completed review
+                r#"
 >> Code review started: staged changes <<
 
 • Ran git diff --stat
@@ -2486,17 +2020,9 @@ report the issue.
 › Implement the fix
 
   gpt-5.5 xhigh fast · ~/project
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_idle_after_completed_review_without_worked_divider() {
-        let pane = r#"
+"#,
+                // idle after completed review without worked divider
+                r#"
 ╭────────────────────────────────────────────────────╮
 │ >_ OpenAI Codex (v0.133.0)                         │
 │                                                    │
@@ -2515,542 +2041,2999 @@ report the issue.
 › Improve documentation in @filename
 
   gpt-5.5 xhigh fast · ~/project
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Idle
+"#,
+            ],
         );
+
+        // Generic pane states never override a running codex hook.
+        assert_hook_all(
+            "codex",
+            running_now,
+            Status::Running,
+            &[
+                "\n>> Code review started: staged changes <<\n\n<< Code review finished >>\n\n\
+                 › Implement the review comment\n\n\
+                 I’ll inspect the status detection path first and then adjust the idle override.\n",
+                "run this command? (y/n)",
+                "› Write tests for @filename",
+                "file saved",
+            ],
+        );
+        // Only running hooks are overridden by a question on screen.
+        let question =
+            "  Question 1/1 (1 unanswered)\n  Pick one\n\n  › 1. Apple\n    2. Banana\n\n\
+                        \x20 tab to add notes | enter to submit answer | esc to interrupt\n";
+        for status in [Status::Waiting, Status::Idle] {
+            assert_hook_all("codex", hook(status, secs(0)), Status::Waiting, &[question]);
+        }
     }
 
-    #[test]
-    fn test_reconcile_codex_hook_status_keeps_running_after_completed_turn_with_new_activity() {
-        let pane = r#"
-<< Code review finished >>
+    /// A parallel MCP tool call's prompt: unnumbered options, `No` first.
+    const CLAUDE_UNNUMBERED_MCP_PROMPT: &str = "\
+ ⏺ Deleting the 132 artifacts in items 1–3 (A1–A24, B1–B86, U1–U22). You'll get a confirmation prompt
+   for each one. Starting with A.
 
-─ Worked for 7m 40s ──────────────────────────────────────────
+   Calling Claude Artifacts 8 times…
 
-› Implement the fix
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  Tool use
+  Claude Artifacts — Delete this artifact Tool: (MCP)
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  slug: \"073593ee-0b37-47d9-bad4-5ad1ddc76fff\"
+  artifact_title: \"What our data says about AI\"
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  About the Claude Artifacts — Delete this artifact Tool:
+  │ Permanently delete an artifact the user owns. Every version and file is removed, and its link
+  │ stops working for everyone it was shared with. This cannot be undone. Call it only when the…
+  (ctrl+o to expand description)
 
-• Working (4s • esc to interrupt)
-"#;
+  Do you want to proceed?
+  ❯ No
+    Yes
 
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_keeps_running_after_completed_turn_with_plain_new_output() {
-        let pane = r#"
-─ Worked for 7m 40s ──────────────────────────────────────────
-
-› Implement the fix
-
-I’ll inspect the status detection path first and then adjust the idle override.
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_keeps_running_after_completed_review_with_plain_new_output()
-    {
-        let pane = r#"
->> Code review started: staged changes <<
-
-<< Code review finished >>
-
-› Implement the review comment
-
-I’ll inspect the status detection path first and then adjust the idle override.
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_does_not_use_generic_pane_states() {
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, "run this command? (y/n)"),
-            Status::Running
-        );
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, "› Write tests for @filename"),
-            Status::Running
-        );
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, "file saved"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_only_overrides_running_hooks() {
-        let pane = "\
-  Question 1/1 (1 unanswered)
-  Pick one
-
-  › 1. Apple
-    2. Banana
-
-  tab to add notes | enter to submit answer | esc to interrupt
+  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
 ";
 
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Waiting, pane),
-            Status::Waiting
-        );
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Idle, pane),
-            Status::Idle
-        );
-    }
-
     #[test]
-    fn test_reconcile_codex_hook_status_ignores_stale_interruption_before_activity() {
-        let pane = r#"
-■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to
-report the issue.
-
-› Try again
-
-• Working (4s • esc to interrupt)
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_reconcile_codex_hook_status_ignores_stale_interruption_before_approval() {
-        let pane = r#"
-■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to
-report the issue.
-
-› Try again
-
-run this command? (y/n)
-"#;
-
-        assert_eq!(
-            reconcile_codex_hook_status(Status::Running, pane),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_gemini_status_running() {
-        assert_eq!(
-            detect_gemini_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(detect_gemini_status("generating ⠋"), Status::Running);
-        assert_eq!(detect_gemini_status("working ⠹"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_gemini_status_waiting() {
-        assert_eq!(
-            detect_gemini_status("run this command? (y/n)"),
-            Status::Waiting
-        );
-        assert_eq!(detect_gemini_status("approve changes?"), Status::Waiting);
-        assert_eq!(
-            detect_gemini_status("execute this action? [y/n]"),
-            Status::Waiting
-        );
-        assert_eq!(detect_gemini_status("ready\n>"), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_gemini_status_idle() {
-        assert_eq!(detect_gemini_status("file saved"), Status::Idle);
-        assert_eq!(detect_gemini_status("random output text"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_copilot_status_running() {
-        assert_eq!(
-            detect_copilot_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_copilot_status("Thinking about your request"),
-            Status::Running
-        );
-        assert_eq!(detect_copilot_status("working ⠋"), Status::Running);
-        assert_eq!(detect_copilot_status("loading ⠹"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_copilot_status_waiting() {
-        assert_eq!(detect_copilot_status("run command? (y/n)"), Status::Waiting);
-        assert_eq!(
-            detect_copilot_status("Allow this tool to run?"),
-            Status::Waiting
-        );
-        assert_eq!(
-            detect_copilot_status("pick an option\nenter to select"),
-            Status::Waiting
-        );
-        assert_eq!(detect_copilot_status("done\n>"), Status::Waiting);
-        assert_eq!(detect_copilot_status("done\ncopilot>"), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_copilot_status_idle() {
-        assert_eq!(detect_copilot_status("file saved"), Status::Idle);
-        assert_eq!(detect_copilot_status("random output text"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_pi_status_running() {
-        assert_eq!(detect_pi_status("generating ⠋"), Status::Running);
-        assert_eq!(detect_pi_status("loading ⠹"), Status::Running);
-        assert_eq!(
-            detect_pi_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(detect_pi_status("thinking about code"), Status::Running);
-        assert_eq!(detect_pi_status("reading file.ts"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_pi_status_waiting() {
-        assert_eq!(detect_pi_status("done\n>"), Status::Waiting);
-        assert_eq!(detect_pi_status("ready\n> "), Status::Waiting);
-        assert_eq!(detect_pi_status("complete\npi>"), Status::Waiting);
-        // Prompt takes priority over activity words lingering in scrollback
-        assert_eq!(
-            detect_pi_status("reading config.toml\nDone.\n>"),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_detect_pi_status_idle() {
-        assert_eq!(detect_pi_status("file saved"), Status::Idle);
-        assert_eq!(detect_pi_status("random output text"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_droid_status_running() {
-        assert_eq!(
-            detect_droid_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_droid_status("thinking about your request"),
-            Status::Running
-        );
-        assert_eq!(detect_droid_status("working on task"), Status::Running);
-        assert_eq!(detect_droid_status("executing command"), Status::Running);
-        assert_eq!(detect_droid_status("generating ⠋"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_droid_status_waiting() {
-        assert_eq!(
-            detect_droid_status("run this command? (y/n)"),
-            Status::Waiting
-        );
-        assert_eq!(detect_droid_status("approve changes?"), Status::Waiting);
-        assert_eq!(
-            detect_droid_status("execute this action? [y/n]"),
-            Status::Waiting
-        );
-        assert_eq!(detect_droid_status("ready\ndroid>"), Status::Waiting);
-        assert_eq!(detect_droid_status("done\n>"), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_droid_status_idle() {
-        assert_eq!(detect_droid_status("file saved"), Status::Idle);
-        assert_eq!(detect_droid_status("random output text"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_hermes_status_running_on_spinner() {
-        assert_eq!(
-            detect_hermes_status("◜ (｡•́︿•̀｡) pondering... (1.2s)"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_hermes_status("◠ (⊙_⊙) contemplating... (2.4s)"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_hermes_status("✧٩(ˊᗜˋ*)و✧ got it! (3.1s)"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_hermes_status_running_on_tool_execution() {
-        assert_eq!(
-            detect_hermes_status("┊ 💻 terminal 'ls -la' (0.3s)"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_hermes_status("┊ 🔍 web_search (1.2s)"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_hermes_status_running_on_thinking_verbs() {
-        assert_eq!(detect_hermes_status("reasoning…"), Status::Running);
-        assert_eq!(
-            detect_hermes_status("pondering the question"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_hermes_status("analyzing the codebase"),
-            Status::Running
-        );
-        assert_eq!(detect_hermes_status("computing result"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_hermes_status_running_on_interrupt_hint() {
-        // While running, Hermes shows "❯ Ctrl+C to interrupt…" in the prompt
-        // area. Must detect as Running, not Waiting.
-        assert_eq!(
-            detect_hermes_status("┊ some response\n❯ Ctrl+C to interrupt…"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_hermes_status("─ (¬‿¬) reasoning…\n❯ Ctrl+C to interrupt…"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_hermes_status_waiting_on_approval() {
-        assert_eq!(
-            detect_hermes_status(
-                "⚠️  DANGEROUS COMMAND: rm -rf /tmp\n[o]nce  |  [s]ession  |  [a]lways  |  [d]eny\nChoice [o/s/a/D]:"
+    fn claude_unnumbered_permission_prompt_reads_waiting() {
+        let hooks = [
+            None,
+            stale_wait(),
+            hook(Status::Running, secs(120)),
+            hook(Status::Idle, None),
+        ];
+        for observed in hooks {
+            for title in ["", "\u{2733} artifact cleanup"] {
+                assert_eq!(
+                    detect_via_manifest("claude", CLAUDE_UNNUMBERED_MCP_PROMPT, title, observed),
+                    Status::Waiting,
+                    "title {title:?}, hook {observed:?}"
+                );
+            }
+        }
+        let typed_reply = "\
+⏺ Do you want to merge it?\n\
+──────────────────────────────\n\
+❯ No, wait for CI\n\
+──────────────────────────────\n\
+  ? for shortcuts";
+        let quoted = "● The permission dialog reads:\n  Do you want to proceed?\n  ❯ No\n    Yes\n";
+        let cases = [
+            (typed_reply.to_string(), Status::Idle),
+            (
+                format!("{quoted}✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt"),
+                Status::Running,
             ),
-            Status::Waiting
+            (
+                format!("{quoted}✻ Worked for 12s\n──────\n❯ \n──────\n  ? for shortcuts"),
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_UNNUMBERED_MCP_PROMPT}\n✶ Herding… (53s · ↓ 7.0k tokens)"),
+                Status::Waiting,
+            ),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_claude_status(&pane), expected, "{pane}");
+        }
+    }
+
+    const CLAUDE_FOLDER_TRUST_PROMPT: &str = "\
+ Accessing workspace:
+ /tmp/scratch/exp
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ \u{276f} 1. Yes, I trust this folder
+   2. No, exit
+";
+
+    const CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION: &str = "\
+ I found the folder-trust handling in src/tmux/status_detection.rs. The two
+ menu options Claude renders are:
+   1. Yes, I trust this folder
+   2. No, exit
+ The detector matches those against the numbered-choice helper.
+ \u{2736} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+";
+
+    /// Codex 0.167.0 opening a fresh git repository, 72 columns.
+    const CODEX_FOLDER_TRUST_PROMPT: &str = "\
+  Folder access
+  /tmp/scratch/proj
+
+  Trust this folder? Codex can read, edit, and run files here, subject
+  to your permission settings. Folder settings can run code
+  automatically, even without a model request. Continue only if you
+  trust these files. Your trust decision will be saved.
+
+\u{203a} 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue \u{b7} esc back
+";
+
+    /// The same Codex at its first prompt, where the welcome list says "allowed".
+    const CODEX_WELCOME: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} /tmp/scratch/proj
+  \u{2190} for agents \u{b7} ? for shortcuts               \u{26a0} 1 warning \u{b7} f2 to view
+";
+
+    /// Codex 0.167.0 asking to run a command outside its sandbox, 72 columns.
+    const CODEX_APPROVAL_PROMPT: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+\u{203a} make a probe file
+
+\u{2022} Running touch approval-probe.txt
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Create the probe file outside the sandbox
+
+  $ touch approval-probe.txt
+
+\u{203a} 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch
+     approval-probe.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+";
+
+    /// Gemini CLI 0.67.0 opening an untrusted folder, 72 columns.
+    const GEMINI_FOLDER_TRUST_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure
+  that the project root is trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Do you trust the files in this folder?                             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local              \u{2502}
+ \u{2502} configurations, including custom commands, hooks, MCP servers,     \u{2502}
+ \u{2502} agent skills, and settings. These configurations could execute     \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                           \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                 \u{2502}
+ \u{2502}   3. Don't trust                                                   \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// The same Gemini, 100 columns, restarted into its composer under the answered dialog.
+    const GEMINI_AFTER_TRUST: &str = "\
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+                                                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ Shift+Tab to accept edits
+
+ >   Type your message or @path/to/file
+
+ workspace (/directory)                                 sandbox                              /model
+ /tmp/scratch/proj                                  no sandbox                      gemini-2.5-pro
+";
+
+    /// Gemini CLI 0.67.0 confirming a shell command, 72 columns.
+    const GEMINI_APPROVAL_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                    \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                         \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                          \u{2502}
+\u{2502}                                                                      \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                      \u{2502}
+\u{2502}   2. Allow for this session                                          \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                       \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// A shell confirmation right after trusting, banner and tips hidden, 100 columns.
+    const GEMINI_APPROVAL_AFTER_TRUST: &str = "\
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure that the project root is
+  trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                                                \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                                                     \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                                                      \u{2502}
+\u{2502}                                                                                                  \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                                                  \u{2502}
+\u{2502}   2. Allow for this session                                                                      \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                                                   \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    #[test]
+    fn codex_and_gemini_first_run_screens() {
+        let detected = |agent: &str, content: &str| {
+            let content = strip_ansi(content);
+            let observation = Observation::new("", None, true);
+            let d = super::super::detect::detect(agent, &content, &observation)
+                .expect("agent has a manifest");
+            (d.rule, d.status.unwrap_or(Status::Idle))
+        };
+        let codex_quoting = "\
+\u{2022} The dialog reads: Trust this folder? Codex can read, edit, and run files
+  here, subject to your permission settings.
+  \u{203a} 1. Trust and continue
+    2. Back to Agent Command Center
+
+\u{2500} Worked for 12s \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} ~/proj
+";
+        let codex_quoting_bare =
+            codex_quoting.replace("\u{203a} Ask Codex to do anything", "\u{203a}");
+        let gemini_quoting = "\
+\u{2726} The first-run dialog asks: Do you trust the files in this folder? It
+  offers 1. Trust folder (proj), 2. Trust parent folder, 3. Don't trust.
+
+                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ >   Type your message or @path/to/file
+";
+        let gemini_quoting_wrapped = gemini_quoting.replace(
+            "offers 1. Trust folder (proj),",
+            "offers 1. Trust folder\n  (proj),",
         );
-        assert_eq!(
-            detect_hermes_status("dangerous command detected\nproceed?"),
-            Status::Waiting
-        );
+        let gemini_trust_unnumbered =
+            GEMINI_FOLDER_TRUST_PROMPT.replace("1. Trust folder (", "Trust folder (");
+        let gemini_after_trust_unnumbered =
+            GEMINI_AFTER_TRUST.replace("1. Trust folder (", "Trust folder (");
+        // A composer repeating the choice label must not stand in for the dialog's row.
+        let composer = " >   Type your message or @path/to/file";
+        let gemini_composer_repeats =
+            GEMINI_AFTER_TRUST.replace(composer, " > explain 1. Trust folder (proj)");
+        let gemini_composer_repeats_wrapped =
+            GEMINI_AFTER_TRUST.replace(composer, " > explain 1. Trust folder\n   (proj)");
+        // (agent, screen, deciding rule, status)
+        let cases = [
+            (
+                "codex",
+                CODEX_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "codex",
+                CODEX_APPROVAL_PROMPT,
+                "numbered_choice_prompt",
+                Status::Waiting,
+            ),
+            ("codex", CODEX_WELCOME, "no_rule", Status::Idle),
+            (
+                "codex",
+                codex_quoting,
+                "completed_turn_prompt",
+                Status::Idle,
+            ),
+            (
+                "codex",
+                codex_quoting_bare.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                GEMINI_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_PROMPT,
+                "approval_choice",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_AFTER_TRUST,
+                "approval_choice",
+                Status::Waiting,
+            ),
+            ("gemini", GEMINI_AFTER_TRUST, "no_rule", Status::Idle),
+            ("gemini", gemini_quoting, "no_rule", Status::Idle),
+            (
+                "gemini",
+                gemini_quoting_wrapped.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_trust_unnumbered.as_str(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                gemini_after_trust_unnumbered.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_composer_repeats.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_composer_repeats_wrapped.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+        ];
+        for (agent, screen, rule, status) in cases {
+            assert_eq!(detected(agent, screen), (rule, status), "{agent}: {screen}");
+        }
+        // Codex's approval dialog is decided by its menu, but its approval rule still holds.
+        assert!(super::super::detect::rule_matches(
+            "codex",
+            "approval_prompt",
+            &strip_ansi(CODEX_APPROVAL_PROMPT),
+            "",
+            None
+        ));
     }
 
     #[test]
-    fn test_detect_hermes_status_idle_on_input_prompt() {
-        // The bare ❯/⚡ prompt means "ready for next message" — Idle in AoE
-        // semantics. Waiting is reserved for dangerous-command approval gates.
-        assert_eq!(detect_hermes_status("some output\n❯"), Status::Idle);
-        assert_eq!(detect_hermes_status("some output\n❯ "), Status::Idle);
-        assert_eq!(detect_hermes_status("some output\n⚡"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_hermes_status_prompt_overrides_scrollback() {
-        // If the input prompt is visible, don't mis-detect Running from old scrollback.
-        assert_eq!(
-            detect_hermes_status("pondering the question\ntask complete\n❯"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_hermes_status_idle_on_plain_text() {
-        assert_eq!(detect_hermes_status("anything"), Status::Idle);
-        assert_eq!(detect_hermes_status(""), Status::Idle);
-        assert_eq!(
-            detect_hermes_status("task completed successfully"),
-            Status::Idle
-        );
-    }
-
-    #[test]
-    fn test_detect_settl_status_is_stub() {
-        // settl uses hook-based detection; the stub always returns Idle
-        assert_eq!(detect_settl_status("anything"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_qwen_status_running() {
-        assert_eq!(
-            detect_qwen_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_qwen_status("⠋ Thinking about your request"),
-            Status::Running
-        );
-        assert_eq!(detect_qwen_status("working ⠋"), Status::Running);
-        assert_eq!(detect_qwen_status("loading ⠹"), Status::Running);
-        assert_eq!(
-            detect_qwen_status("⠹ Generating code\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(detect_qwen_status("⠧ Reading file.rs"), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_qwen_status_waiting() {
-        assert_eq!(detect_qwen_status("run command? (y/n)"), Status::Waiting);
-        assert_eq!(
-            detect_qwen_status("Allow this tool to run?"),
-            Status::Waiting
-        );
-        assert_eq!(
-            detect_qwen_status("pick an option\nenter to select"),
-            Status::Waiting
-        );
-        assert_eq!(detect_qwen_status("done\n>"), Status::Waiting);
-        assert_eq!(detect_qwen_status("done\nqwen>"), Status::Waiting);
-        assert_eq!(
-            detect_qwen_status("Select:\n❯ 1. Option A\n  2. Option B"),
-            Status::Waiting
-        );
-        // Qwen's default theme uses `›` (U+203A), not `❯`.
-        assert_eq!(
-            detect_qwen_status("Select Authentication Method\n› 1. Alibaba ModelStudio"),
-            Status::Waiting
-        );
-    }
-
-    #[test]
-    fn test_detect_qwen_status_idle() {
-        assert_eq!(detect_qwen_status("file saved"), Status::Idle);
-        assert_eq!(detect_qwen_status("random output text"), Status::Idle);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_waiting_for_auth() {
-        let content = "\
-     ▄▀▀▄
-    ▀▀▀▀▀▀
-
- Welcome to the Antigravity CLI. You are currently not signed in.
-
- ⣻  Signing in...";
-        assert_eq!(detect_antigravity_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_waiting_for_workspace_trust() {
-        let content = "\
-Accessing workspace:
-
-/tmp/aoe-agy-smoke-proj
-
-Do you trust the contents of this project?
-
-Antigravity CLI requires permission to read, edit, and execute files here.
-
-> Yes, I trust this folder
-  No, exit
-
-  ↑/↓ Navigate · enter Confirm
-                                                         Gemini 3.5 Flash (High)";
-        assert_eq!(detect_antigravity_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_running() {
-        assert_eq!(
-            detect_antigravity_status("processing request\nesc to interrupt"),
-            Status::Running
-        );
-        assert_eq!(
-            detect_antigravity_status("⠋ Thinking about your request"),
-            Status::Running
-        );
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_running_on_stop_hint() {
-        let content = "\
-  Applying patch to src/session/instance.rs
-
-  → Add a follow-up                                      ctrl+c to stop";
-        assert_eq!(detect_antigravity_status(content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_running_on_live_activity_line() {
-        let content = "\
-  Generated summary for the previous step.
-
-  Editing src/session/instance.rs";
-        assert_eq!(detect_antigravity_status(content), Status::Running);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_idle_on_completed_activity_phrases() {
-        for content in [
-            "Running tests completed successfully.",
-            "Reading config.toml finished.",
-            "Editing src/session/instance.rs done.",
-            "Testing finished with success.",
+    fn approval_prompt_ignores_allow_and_approve_in_prose() {
+        let prose = "\
+The flag allows three retries, and the reviewer approved the plan.
+Writes are allowed once the lock is released.
+The policy will allow once the lock is released, and admins allow always.
+Allow once the lock is released.
+Allow once
+\u{203a} Allow always
+> Allow once
+\u{276f} Allow always
+";
+        for agent in [
+            "antigravity",
+            "claude",
+            "codex",
+            "copilot",
+            "droid",
+            "gemini",
+            "qwen",
         ] {
-            assert_eq!(detect_antigravity_status(content), Status::Idle);
+            for rule in ["approval_prompt", "approval_choice"] {
+                assert!(
+                    !super::super::detect::rule_matches(agent, rule, prose, "", None),
+                    "{agent} {rule}"
+                );
+            }
+        }
+        let droid_dialog = "Command to approve\n  ls -la\n\n\u{276f} Yes, allow\n  \
+            Yes, and always allow low\n  No, cancel\n\n\u{2191}\u{2193} navigate \u{b7} \
+            Enter select \u{b7} Esc cancel";
+        for (screen, want) in [
+            (droid_dialog, true),
+            ("Pick Yes, allow to run it, or No, cancel to stop.", false),
+            (
+                "Yes, allow it only after review\nNo, cancel the job if it hangs",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                super::super::detect::rule_matches("droid", "permission_choice", screen, "", None),
+                want,
+                "{screen}"
+            );
+        }
+        let prompt_above_dialog =
+            format!(" > summarize the readme\n\n{GEMINI_FOLDER_TRUST_PROMPT}");
+        let d = super::super::detect::detect(
+            "gemini",
+            &prompt_above_dialog,
+            &Observation::new("", None, true),
+        )
+        .expect("gemini has a manifest");
+        assert_eq!(
+            (d.rule, d.status),
+            ("folder_trust_prompt", Some(Status::Waiting))
+        );
+    }
+
+    #[test]
+    fn claude_prose_carrying_a_numbered_list_is_not_waiting() {
+        let cases = [
+            "\
+ Tensions I'd want us to discuss, not resolve by menu:
+ 1. What does deterministic bind? The arc's step gates what runs may launch.
+ 2. Whether product survives as a word.
+ 3. What's left of lane the tool under this shape.
+ Where do you want to dig, the delta policy or the teeth question?
+ \u{2733} Puttering\u{2026} (26s \u{b7} thinking more with high effort)",
+            "\
+\u{25cf} The menu it showed was:
+> 1. Yes
+> 2. No
+\u{25cf} Do you want to proceed with that reading?
+ \u{273b} Working\u{2026} (12s \u{b7} \u{2193} 431 tokens)
+   esc to interrupt
+",
+            "\
+  Do you want to proceed?
+  \u{203a} 1. Yes
+    2. No
+\u{2736} Herding\u{2026} (53s \u{b7} \u{2193} 7.0k tokens)",
+            "\
+ The tool's permission menu offers:
+ 1. Allow once
+ 2. Allow always
+ 3. Deny
+ \u{2733} Puttering\u{2026} (26s \u{b7} thinking more with high effort)",
+        ];
+        for content in cases {
+            assert!(
+                claude_rule_matches("active_spinner", content),
+                "fixture must carry a live spinner, or it proves nothing about the ranking",
+            );
+            assert_eq!(detect_claude_status(content), Status::Running, "{content}");
         }
     }
 
     #[test]
-    fn test_detect_antigravity_status_waiting_for_prompt() {
+    fn claude_assistant_quoting_the_trust_option_is_not_waiting() {
+        assert!(
+            claude_rule_matches("active_spinner", CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION),
+            "fixture must carry a live spinner",
+        );
+        assert!(
+            claude_rule_matches(
+                "live_token_counter",
+                CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION
+            ),
+            "fixture must carry a live token counter",
+        );
         assert_eq!(
-            detect_antigravity_status("run command? (y/n)"),
-            Status::Waiting
+            detect_claude_status(CLAUDE_ASSISTANT_QUOTING_THE_TRUST_OPTION),
+            Status::Running
         );
     }
 
+    const CLAUDE_FOLDER_TRUST_PROMPT_WRAPPED: &str = "\
+ Accessing workspace:
+ /tmp/scratch/exp
+ Quick safety check: Is this a project you created or one you
+ trust? (Like your own code, a well-known open source project,
+ or work from your team). If not, take a moment to review what's
+ in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ \u{276f} 1. Yes, I trust this folder
+   2. No, exit
+";
+
+    const CLAUDE_FOLDER_TRUST_PROMPT_NARROW: &str = "\
+ Quick safety
+ check: Is this a
+ project you
+ created or one
+ you trust? (Like
+ your own code, a
+ well-known open
+ source project.)
+ \u{276f} 1. Yes, I trust
+   this folder
+   2. No, exit
+";
+
     #[test]
-    fn test_detect_antigravity_status_waiting_for_tool_approval() {
-        // Real header rendered above Antigravity tool permission prompts.
-        // "approval" does not contain "approve", so the shared
-        // contains_approval_prompt helper misses this header; the detector
-        // matches "approval required" explicitly instead.
-        let content = "\
-read_file
-path: /workspace/secrets.env
-
-⚠ Approval Required
-
-> Yes, just this once
-  Yes, allow always
-  No, deny access";
-        assert_eq!(detect_antigravity_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_waiting_user_approval_status_line() {
-        // "awaiting user approval" is the status line shown while the agent
-        // is blocked on the user's tool-permission decision.
-        let content = "I'll read that file now.\n awaiting user approval.";
-        assert_eq!(detect_antigravity_status(content), Status::Waiting);
-    }
-
-    #[test]
-    fn test_detect_antigravity_status_idle() {
-        assert_eq!(detect_antigravity_status("file saved"), Status::Idle);
+    fn test_claude_deciding_rule_names_the_evidence() {
+        let running = "\
+● Sure, let me look at that.\n\
+✶ Working… (4s · ↓ 88 tokens)\n\
+  esc to interrupt\n";
+        for rule in ["active_spinner", "live_token_counter", "interrupt_hint"] {
+            assert!(claude_rule_matches(rule, running), "{rule}");
+        }
         assert_eq!(
-            detect_antigravity_status("random output text"),
+            detect_via_manifest("claude", running, "", None),
+            Status::Running
+        );
+
+        let parked = "\
+✻ Worked for 1m 52s\n\
+❯\n\
+  ? for shortcuts\n";
+        assert_eq!(claude_rule(parked), "completed_turn");
+
+        let typed = "\
+✻ Worked for 1m 52s\n\
+❯ half-typed next prompt\n\
+  ? for shortcuts\n";
+        assert_eq!(claude_rule(typed), "completed_turn");
+
+        assert_eq!(claude_rule("   \n  \n"), "no_rule");
+        assert_eq!(claude_rule("plain prose only"), "no_rule");
+    }
+
+    #[test]
+    fn test_waiting_hook_claude_survives_question_scrolled_out_of_window() {
+        let question = "  Which approach do you prefer?\n\
+❯ 1. First\n    2. Second\n\n\
+  Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+        let noise: String = (0..31).map(|i| format!("notification {i}\n")).collect();
+        let fresh = hook(Status::Waiting, secs(1));
+        for hook in [fresh, stale_wait()] {
+            assert_eq!(
+                detect_via_manifest("claude", &format!("{question}{noise}"), "", hook),
+                Status::Waiting
+            );
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    &format!("{question}{noise}"),
+                    "\u{2733} Claude Code",
+                    hook
+                ),
+                Status::Waiting
+            );
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    &format!("{noise}❯ half-typed follow-up"),
+                    "",
+                    hook
+                ),
+                Status::Idle
+            );
+        }
+    }
+
+    /// A stale waiting hook survives only while its prompt is still on screen.
+    #[test]
+    fn stale_waiting_hook_cleared_and_kept_per_agent() {
+        let cursor_prompt = "Run this command?\n\n> Allow this command\n  Deny\n\n\
+enter to select · esc to cancel";
+        for (agent, cleared, kept) in [
+            (
+                "codex",
+                "file saved",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+            ),
+            ("cursor", "→ add a follow-up", cursor_prompt),
+            (
+                "qwen",
+                "random output text",
+                "Allow execution of: 'ls'?\n\u{25cf} 1. Yes, allow once",
+            ),
+            (
+                "gemini",
+                "file saved",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+            ),
+        ] {
+            assert_hook_all(agent, stale_wait(), Status::Idle, &[cleared]);
+            assert_hook_all(agent, stale_wait(), Status::Waiting, &[kept]);
+        }
+    }
+
+    #[test]
+    fn test_claude_background_wait_only_counts_in_the_status_slot() {
+        let stale = "\
+● Agent(Review PR #484)\n\
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)\n\
+✻ Waiting for 1 background agent to finish\n\
+● The review came back clean. Summary of what it found:\n\
+  PR #484 is green across all checks and ready for your call on merging.\n\
+✻ Crunched for 10m 12s\n\
+                                              new task? /clear to save 131.6k tokens\n\
+──────────────────────────────\n\
+❯ merge it\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #484 · ← for agents";
+        assert_eq!(
+            detect_status_from_content_in("", stale, "claude"),
+            Status::Idle
+        );
+        assert_eq!(detect_claude_status(stale), Status::Idle);
+        assert_eq!(
+            detect_via_manifest("claude", stale, "", hook(Status::Running, secs(300))),
+            Status::Idle
+        );
+        assert_eq!(
+            detect_via_manifest("claude", stale, "", hook(Status::Idle, None)),
+            Status::Idle
+        );
+        let live = "\
+● Agent(Review PR #484)\n\
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)\n\
+✻ Waiting for 1 background agent to finish\n\
+──────────────────────────────\n\
+❯ merge it\n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #484 · ← for agents";
+        assert_eq!(
+            detect_via_manifest("claude", live, "", hook(Status::Idle, None)),
+            Status::Running
+        );
+        for footer in [
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+            "  ⏸ manual mode on · ? for shortcuts · ← for agents",
+        ] {
+            let no_prompt_line = format!(
+                "● Agent(Review PR #484)\n\
+✻ Waiting for 1 background agent to finish\n\
+──────────────────────────────\n\
+{footer}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &no_prompt_line, "", hook(Status::Idle, None)),
+                Status::Running,
+                "footer: {footer}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_claude_line_is_background_wait_variants() {
+        assert!(claude_rule_matches(
+            "background_agent_wait",
+            "✻ Waiting for 1 background agent to finish"
+        ));
+        assert!(claude_rule_matches(
+            "background_agent_wait",
+            "✶ Waiting for 2 background agents to finish"
+        ));
+        assert!(claude_rule_matches(
+            "background_agent_wait",
+            "  · Waiting for 12 background agents to finish"
+        ));
+        assert!(!claude_rule_matches(
+            "background_agent_wait",
+            "Waiting for 1 background agent to finish"
+        ));
+        assert!(!claude_rule_matches(
+            "background_agent_wait",
+            "● Waiting for background agent results"
+        ));
+        assert!(!claude_rule_matches(
+            "background_agent_wait",
+            "* Waiting for 2 background agents to finish before merging"
+        ));
+        assert!(!claude_rule_matches("background_agent_wait", ""));
+    }
+
+    #[test]
+    fn test_claude_completed_turn_rule() {
+        assert!(claude_rule_matches("completed_turn", "✻ Cooked for 49s"));
+        assert!(claude_rule_matches(
+            "completed_turn",
+            "✻ Baked for 10s · 1 shell still running"
+        ));
+        assert!(claude_rule_matches("completed_turn", "✻ Worked for 1m 52s"));
+        assert!(!claude_rule_matches(
+            "completed_turn",
+            "· Undulating… (14s · ↓ 144 tokens)"
+        ));
+        assert!(!claude_rule_matches(
+            "completed_turn",
+            "✻ Waiting for 1 background agent to finish"
+        ));
+        assert!(!claude_rule_matches("completed_turn", "Worked for 1m 52s"));
+        assert!(!claude_rule_matches("completed_turn", ""));
+        assert!(!claude_rule_matches(
+            "completed_turn",
+            "* Thanks for 2 examples"
+        ));
+        assert!(!claude_rule_matches(
+            "completed_turn",
+            "* Tested for 3 edge cases in the parser"
+        ));
+        assert!(!claude_rule_matches(
+            "completed_turn",
+            "● Asked for permission twice"
+        ));
+    }
+
+    #[test]
+    fn test_claude_background_work_outlives_the_turn() {
+        let parked = "✻ Cooked for 1m 58s\n❯ \n";
+        let footer =
+            |tail: &str| format!("{parked}  ⏵⏵ auto mode on (shift+tab to cycle) · PR #3600{tail}");
+
+        let with_shells = footer(" · 5 shells · ← for agents");
+        assert_eq!(
+            detect_via_manifest("claude", &with_shells, "", None),
+            Status::Idle
+        );
+        assert_eq!(claude_rule(&with_shells), "completed_turn");
+        let live = format!("✻ Brewing… (17s · esc to interrupt)\n{with_shells}");
+        assert_eq!(
+            detect_via_manifest("claude", &live, "", None),
+            Status::Running
+        );
+
+        let mcp = format!("{parked}✻ Ran 3 tools · 2 MCP tasks still running\n");
+        assert!(claude_rule_matches("background_mcp_task", &mcp));
+        assert_eq!(
+            detect_via_manifest("claude", &mcp, "", None),
+            Status::Running
+        );
+
+        let quoted = format!("{mcp}Do you want to proceed?\n❯ 1. Yes\n  2. No\n");
+        assert!(!claude_rule_matches("background_mcp_task", &quoted));
+
+        let boxed = |status: &str| {
+            format!(
+                "{status}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage"
+            )
+        };
+        // The `Stop` hook writes idle whatever is still running.
+        let idle_hook = || hook(Status::Idle, None);
+        for status in [
+            "✻ Sautéed for 39s · 1 monitor still running",
+            "✻ Worked for 2m 3s · 2 monitors still running",
+        ] {
+            let pane = boxed(status);
+            assert!(claude_rule_matches("background_monitor", &pane), "{pane}");
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", idle_hook()),
+                Status::Running,
+                "{pane}"
+            );
+        }
+        let stale =
+            boxed("✻ Sautéed for 39s · 1 monitor still running\n  monitor fired\n✻ Worked for 12s");
+        assert!(!claude_rule_matches("background_monitor", &stale));
+        assert_eq!(
+            detect_via_manifest("claude", &stale, "", idle_hook()),
             Status::Idle
         );
     }
 
     #[test]
-    fn test_detect_kiro_status_is_stub() {
-        // Kiro CLI uses hook-based detection; the stub always returns Idle
-        assert_eq!(detect_kiro_status("anything"), Status::Idle);
+    fn test_claude_background_work_survives_focus_mode_suffix() {
+        for (rule, status) in [
+            (
+                "background_agent_wait",
+                "✻ Waiting for 1 background agent to finish",
+            ),
+            (
+                "background_monitor",
+                "✻ Sautéed for 39s · 1 monitor still running",
+            ),
+            (
+                "background_mcp_task",
+                "✻ Ran 3 tools · 2 MCP tasks still running",
+            ),
+        ] {
+            for suffix in [
+                " · 1 message hidden (/focus to show)",
+                " · 3 messages hidden (/focus to show)",
+            ] {
+                let pane = format!(
+                    "{status}{suffix}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+                );
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                    Status::Running,
+                    "{rule}: {pane}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_claude_stuck_running_pane_recovers() {
+        let pane = "\
+✻ Cooked for 1m 58s · done 7:17 PM\n\
+                    ✔ Update installed · Restart to update\n\
+────────────────────────────────────────────────────────────\n\
+❯ a half-typed follow-up\n\
+────────────────────────────────────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for a…";
+        assert!(
+            claude_rule_matches("completed_turn", pane),
+            "the update banner must be skipped as chrome"
+        );
+        assert_eq!(
+            detect_via_manifest("claude", pane, "", hook(Status::Running, secs(1))),
+            Status::Running
+        );
+        for age in [30, 120, 7200] {
+            assert_eq!(
+                detect_via_manifest(
+                    "claude",
+                    pane,
+                    "",
+                    hook(Status::Running, Some(std::time::Duration::from_secs(age)))
+                ),
+                Status::Idle,
+                "age {age}s"
+            );
+        }
+        let resumed = "\
+✢ Precipitating… (11m 14s · ↓ 25.1k tokens)\n\
+                    ✔ Update installed · Restart to update\n\
+────────────────────────────────────────────────────────────\n\
+❯ \n\
+────────────────────────────────────────────────────────────\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to …";
+        assert_eq!(
+            detect_via_manifest("claude", resumed, "", None),
+            Status::Running
+        );
+    }
+
+    #[test]
+    fn test_claude_typed_prompt_is_not_evidence() {
+        let stale = hook(Status::Running, secs(120));
+        let box_ = "──────────────────────────────";
+
+        let streaming =
+            format!("  prose still being generated\n{box_}\n❯ half-typed next prompt\n{box_}");
+        assert_eq!(
+            detect_via_manifest("claude", &streaming, "", stale),
+            Status::Running
+        );
+        assert_eq!(
+            detect_via_manifest("claude", &streaming, "⠹ Working", None),
+            Status::Running
+        );
+
+        let parked = format!("✻ Cooked for 49s\n{box_}\n❯ half-typed next prompt\n{box_}");
+        assert_eq!(
+            detect_via_manifest("claude", &parked, "", stale),
+            Status::Idle
+        );
+
+        for line in ["❯ Allow once", "❯ 1. Allow once"] {
+            let draft = format!("✻ Cooked for 49s\n{box_}\n{line}\n{box_}");
+            assert_eq!(
+                detect_via_manifest("claude", &draft, "", stale),
+                Status::Idle,
+                "{line}"
+            );
+        }
+
+        let interrupted = "\
+⎿  Interrupted · What should Claude do instead?\n\
+❯ half-typed next prompt\n\
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            detect_via_manifest("claude", interrupted, "", stale),
+            Status::Idle
+        );
+
+        let bare = "  some prose\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(detect_via_manifest("claude", bare, "", stale), Status::Idle);
+
+        let menu = "\
+Do you want to proceed?\n\
+❯ 1. Yes\n\
+  2. No\n\
+  ⏸ plan mode on (shift+tab to cycle)";
+        assert_eq!(
+            detect_via_manifest("claude", menu, "", stale),
+            Status::Waiting
+        );
+
+        let running =
+            format!("✽ Crunching… (19s · ↓ 166 tokens)\n{box_}\n❯ half-typed next prompt\n{box_}");
+        assert_eq!(
+            detect_via_manifest("claude", &running, "", stale),
+            Status::Running
+        );
+    }
+
+    #[test]
+    fn test_claude_mode_footer_is_chrome_not_evidence() {
+        let stale = hook(Status::Running, secs(120));
+        for footer in [
+            "  ⏵⏵ accept edits on (shift+tab to cycle) · ← for agents",
+            "  ⏸ plan mode on (shift+tab to cycle) · ← for agents",
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+            "  ⏸ manual mode on · ? for shortcuts · ← for agents",
+            "  ⏵⏵ bypass permissions on · PR #444 · 1 monitor · ← for agents · ↓ to manage",
+        ] {
+            let pane = format!("✻ Churned for 10s\n❯ ghost suggestion text\n{footer}");
+            assert!(
+                claude_rule_matches("completed_turn", &pane),
+                "footer must be skipped as chrome: {footer}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", stale),
+                Status::Idle,
+                "{footer}"
+            );
+        }
+
+        let echoed = "\
+✻ Churned for 10s\n\
++  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n\
+❯ ghost suggestion text";
+        assert!(!claude_rule_matches("completed_turn", echoed));
+        assert_eq!(
+            detect_via_manifest("claude", echoed, "", stale),
+            Status::Running
+        );
+
+        let running = "\
+✻ Churned for 10s\n\
+❯ ghost suggestion text\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents";
+        assert_eq!(
+            detect_via_manifest("claude", running, "", stale),
+            Status::Running
+        );
+    }
+
+    #[test]
+    fn test_detect_vibe_status_running() {
+        assert_eq!(detect_vibe_status("processing ⠋"), Status::Running);
+        assert_eq!(detect_vibe_status("⠹"), Status::Running);
+
+        assert_eq!(detect_vibe_status("Running bash"), Status::Running);
+        assert_eq!(detect_vibe_status("Reading file"), Status::Running);
+        assert_eq!(detect_vibe_status("Writing changes"), Status::Running);
+        assert_eq!(detect_vibe_status("Generating code"), Status::Running);
+
+        let vertical = "R\nu\nn\nn\ni\nn\ng";
+        assert_eq!(detect_vibe_status(vertical), Status::Running);
+        assert!(vibe_rule_matches("activity_word", vertical));
+        assert!(!vibe_rule_matches("spinner", vertical));
+        assert!(!vibe_rule_matches("trailing_ellipsis", vertical));
+
+        let glued = "finished a long run\nning total of 3 files";
+        assert_eq!(detect_vibe_status(glued), Status::Idle);
+        assert!(!vibe_rule_matches("activity_word", glued));
+
+        let split = "R\nu\nn\n\nn\ni\nn\ng";
+        assert_eq!(detect_vibe_status(split), Status::Idle);
+        assert!(!vibe_rule_matches("activity_word", split));
+
+        assert_eq!(detect_vibe_status("Working…"), Status::Running);
+        assert_eq!(detect_vibe_status("Loading..."), Status::Running);
+    }
+
+    #[test]
+    fn vibe_captured_screens_separate_parked_from_working() {
+        const LOGO_3: &str = " ⢠⢢    ⡠⡀⡠⡀   Mistral Vibe v3.1.0\n \
+                              ⢸⢸⣀⡔⢉⢑⠇⠨⡠⢇   mock[off]\n \
+                              ⠈⠒⠒⠣⠤⠵⠭⠭⠯⠇   Type /help for more information\n";
+        const LOGO_2: &str = "  ⡠⣒⠄  ⡔⢄⠔⡄\n \
+                              ⢸⠸⣀⡔⢉⠱⣃⡢⣂⡣\n  \
+                              ⠉⠒⠣⠤⠵⠤⠬⠮⠆\n\
+                              Mistral Vibe v2.26.1 · mock[off] · unified harness\n";
+        const TURN: &str = "> run the tests\n──────────\n  Reading and writing finished.\n";
+        const INPUT: &str = "─── mock[off] · accept edits ─\n>\n──────────\n\
+                             …/data-processing ⧉       ctx ▁ 0%\n";
+        const DRAFT: &str = "──────────\n> keep reading\n──────────\n\
+                             …/proj ⧉       ctx ▁ 0%\n";
+        const APPROVAL: &str = "■ Running sleep 12\n\
+                                ⠤⡄ Running command… (0s Esc/Ctrl+C to interrupt)\n\
+                                ┌──────────┐\n\
+                                │ Permission for the file_system.bash tool\n\
+                                │   1. Allow once\n\
+                                │   4. Deny\n\
+                                │ ↑↓/jk navigate  Enter select  Esc reject\n\
+                                └──────────┘\n";
+
+        let cases = [
+            (format!("{LOGO_3}{INPUT}"), Status::Idle),
+            (format!("{LOGO_2}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{TURN}{INPUT}"), Status::Idle),
+            (format!("{TURN}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{DRAFT}"), Status::Idle),
+            (
+                "  Reading it.\n──────────\n! ls\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                "  Reading it.\n──────────\n/ hel\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                format!("{LOGO_3}⠒⠂ Generating… (3s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_3}⠋  Generating… (4s Esc/Ctrl+C to i\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_2}{TURN} ⣠ Generating… (4s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (format!("{LOGO_3}{APPROVAL}"), Status::Waiting),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_vibe_status(&pane), expected, "{pane}");
+        }
+    }
+
+    const PI_RUNNING_PANE: &str = "\
+Twelve is a dozen.\n\
+⠏ Working...\n\
+────────────────────────────────────────\n\
+────────────────────────────────────────\n\
+/tmp\n\
+0.0%/272k (auto)                    gpt-5.5 • medium\n";
+
+    const PI_FINISHED_PANE_WITH_ACTIVITY_PROSE: &str = "\
+I'll launch an aoe session to fix #443.\n\
+The agent is now working on #443, extending the SSRF gate to the write path.\n\
+You can monitor progress with aoe session logs.\n\
+────────────────────────────────────────\n\
+\n\
+────────────────────────────────────────\n\
+/Users/nbrake/scm/otari-workspace/otari-worktrees/orchestrator\n\
+↑45k ↓11k $0.009 9.6%/500k (auto)                    gpt-5.5 • medium\n";
+
+    const OMO_DEEP_FOOTER_BUSY_PANE: &str = "\
+Eval suite streaming results to the report.\n\
+• Running eval (3m 19s • esc to interrupt)\n\
+Tip: Set thinkingBudgets in settings.json to choose which models think.\n\
+↳ Want the full story on any tip? Ask about it in chat.\n\
+────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────\n\
+~ • CH93.4% • $2.870 • 115K/1M (11.5%) (auto)      claude-opus-4-6:xhigh\n\
+(😺 OmO Native) Pursuing goal (1m) mem:12k/200k\n";
+
+    const OMO_DEEP_FOOTER_PARKED_PANE: &str = "\
+Working through the eval matrix, results streaming to the report ⠋\n\
+Tip: Set thinkingBudgets in settings.json to choose which models think.\n\
+↳ Want the full story on any tip? Ask about it in chat.\n\
+────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────\n\
+~ • CH93.4% • $2.870 • 115K/1M (11.5%) (auto)      claude-opus-4-6:xhigh\n\
+(😺 OmO Native) Pursuing goal (1m) mem:12k/200k\n";
+
+    const PI_PROSE_RULES_WITHOUT_BOX_PANE: &str = "\
+Two horizontal rules in this response, and the input box is off-capture.\n\
+Here is the first section of the answer.\n\
+You can press esc to interrupt at any time.\n\
+────────────────────────────────────────\n\
+Second section of the answer.\n\
+More prose in the second section.\n\
+Still more prose in the second section.\n\
+────────────────────────────────────────\n\
+Closing prose line.\n\
+Final prose line.\n";
+
+    fn pane_with_line_at_depth(line: &str, depth: usize) -> String {
+        let filler = "Footer filler line.\n".repeat(depth.saturating_sub(1));
+        format!("{line}\n{filler}")
+    }
+
+    fn boxed_pane_with_line_at_depth(line: &str, depth: usize) -> String {
+        let mut lines = vec![line.to_string()];
+        for _ in 0..depth.saturating_sub(5) {
+            lines.push("Footer filler line.".to_string());
+        }
+        lines.push("────────────────────────────────────────".to_string());
+        lines.push("────────────────────────────────────────".to_string());
+        lines.push("/tmp/proj".to_string());
+        lines.push("0.0%/272k (auto)      gpt-5.5 • medium".to_string());
+        lines.join("\n")
+    }
+
+    #[test]
+    fn test_detect_pi_status_window_bounds() {
+        let quote_line = "You can press esc to interrupt at any time.";
+        let cases = [
+            (
+                "footer: spinner at position 6, the last line it reaches",
+                pane_with_line_at_depth("⠋ Working...", 6),
+                Status::Running,
+            ),
+            (
+                "footer: activity prose at position 7, past the footer",
+                pane_with_line_at_depth("Working through the eval matrix.", 7),
+                Status::Idle,
+            ),
+            (
+                "hint: derivative busy line three lines above the box rule",
+                OMO_DEEP_FOOTER_BUSY_PANE.to_string(),
+                Status::Running,
+            ),
+            (
+                "hint: parked frame without the busy line",
+                OMO_DEEP_FOOTER_PARKED_PANE.to_string(),
+                Status::Idle,
+            ),
+            (
+                "hint: quoted hint at position 8, past the anchored band",
+                boxed_pane_with_line_at_depth(quote_line, 8),
+                Status::Idle,
+            ),
+            (
+                "hint: quoted hint at position 10, past the anchored band",
+                boxed_pane_with_line_at_depth(quote_line, 10),
+                Status::Idle,
+            ),
+            (
+                "hint: quoted hint at position 11, past the anchored band",
+                boxed_pane_with_line_at_depth(quote_line, 11),
+                Status::Idle,
+            ),
+            (
+                "hint: quoted hint at position 7 is the accepted residual",
+                boxed_pane_with_line_at_depth(quote_line, 7),
+                Status::Running,
+            ),
+            (
+                "hint: prose rules with the box off-capture stay bounded",
+                PI_PROSE_RULES_WITHOUT_BOX_PANE.to_string(),
+                Status::Idle,
+            ),
+            (
+                "hint: bare hint line falls back to the footer when no box",
+                "processing request\nesc to interrupt".to_string(),
+                Status::Running,
+            ),
+        ];
+        for (desc, pane, expected) in &cases {
+            assert_eq!(detect_pi_status(pane), *expected, "{desc}");
+        }
+    }
+
+    const MINIMAL_COMPOSER_BOX: &str = "╭── π  > GPT-5.6 Sol ─╮\n╰─                   ─╯";
+
+    const OMP_PARKED_AT_COMPOSER_REPRO: &str = "\
+ ※ recap: Goal was a simple probe: replied OK and ran echo, which returned rca-probe-42 successfully.
+
+╭── π  > ⬢ Ox Alpha · ◉ max > 🗑 …of-empires-dev/scratch/4d9eb39378df4f4e ▶───2%───────────────────┃──────────1M─◀ Reply with OK ──╮
+╰─                                                                                                                                                                                      ─╯";
+
+    #[test]
+    fn test_detect_omp_status_idle_at_composer_box() {
+        let cases = [
+            ("bare box", MINIMAL_COMPOSER_BOX.to_string()),
+            ("turn finished", format!("OK\n{MINIMAL_COMPOSER_BOX}")),
+            (
+                "stale loader ignored",
+                format!("⠋ Working… ⟦esc⟧\nCompleted response.\nAdditional output.\nOK\n{MINIMAL_COMPOSER_BOX}"),
+            ),
+            (
+                "loader pushed past footer",
+                format!("⠋ Working… ⟦esc⟧\nOK\n{MINIMAL_COMPOSER_BOX}"),
+            ),
+            ("repro snapshot", OMP_PARKED_AT_COMPOSER_REPRO.to_string()),
+        ];
+        for (name, pane) in &cases {
+            assert_eq!(detect_omp_status(pane), Status::Idle, "case: {name}");
+        }
+
+        let detection = crate::tmux::detect::detect(
+            "omp",
+            MINIMAL_COMPOSER_BOX,
+            &Observation::new("", None, true),
+        )
+        .expect("omp manifest");
+        assert_eq!(detection.status, Some(Status::Idle));
+        assert!(!detection.visible);
+    }
+
+    const OMP_HISTORY_SEARCH: &str = "\
+╭─ History ───────────────────────────╮
+│                                    │
+│ >                                  │
+│                                    │
+│ ❯ history probe beta           now │
+│   history probe alpha          now │
+│                                    │
+│ ↑/↓ navigate · ⏎ select · ⎋ cancel │
+│                                    │
+╰────────────────────────────────────╯";
+
+    #[test]
+    fn omp_prompt_history_preserves_state_without_creating_a_request() {
+        let empty = OMP_HISTORY_SEARCH.replace(
+            "│ ❯ history probe beta           now │\n│   history probe alpha          now │",
+            "│   ⓘ No history yet                 │",
+        );
+        let filtered = OMP_HISTORY_SEARCH
+            .replace("│ > ", "│ > beta ")
+            .replace("│   history probe alpha          now │\n", "");
+        let no_matches = empty
+            .replace("│ > ", "│ > missing ")
+            .replace("No history yet", "No matching history");
+        let wrapped = OMP_HISTORY_SEARCH.replace("⎋ cancel │", "⎋ │\n│ cancel │");
+        let remapped = OMP_HISTORY_SEARCH.replace(
+            "↑/↓ navigate · ⏎ select · ⎋ cancel",
+            "Ctrl+K/Ctrl+J navigate · Enter select · Ctrl+C cancel",
+        );
+        for history in [
+            OMP_HISTORY_SEARCH,
+            &empty,
+            &filtered,
+            &no_matches,
+            &wrapped,
+            &remapped,
+        ] {
+            for preset in ["unicode", "ascii", "nerd"] {
+                let pane = match preset {
+                    "ascii" => history
+                        .replace(['╭', '╮', '╰', '╯'], "+")
+                        .replace('─', "-")
+                        .replace('│', "|")
+                        .replace('❯', ">")
+                        .replace('ⓘ', "[i]")
+                        .replace('·', "-")
+                        .replace("↑/↓", "Up/Down")
+                        .replace('⏎', "Enter")
+                        .replace('⎋', "Esc"),
+                    "nerd" => history
+                        .replace('❯', "\u{f054}")
+                        .replace('ⓘ', "\u{f129}")
+                        .replace('⏎', "\u{f0311}")
+                        .replace('⎋', "\u{f12b7}"),
+                    _ => history.to_owned(),
+                };
+                for owned in [true, false] {
+                    let detection = crate::tmux::detect::detect(
+                        "omp",
+                        &pane,
+                        &Observation::new("", None, owned),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        detection.status,
+                        if owned { None } else { Some(Status::Idle) },
+                        "{preset}, owned={owned}: {pane}"
+                    );
+                }
+            }
+        }
+        for keys in [
+            "\u{f0636} ↑/↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "\u{f0636} ↑/\u{f0636} ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "\u{f0636} │\n│ ↑/\u{f0636} │\n│ ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "Ctrl+\u{f0636} ↑/Ctrl+\u{f0636} ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+            "Ctrl+\u{f0636} │\n│ ↑/Ctrl+\u{f0636} │\n│ ↓ navigate · \u{f0311} select · \u{f12b7} cancel",
+        ] {
+            let pane = OMP_HISTORY_SEARCH
+                .replace("↑/↓ navigate · ⏎ select · ⎋ cancel", keys)
+                .replace('❯', "\u{f054}");
+            for owned in [true, false] {
+                assert_eq!(
+                    crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, owned))
+                        .unwrap()
+                        .status,
+                    if owned { None } else { Some(Status::Idle) },
+                    "{keys}, owned={owned}"
+                );
+            }
+        }
+
+        let old_ask = "╭─ Ask ─────────╮\n│ ❯ Yes │\n│   No │\n│ Enter select · n note · Esc cancel │\n╰───────────────╯";
+        let clipped_ask =
+            "│   Yes │\n│ ❯ No │\n│ Enter select · n note · Esc cancel │\n╰───────────────╯";
+        for (prefix, title, expected) in [
+            ("", "", None),
+            (old_ask, "", None),
+            (clipped_ask, "", None),
+            ("\n  Esc Waiting\n", "", None),
+            ("", "π ⠋ Task", Some(Status::Running)),
+            (
+                "Ask hidden: Continue? · Enter show · Esc cancel",
+                "",
+                Some(Status::Waiting),
+            ),
+            ("Retrying 1/3 now:", "", Some(Status::Running)),
+            ("\n  Esc Busy\n", "", Some(Status::Running)),
+        ] {
+            let pane = format!("{prefix}\n{empty}");
+            let detection =
+                crate::tmux::detect::detect("omp", &pane, &Observation::new(title, None, true))
+                    .unwrap();
+            assert_eq!(detection.status, expected, "{prefix}: {title}");
+        }
+        for prior in [old_ask, clipped_ask] {
+            let covered = format!("{prior}\n{empty}");
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &covered, &Observation::new("", None, false))
+                    .unwrap()
+                    .status,
+                Some(Status::Idle),
+                "{prior}"
+            );
+        }
+
+        for pane in [
+            OMP_HISTORY_SEARCH.replace("History", "Saved prompts"),
+            format!("{OMP_HISTORY_SEARCH}\n{}", "PLUGIN\n".repeat(12)),
+        ] {
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, true),)
+                    .unwrap()
+                    .status,
+                None,
+                "{pane}"
+            );
+        }
+        for (pane, expected) in [
+            (OMP_HISTORY_SEARCH.replace("navigate", "submit"), Status::Waiting),
+            (OMP_HISTORY_SEARCH.replace(
+                "│ >                                  │\n│                                    │\n",
+                "",
+            ), Status::Waiting),
+            (format!("{OMP_HISTORY_SEARCH}\n{MINIMAL_COMPOSER_BOX}"), Status::Idle),
+        ] {
+            assert_eq!(
+                crate::tmux::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap().status,
+                Some(expected),
+                "{pane}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_error_retry_table() {
+        let prompt_box = MINIMAL_COMPOSER_BOX;
+        let br = "─".repeat(24);
+        let dismissed = " Dismissed when you send your next message.";
+        let banner = |msg: &str| format!("{br}\n ✖ {msg}\n{dismissed}\n{br}\n{prompt_box}");
+        let over_box = |lines: &str| format!("{lines}\n{prompt_box}");
+        let approval_panel = "\
+╭─ Allow tool: bash ───────────────────────────────────────╮
+│                                                          │
+│ Command: echo approval-probe                             │
+│                                                          │
+│  ❯ Approve                                               │
+│    Deny                                                  │
+│                                                          │
+│ up/down navigate  enter select  esc cancel               │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯";
+
+        let mut cases: Vec<(String, String, Status)> = Vec::new();
+
+        // Any provider failure the banner can carry reads as Error.
+        for msg in [
+            "429 Too Many Requests (rate limited). Retry after 30s.",
+            "Provider returned error: overloaded",
+            "Rate limit exceeded",
+            "503 Service Unavailable",
+            "500 Internal Server Error",
+            "websocket closed before response completion",
+            "Connection refused",
+            "fetch failed: socket hang up",
+            "timed out after 30s",
+            "terminated by upstream",
+            "retry delay exceeded",
+            "Output blocked by content filtering policy",
+            "Unknown error",
+        ] {
+            cases.push((format!("banner {msg}"), banner(msg), Status::Error));
+        }
+
+        // The retry label is Running whatever spelling the delay takes.
+        for delay in [
+            "in 5.0s",
+            "in 1m5s",
+            "in 500ms",
+            "in 876.5ms",
+            "in 2m",
+            "in 2h",
+            "in 1h30m",
+            "in 1d",
+            "in 1d5h",
+        ] {
+            cases.push((
+                format!("label {delay}"),
+                over_box(&format!(
+                    "retrying 2/3 {delay}: 429 Too Many Requests (rate limited)."
+                )),
+                Status::Running,
+            ));
+        }
+
+        // Prose that only mentions a retry, a failure or the esc key stays Idle.
+        for (name, line) in [
+            (
+                "curl timed out",
+                "curl: (28) Operation timed out after 30000 milliseconds",
+            ),
+            (
+                "ssh refused",
+                "ssh: connect to host 10.0.0.1 port 22: Connection refused",
+            ),
+            (
+                "terminated by user",
+                "The agent was terminated by the user.",
+            ),
+            ("retry-after header", "Retry-After: 30"),
+            ("attempt prose", "I will attempt 2/3 of the cases"),
+            (
+                "retrying prose",
+                "The tool kept retrying 2/3 of the files before giving up.",
+            ),
+            (
+                "retrying next batch",
+                "I will be retrying 2/3 in the next batch",
+            ),
+            (
+                "stop retrying intervals",
+                "Stop retrying (2/3) in 5s intervals!",
+            ),
+            (
+                "retry failed no prefix",
+                "The tool reported retry failed after 3 attempts",
+            ),
+            (
+                "retrying my tests",
+                "I keep retrying 2/3 in my tests: still failing",
+            ),
+            (
+                "sub agent gave up",
+                "auto-retry gave up after 3 attempts: 429 Too Many Requests (rate limited).",
+            ),
+            ("ascii esc prose", "The keymap binds cancel to [esc]"),
+            ("unicode esc prose", "The interrupt key is ⟦esc⟧"),
+            (
+                "maintenance esc prose",
+                "Docs say: press esc (esc to cancel) during compaction",
+            ),
+            ("markdown working bullet", "- Working tree status is clean."),
+            ("unicode markdown bullet", "• The interrupt key is [esc]"),
+            ("idle recap prefix", "※ Working… ⟦esc⟧"),
+            ("indented idle recap prefix", " ※ Working… ⟦esc⟧"),
+            (
+                "symbolic prose without hint",
+                "◐ Working through the explanation",
+            ),
+            (
+                "unindented symbolic prose pair",
+                "✓ Done with step 3\nSee docs: press [esc]",
+            ),
+            (
+                "symbolic prose pair across blank row",
+                "→ Some heading\n\n The cancel key is [esc]",
+            ),
+            (
+                "indented prose after completed sentence",
+                "✓ Done with step 3.\n See docs: press [esc]",
+            ),
+            ("unicode quote border", "▏ quoted: press [esc]"),
+            (
+                "nerd markdown bullet",
+                "\u{f111} The interrupt key is [esc]",
+            ),
+            (
+                "stale terminal lines out of window",
+                " Error: Retry failed after 10 attempts: …\n OK\n Done.\n Next\n Final",
+            ),
+        ] {
+            cases.push((name.to_string(), over_box(line), Status::Idle));
+        }
+
+        // Shapes that each pin one window bound or one precedence rule.
+        let pinned: [(&str, String, Status); 28] = [
+            (
+                "banner alt glyph",
+                format!(
+                    "{br}\n ✘ 429 Too Many Requests (rate limited). Retry after 30s.\n{dismissed}\n{br}\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "terminal lines",
+                over_box(
+                    " Error: Retry budget exhausted after 10 retries: Unable to connect. Is the computer able to access the url?\n Error: Retry failed after 10 attempts: Unable to connect. Is the computer able to access the url?",
+                ),
+                Status::Error,
+            ),
+            (
+                "banner retry failed",
+                over_box(
+                    "✖ Retry failed after 3 attempts: 429 Too Many Requests (rate limited).\n Dismissed when you send your next message.",
+                ),
+                Status::Error,
+            ),
+            (
+                "banner no box",
+                format!(
+                    "{br}\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n{dismissed}\n{br}"
+                ),
+                Status::Error,
+            ),
+            (
+                "anchor pos 6 bound",
+                over_box(&format!("{dismissed}\n l1\n l2\n l3")),
+                Status::Error,
+            ),
+            (
+                "anchor pos 7 out",
+                over_box(&format!("{dismissed}\n l1\n l2\n l3\n l4")),
+                Status::Idle,
+            ),
+            (
+                "countdown",
+                over_box("⠋ Retrying (2/3) in 30s… (esc to cancel)"),
+                Status::Running,
+            ),
+            (
+                "countdown no frame",
+                over_box("Retrying (2/3) in 30s…"),
+                Status::Running,
+            ),
+            (
+                "countdown with banner",
+                format!(
+                    "{br}\n ✖ 429 Too Many Requests (rate limited). Retry after 30s.\n{dismissed}\n{br}\n⠋ Retrying (2/3) in 30s… (esc to cancel)\n{prompt_box}"
+                ),
+                Status::Running,
+            ),
+            (
+                "countdown wrapped",
+                over_box("⠋ Retrying (2/3)\nin 30s… (esc to cancel)"),
+                Status::Running,
+            ),
+            (
+                "countdown pos 6 bound",
+                over_box("⠋ Retrying (2/3) in 30s… (esc to cancel)\n l1\n l2\n l3"),
+                Status::Running,
+            ),
+            (
+                "label now",
+                over_box(
+                    "└─ retrying 2/3 now: 429 Too Many Requests (rate limited). Retry after 30s.",
+                ),
+                Status::Running,
+            ),
+            (
+                "rule repair attempt",
+                over_box("Attempt 2/3 · generating…"),
+                Status::Running,
+            ),
+            (
+                "countdown cut 30|s",
+                over_box("⠋ Retrying (2/3) in 30\ns… (esc to cancel)"),
+                Status::Running,
+            ),
+            (
+                "countdown cut s|ellipsis",
+                over_box("⠋ Retrying (2/3) in 30s\n… (esc to cancel)"),
+                Status::Running,
+            ),
+            (
+                "tie terminal over label",
+                over_box("retrying 1/3 now: Error: Retry failed after 2 attempts."),
+                Status::Error,
+            ),
+            (
+                "label prose accepted",
+                over_box("I'm retrying 2/3 now: the API timed out."),
+                Status::Running,
+            ),
+            (
+                "label pos 12 bound",
+                over_box(
+                    "retrying 2/3 now: 429 Too Many Requests (rate limited).\n f1\n f2\n f3\n f4\n f5\n f6\n f7\n f8\n f9",
+                ),
+                Status::Running,
+            ),
+            (
+                "label pos 13 out",
+                over_box(
+                    "retrying 2/3 now: 429 Too Many Requests (rate limited).\n f1\n f2\n f3\n f4\n f5\n f6\n f7\n f8\n f9\n f10",
+                ),
+                Status::Idle,
+            ),
+            (
+                "answered approval above fresh banner",
+                over_box(&format!(
+                    "{approval_panel}\n ✖ 429 Too Many Requests (rate limited).\n{dismissed}"
+                )),
+                Status::Error,
+            ),
+            (
+                "answered approval past filler above fresh banner",
+                over_box(&format!(
+                    "{approval_panel}\n l1\n l2\n ✖ 429 Too Many Requests (rate limited).\n{dismissed}"
+                )),
+                Status::Error,
+            ),
+            (
+                "live approval below terminal line",
+                format!(" Error: Retry budget exhausted after 10 retries: …\n{approval_panel}"),
+                Status::Waiting,
+            ),
+            (
+                "terminal line below approval without composer",
+                format!("{approval_panel}\nError: Retry budget exhausted after 10 retries"),
+                Status::Error,
+            ),
+            (
+                "retry label below approval without composer",
+                format!("{approval_panel}\nretrying 2/3 now: 429 Too Many Requests"),
+                Status::Running,
+            ),
+            (
+                "answered approval above banner border",
+                format!(
+                    "{approval_panel}\n ✖ 429 Too Many Requests (rate limited).\n{dismissed}\n{br}\n{prompt_box}"
+                ),
+                Status::Error,
+            ),
+            (
+                "live countdown below answered approval",
+                over_box(&format!(
+                    "{approval_panel}\n⠋ Retrying (2/3) in 30s… (esc to cancel)"
+                )),
+                Status::Running,
+            ),
+            (
+                "live approval below stale countdown",
+                format!("⠋ Retrying (2/3) in 30s… (esc to cancel)\n{approval_panel}"),
+                Status::Waiting,
+            ),
+            (
+                "live loader below answered approval",
+                format!(
+                    "{approval_panel}\n⠋ Working… ⟦esc⟧\n╭── π  > GPT-5.6 Sol ─╮\n╰─ deny that         ─╯"
+                ),
+                Status::Running,
+            ),
+        ];
+        cases.extend(
+            pinned
+                .into_iter()
+                .map(|(name, pane, want)| (name.to_string(), pane, want)),
+        );
+        cases.push((
+            "anchor over label".to_string(),
+            over_box(&format!(
+                "retrying 2/3 now: 429…\n ✖ 429 Too Many Requests (rate limited).\n{dismissed}"
+            )),
+            Status::Error,
+        ));
+        cases.push((
+            "live approval below label".to_string(),
+            format!("retrying 2/3 now: 429…\n{approval_panel}"),
+            Status::Waiting,
+        ));
+
+        let terminal = "Error: Retry budget exhausted after 10 retries";
+        let hint = "Processing… ⟦esc⟧";
+        let prompt_footer = "│ Enter submit · ↑/↓ scroll · Esc              │\n╰──────────────────────────────────────────────╯";
+        let loader = "⠹ Reading audit fixtures ⟨esc⟩";
+        for (name, pane, expected) in [
+            (
+                "newer prompt after loader",
+                format!("{loader}\n{prompt_footer}"),
+                Status::Waiting,
+            ),
+            (
+                "newer loader after prompt",
+                format!("{prompt_footer}\n{loader}"),
+                Status::Running,
+            ),
+            (
+                "newer prompt after error",
+                format!("{terminal}\n{prompt_footer}"),
+                Status::Waiting,
+            ),
+            (
+                "newer error after prompt",
+                format!("{prompt_footer}\n{terminal}"),
+                Status::Error,
+            ),
+        ] {
+            cases.push((name.to_string(), pane, expected));
+        }
+        for (name, pane, expected) in [
+            (
+                "newer interrupt after error",
+                format!("{terminal}\n{hint}"),
+                Status::Running,
+            ),
+            (
+                "newer error after interrupt",
+                format!("{hint}\n{terminal}"),
+                Status::Error,
+            ),
+            (
+                "newer interrupt after dismissal",
+                format!("{dismissed}\n{hint}"),
+                Status::Running,
+            ),
+            (
+                "newer dismissal after interrupt",
+                format!("{hint}\n{dismissed}"),
+                Status::Error,
+            ),
+        ] {
+            cases.push((name.to_string(), pane, expected));
+        }
+
+        cases.push((
+            "newer braille loader after error".to_string(),
+            format!("{terminal}\n⠹ Reading audit fixtures ⟨esc⟩\n╭── π ─╮\n╰─ ─╯"),
+            Status::Running,
+        ));
+        for (layout, live) in [
+            ("braille", "⠹ Reading audit fixtures ⟨esc⟩"),
+            ("symbolic", "◐ Locating audit config files ⟦esc⟧"),
+            ("ascii", "/ Running requested echo probe [esc]"),
+            ("wrapped", "⠹ Locating audit config files\n ⟦esc⟧"),
+            ("standalone", "⎋ Working…"),
+        ] {
+            for (terminal_name, terminal_line) in [("error", terminal), ("dismissal", dismissed)] {
+                cases.push((
+                    format!("newer {layout} after {terminal_name}"),
+                    format!("{terminal_line}\n{live}"),
+                    Status::Running,
+                ));
+                cases.push((
+                    format!("newer {terminal_name} after {layout}"),
+                    format!("{live}\n{terminal_line}"),
+                    Status::Error,
+                ));
+            }
+        }
+
+        for (name, pane, expected) in &cases {
+            assert_eq!(detect_omp_status(pane), *expected, "case: {name}");
+        }
+    }
+
+    const OMP_LIVE_APPROVAL_PANEL: &str = "\
+⠸ Working… ⟦esc⟧
+╭─ Allow tool: bash ───────────────────────────────────────╮
+│                                                          │
+│ Command: echo appr-probe-19                              │
+│                                                          │
+│  ❯ Approve                                               │
+│    Deny                                                  │
+│                                                          │
+│ up/down navigate  enter select  esc cancel               │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯";
+
+    #[test]
+    fn test_detect_omp_status_waiting_on_real_approval_panel() {
+        let cases = [
+            OMP_LIVE_APPROVAL_PANEL,
+            "\
+╭─ Tool approval required ─────────────────────────────────╮
+│ Tool: custom_tool                                        │
+│                                                          │
+│  ❯ Allow this request                                    │
+│    Always allow                                          │
+│    Cancel                                                │
+│                                                          │
+│ ↑/↓ navigate · Enter select · Esc cancel                │
+╰──────────────────────────────────────────────────────────╯",
+            "\
+╭─ Allow tool: bash ───────────────────────────────────────╮
+│                                                          │
+│ Command: for f in $(find . -type f | head -400); do      │
+│   echo $f; grep -R audit --include=*.rs $f; done         │
+│   echo done-with-scan                                    │
+│                                                          │
+│  ❯ Approve                                               │
+│    Deny                                                  │
+│                                                          │
+│ up/down navigate  enter select  esc cancel               │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯",
+            "\
+╭─ Allow tool: custom_tool ────────────────────────────────╮
+│                                                          │
+│  ❯ Approve                                               │
+│    Deny                                                  │
+│                                                          │
+│ up/down navigate  enter select  esc cancel               │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯",
+        ];
+        for (i, pane) in cases.iter().enumerate() {
+            assert_eq!(detect_omp_status(pane), Status::Waiting, "case {i}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_waiting_on_standard_confirmation() {
+        let unicode = "\
+╭─ Confirm operation ─────────────────────────────────────╮
+│                                                         │
+│  ❯ Yes                                                  │
+│    No                                                   │
+│                                                         │
+│ ↑/↓ navigate  ⏎ select  ⎋ cancel                        │
+│                                                         │
+╰─────────────────────────────────────────────────────────╯";
+        let ascii = "\
++-- Continue? ---------------------------------------------+
+| > Yes                                                   |
+|   No                                                    |
+| up/down navigate  enter select  esc cancel             |
++---------------------------------------------------------+";
+        let composer = "╭── π > GPT-6-Sol ─╮\n╰─ ─╯";
+        let cases = [
+            ("live unicode", unicode.to_string(), Status::Waiting),
+            (
+                "live selector above blocked status band",
+                format!("{unicode}\n  ⎋ Waiting\n╭── ⠋ 16s > model status ─╮\n╰─"),
+                Status::Waiting,
+            ),
+            (
+                "new turn after selector",
+                format!("{unicode}\n  ⎋ Working…\n╭── ⠋ 16s > model status ─╮\n╰─"),
+                Status::Running,
+            ),
+            ("live ascii", ascii.to_string(), Status::Waiting),
+            (
+                "answered selector",
+                format!("{unicode}\n{composer}"),
+                Status::Idle,
+            ),
+            (
+                "running after selection",
+                format!("{unicode}\n⠸ Working… ⟦esc⟧\n{composer}"),
+                Status::Running,
+            ),
+            (
+                "unrelated yes/no prose",
+                format!("Yes or No?\n{composer}"),
+                Status::Idle,
+            ),
+        ];
+        for (name, pane, expected) in cases {
+            assert_eq!(detect_omp_status(&pane), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_running_loaders() {
+        let box_unicode = "╭── π ─╮\n╰─ ─╯";
+        let box_ascii = "+-- pi ---+\n+- -------+";
+        let answered_panel = "\
+╭─ Allow tool: bash ───────────────────────────────────────╮
+│                                                          │
+│ Command: echo approval-probe                             │
+│                                                          │
+│  ❯ Approve                                               │
+│    Deny                                                  │
+│                                                          │
+│ up/down navigate  enter select  esc cancel               │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯";
+        let cases = [
+("unicode default", format!("⠋ Working… ⟦esc⟧\n{box_unicode}")),
+("interrupt hint without spinner", format!("Processing… ⟦esc⟧\n{box_unicode}")),
+            (
+                "unicode intent",
+                format!("⠴ Set permissions on audit bait path ⟦esc⟧\n{box_unicode}"),
+            ),
+            (
+                "nerd intent",
+                format!("⠹ Reading audit fixtures ⟨esc⟩\n{box_unicode}"),
+            ),
+            (
+                "custom symbolic frame",
+                format!("◐ Working… ⟦esc⟧\n{box_unicode}"),
+            ),
+            (
+                "ascii intent",
+                format!("/ Running requested echo probe [esc]\n{box_ascii}"),
+            ),
+            (
+                "manual compaction",
+                format!("⠼ Compacting context... (esc to cancel)\n{box_unicode}"),
+            ),
+            (
+                "wrapped ascii ellipsis maintenance",
+                format!("⠼ Compacting context...\n (esc to cancel)\n{box_unicode}"),
+            ),
+            (
+                "auto compaction",
+                format!("⠼ Auto-compacting context... (esc to cancel)\n{box_unicode}"),
+            ),
+            (
+                "context maintenance",
+                format!("⠋ Context overflow detected, Auto context-full maintenance… (esc to cancel)\n{box_unicode}"),
+            ),
+            (
+                "auto handoff",
+                format!("⠋ Response incomplete, Auto-handoff… (esc to cancel)\n{box_unicode}"),
+            ),
+            (
+                "wrapped unicode intent",
+                format!("⠹ Locating audit config files in parent tree\n ⟦esc⟧\n{box_unicode}"),
+            ),
+            (
+                "wrapped custom symbolic frame",
+                format!("◐ Locating audit config files in parent tree\n ⟦esc⟧\n{box_unicode}"),
+            ),
+            (
+                "wrapped ascii intent",
+                format!("/ Locating audit config files in parent tree\n [esc]\n{box_ascii}"),
+            ),
+            (
+                "fresh loader below answered approval",
+                format!("{answered_panel}\n⠋ Working… ⟦esc⟧\n{box_unicode}"),
+            ),
+        ];
+        for (name, pane) in &cases {
+            assert_eq!(detect_omp_status(pane), Status::Running, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_multiline_task_composer() {
+        let band = "╭── ⠏ 1h > ◒ GPT-5.6-Sol > branch ⚙ 1 < Corriger tous les fin… ──╮";
+        for (name, interrupt, header, body) in [
+            (
+                "localized task",
+                "  ⎋ Poursuivre suite contrainte",
+                band.to_string(),
+                "│ draft first line │\n".to_string(),
+            ),
+            (
+                "without task segment",
+                "  ⎋ Poursuivre suite contrainte",
+                band.replace(" ⚙ 1 < Corriger tous les fin…", ""),
+                "│ draft first line │\n".to_string(),
+            ),
+            (
+                "canonical interrupt",
+                "  ⎋ Working…",
+                band.to_string(),
+                "│ draft first line │\n".to_string(),
+            ),
+            (
+                "wrapped interrupt",
+                "  ⎋ Searching the parent tree\n continuation",
+                band.to_string(),
+                "│ draft first line │\n".to_string(),
+            ),
+            (
+                "composer at capture boundary",
+                "  ⎋ Poursuivre suite contrainte",
+                band.to_string(),
+                "│ draft │\n".repeat(27),
+            ),
+            (
+                "draft resembles activity",
+                "  ⎋ Poursuivre suite contrainte",
+                band.to_string(),
+                "│ Working… │\n│ 1s > fake timer │\n│ ╭── fake header │\n".to_string(),
+            ),
+        ] {
+            let pane = format!("{interrupt}\n{header}\n{body}╰─ draft last line ─╯");
+            assert_eq!(detect_omp_status(&pane), Status::Running, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_multiline_composer_rejects_stale_activity() {
+        let active = "  ⎋ Poursuivre suite contrainte\n╭── ⠏ 1h > model status ──╮\n│ draft │\n╰─ continued draft ─╯";
+        let approval = "│ ❯ Approve │\n│ Deny │\n│ up/down navigate  enter select  esc cancel │";
+        let idle = "╭── π > model status ──╮\n│ draft │\n╰─ continued draft ─╯";
+        for (name, pane, expected) in [
+            (
+                "no interrupt",
+                active.replace("  ⎋ Poursuivre suite contrainte\n", ""),
+                Status::Idle,
+            ),
+            ("elapsed clock", active.replace("⠏", "⏱"), Status::Idle),
+            (
+                "duration prose",
+                active.replace("⠏ 1h > model status", "x 1h saved per run"),
+                Status::Idle,
+            ),
+            (
+                "new idle composer",
+                format!("{active}\n{idle}"),
+                Status::Idle,
+            ),
+            (
+                "fake timer inside idle draft",
+                idle.replace("│ draft │", "│ 1s > fake timer │"),
+                Status::Idle,
+            ),
+            (
+                "frame without its bottom border",
+                active.replace("╰─ continued draft ─╯", "│ continued draft │"),
+                Status::Running,
+            ),
+            (
+                "output painted over the composer body",
+                active.replace("│ draft │", "Completed response."),
+                Status::Running,
+            ),
+            (
+                "lower terminal error",
+                format!("{active}\nError: Retry budget exhausted after 10 retries"),
+                Status::Error,
+            ),
+            (
+                "lower approval",
+                format!("{active}\n{approval}"),
+                Status::Waiting,
+            ),
+            (
+                "lower active composer",
+                format!("{approval}\n{active}"),
+                Status::Running,
+            ),
+        ] {
+            assert_eq!(detect_omp_status(&pane), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_band_hint_above_the_narrow_windows() {
+        let filler = " context 40%\n tokens 1000\n cost 0.42\n branch main";
+        for (name, pane) in [
+            (
+                "Unicode band, hint above the compact window",
+                format!("  \u{238B} Working\u{2026}\n{filler}\n\u{256D}\u{2500}\u{2500} \u{2839} 4m > model status \u{2500}\u{2500}\u{256E}\n\u{2570}\u{2500} draft \u{2500}\u{256F}"),
+            ),
+            (
+                "ascii band, hint above the compact window",
+                format!("  \u{238B} Working\u{2026}\n{filler}\n+== \u{2839} 4m == model status\n+-- draft --"),
+            ),
+            (
+                "Unicode composer, hint above the composer window",
+                "  \u{238B} Working\u{2026}\n context 40%\n tokens 1000\n\u{256D}\u{2500}\u{2500} \u{2839} 4m > model status \u{2500}\u{2500}\u{256E}\n\u{2502} draft \u{2502}\n\u{2570}\u{2500} continued draft \u{2500}\u{256F}".to_string(),
+            ),
+        ] {
+            assert_eq!(detect_omp_status(&pane), Status::Running, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_running_on_active_brand() {
+        let cases = [
+            (
+                "captured default band",
+                "  ⎋ Working…\n ⠸ 1s  > ⬢ RCA Slow Turn > 🌳 …-rca ▶─13%─┃128K─\n╰─",
+            ),
+            (
+                "captured bordered default band",
+                "  ⎋ Waiting\n╭── ⠋ 16s  > ⬢ GPT-5.6-Terra · ◒ high > 📁 …4260 ▶─4%─┃272K───╮\n╰─                                                                      ─╯",
+            ),
+            (
+                "bordered ascii band",
+                "  esc Working...\n+-- - 1s > [M] RCA Slow Turn >-13%--:|128K--+\n+-------------------------------------------+",
+            ),
+            (
+                "narrow unicode band",
+                "  ⎋ Working…\n ⠧ 37s > ⬢ RCA Slow Turn ▶─13%─┃128K─\n╰─",
+            ),
+            (
+                "nerd symbols",
+                "  󱊷 Working…\n ⠹ 59s  host  model\n╰─",
+            ),
+            (
+                "ascii symbols",
+                "  esc Working...\n - 1m > model default\n+-",
+            ),
+            (
+                "configured single-cell symbols",
+                "  CANCEL Working…\n X 2h / model status\n╰─",
+            ),
+            (
+                "configured interrupt and separator",
+                "  CANCEL Frobnicate quux\n ⠋ 2s ▶ RCA Slow Turn ▶ branch\n╰─",
+            ),
+            (
+                "separator none",
+                "  ⎋ Working…\n ⠋ 3s ⬢ Model status\n╰─",
+            ),
+            (
+                "pipe separator",
+                "  esc Working...\n / 4s | Model status\n+-",
+            ),
+            (
+                "wrapped working message",
+                "  ⎋ Locating files in the parent tree\n continuation\n ⠋ 0s > model status\n╰─",
+            ),
+            (
+                "timer-only narrow band",
+                "  ⎋ Waiting\n╭── ⠋ 16s ─╮\n╰─",
+            ),
+            (
+                "status preset without pi segment",
+                "  ⎋ Working…",
+            ),
+            (
+                "timer-only nerd band",
+                "  󱊷 Working…\n ⠋ 0s ",
+            ),
+        ];
+        for (name, pane) in cases {
+            assert_eq!(detect_omp_status(pane), Status::Running, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_running_on_active_statusline() {
+        for pane in [
+            // claude shape with task band and separate statusline
+            "  ⎋ Capturing live sessions\n\
+                 ───── ⚙ 1 · Review PR · ⏱ 28.6s ─\n\
+                 ❯\n\
+                 ───────────────────────────────────\n\
+                  ⠏ 28s · 🖥 host · 🏃 Prewalk",
+            // compaction on claude shape
+            " ⠧ Auto server compaction… (esc to cancel)\n\
+                 ─ 👥 5 agents · Fix unresolved · ⏱ 9h12m ─\n\
+                 ❯\n\
+                 ───────────────────────────────────\n\
+                  ⠼ 16m · 🖥 host",
+            // compaction on compact Unicode band
+            " ⠧ Auto server compaction… (esc to cancel)\n\
+                 ╭── ⠼ 16m > model status ──╮\n\
+                 ╰─ draft ─╯",
+            // compaction on multiline Unicode composer
+            " ⠧ Auto server compaction… (esc to cancel)\n\
+                 ╭── ⠼ 16m > model status ──╮\n\
+                 │ draft │\n\
+                 ╰─ continued draft ─╯",
+            // rule shape
+            "  ⎋ Running tests\n\
+                 ── ⚙ 1 · Test · ⏱ 4s ──\n\
+                 ❯\n\
+                  ⠦ 5s · 🖥 host",
+            // pi shape
+            "  ⎋ Running tools\n\
+                 ───────────────────────────────────\n\
+                 Ask anything, edit files, run tools\n\
+                 ───────────────────────────────────\n\
+                  ⠧ 12s · 🖥 host · gallery",
+            // borderless shape
+            "  ⎋ Working…\n\
+                 ❯ Ask anything\n\
+                  ⠙ 1m · 🖥 host",
+            // field shape
+            "  ⎋ Working…\n\
+                 ▐ Ask anything ▌\n\
+                  ⠸ 3s · 🖥 host",
+            // rail shape
+            "  ⎋ Working…\n\
+                 ▎ Ask anything\n\
+                  ⠴ 45s · 🖥 host",
+            // band shape
+            "  ⎋ Working…\n\
+                  ⠦ 6s > ⬢ Sonnet > 🗺 Plan\n\
+                 ╰─ Ask anything ─╯",
+            // active statusline with quoted selector hint is still running
+            "  ⎋ Running tests\n\
+                 │ up/down navigate  enter select  esc cancel │\n\
+                 ❯\n\
+                 ───────────────────────────────────\n\
+                  ⠏ 28s · 🖥 host",
+        ] {
+            assert_eq!(detect_omp_status(pane), Status::Running, "{pane}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_active_brand_uses_lowest_marker() {
+        let band = "⎋ Working…\n⠸ 1s > model status";
+        let approval = "│ ❯ Approve │\n│ Deny │\n│ up/down navigate  enter select  esc cancel │";
+        let statusline = "⎋ Working…\n⠏ 1s · 🖥 host";
+        let error = "Error: Retry budget exhausted after 10 retries";
+        let dismissed = "Dismissed when you send your next message.";
+        let cases = [
+            (
+                "lower approval wins",
+                format!("{band}\n{approval}"),
+                Status::Waiting,
+            ),
+            (
+                "lower terminal error wins",
+                format!("{band}\n{error}"),
+                Status::Error,
+            ),
+            (
+                "newer active band wins over older terminal error",
+                format!("{error}\n{band}\n╰─"),
+                Status::Running,
+            ),
+            (
+                "newer statusline wins over older terminal error",
+                format!("{error}\n{statusline}\n❯\n╰─"),
+                Status::Running,
+            ),
+            (
+                "newer terminal error wins over older statusline",
+                format!("{statusline}\n╰─\n{error}"),
+                Status::Error,
+            ),
+            (
+                "newer active band wins over older dismissal",
+                format!("{dismissed}\n{band}\n╰─"),
+                Status::Running,
+            ),
+            (
+                "newer dismissal wins over older active band",
+                format!("{band}\n{dismissed}"),
+                Status::Error,
+            ),
+            (
+                "lower active band wins",
+                format!("{approval}\n{band}\n╰─"),
+                Status::Running,
+            ),
+            (
+                "newer non-Working activity below an older selector",
+                format!("{approval}\n⎋ Running tests\n❯\n───────────────────────────────────\n ⠏ 28s · 🖥 host"),
+                Status::Running,
+            ),
+            (
+                "lower approval wins over active statusline",
+                format!("⎋ Running tests\n{approval}\n❯\n───────────────────────────────────\n ⠏ 28s · 🖥 host"),
+                Status::Waiting,
+            ),
+        ];
+        for (name, pane, expected) in cases {
+            assert_eq!(detect_omp_status(&pane), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn test_detect_omp_status_waiting_on_plan_review_overlay() {
+        let cases = [
+            (
+                "actions focus (ascii)",
+                "\
+| Plan mode - next step                                                        |
+| > Approve and execute                                                        |
+|   Approve and compact context                                                |
+|   Approve and keep context (~28k / 1m)                                       |
+|   Refine plan                                                                |
+|   Save and quit                                                              |
++------------------------------------------------------------------------------+
+| ↑↓ select · ⏎ confirm · c copy · tab regions · Ctrl+G editor · esc cancel    |
++------------------------------------------------------------------------------+",
+            ),
+            (
+                "toc focus (unicode)",
+                "\
+│ Plan mode - next step                                                        │
+│   Approve and execute                                                        │
+│   Approve and compact context                                                │
+│   Approve and keep context (~28k / 1m)                                       │
+│ ❯ Refine plan                                                                │
+│   Save and quit                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ section · ⏎ open · a annotate · d delete · u undo · tab regions · esc cancel │
+╰──────────────────────────────────────────────────────────────────────────────╯",
+            ),
+            (
+                "body focus (nerd)",
+                "\
+│ Plan mode - next step                                                        │
+│   Approve and execute                                                        │
+│   Approve and compact context                                                │
+│   Approve and keep context (~28k / 1m)                                       │
+│   Refine plan                                                                │
+│ \u{f054} Save and quit                                                      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll · ⇧ faster · pgup/pgdn · g/G ends · tab regions · esc cancel      │
+╰──────────────────────────────────────────────────────────────────────────────╯",
+            ),
+        ];
+        for (name, pane) in cases {
+            assert_eq!(detect_omp_status(pane), Status::Waiting, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn omp_activity_survives_rendering_tunables_and_plugin_footers() {
+        let cases = [
+            ("band", " ⠋ 1s > model\n╰─"),
+            ("box", "\n╭── ⠋ 1s > model ──╮\n╰────────────────────╯"),
+            (
+                "ascii box",
+                "\n+-- / 1s > model --+\n+- Shift+Tab to change thinking effort -+",
+            ),
+            (
+                "claude",
+                "\n────────────────────\n❯\n────────────────────\n ⠋ 1s > model",
+            ),
+            (
+                "pi",
+                "\n────────────────────\nAsk anything\n────────────────────\n ⠋ 1s > model",
+            ),
+            ("rule", "\n────────────────────\n❯\n ⠋ 1s > model"),
+            ("borderless", "\n❯ Ask anything\n ⠋ 1s > model"),
+            ("field", "\n▐ Ask anything ▌\n ⠋ 1s > model"),
+            ("rail", "\n▎ Ask anything\n ⠋ 1s > model"),
+            ("empty segments", "\n╰─"),
+            ("right-hand pi", " host > model > ⠋ 1s\n╰─"),
+        ];
+        for (name, composer) in cases {
+            let pane = format!(
+                "Previous output\n\n  ⎋ Une activité quelconque\n{composer}\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C"
+            );
+            assert_eq!(detect_omp_status(&pane), Status::Running, "{name}: {pane}");
+        }
+    }
+
+    fn observed_omp(pane: &str, title: &str, owned: bool) -> Status {
+        super::super::detect::detect("omp", pane, &Observation::new(title, None, owned))
+            .and_then(|d| d.status)
+            .unwrap()
+    }
+
+    #[test]
+    fn omp_interrupt_keys_require_a_loader_margin_or_timer() {
+        for key in [
+            "Ctrl+󰘶 Q",
+            "󰘴 󰘵 Q",
+            "Option+Cmd+PgDn",
+            "Ctrl++",
+            "+",
+            "PgUp",
+            "Ins",
+            "⌫",
+            "q",
+            "I",
+        ] {
+            for (margin, slot, message, expected) in [
+                ("  ", "", "Any activity label", Status::Running),
+                (
+                    " ",
+                    "\n ⠋ 1s > model",
+                    "Any activity label",
+                    Status::Running,
+                ),
+                (" ", "", "Any activity label", Status::Idle),
+                ("   ", "", "Any activity label", Status::Idle),
+                ("  \t", "", "Any activity label", Status::Idle),
+                ("  ", "", "to retry", Status::Idle),
+            ] {
+                let pane = format!(
+                    "Output\n\n{margin}{key} {message}\n{slot}\n╰─\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                assert_eq!(observed_omp(&pane, "", true), expected, "{pane}");
+            }
+        }
+        assert_eq!(
+            observed_omp("Output\n\n  q Any activity label\n\n╰─\nCAVEMAN", "", false),
+            Status::Idle
+        );
+    }
+
+    #[test]
+    fn omp_error_diagnostics_keep_source_rows_and_respect_banner_boundaries() {
+        for (body, expected) in [
+            ("--------------------\n ✘ Provider denied request", Some("Provider denied request")),
+            ("continued provider failure", Some("continued provider failure")),
+            (
+                "--------------------\n [!!] Provider denied request\n  first detail\n\n  second detail\n  final detail",
+                Some("Provider denied request\n  first detail\n\n  second detail\n  final detail"),
+            ),
+            ("--------------------", None),
+            ("--------------------\n ✘", None),
+            (
+                "╭── pi > model ──╮\n│ unrelated draft │\n╰────────────────╯\n provider fragment",
+                None,
+            ),
+            ("unrelated transcript\n\nprovider fragment", None),
+            (
+                "old failure\n Dismissed when you send your next message.\n--------------------",
+                None,
+            ),
+        ] {
+            let pane = format!(
+                "{body}\n Dismissed when you\n send your next\n message.\n--------------------\n\n\
+                 pi > model\n╰─\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            let detection =
+                super::super::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap();
+            assert_eq!(detection.status, Some(Status::Error), "{body}");
+            assert_eq!(detection.diagnostic, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn omp_retained_banner_diagnostic_does_not_follow_another_winner() {
+        let banner = "--------------------\n Provider request denied\n\
+                      Dismissed when you send your next message.\n--------------------";
+        for (current, expected) in [
+            (" pi > model\n╰─", Status::Error),
+            (
+                " ⠋ Auto server compaction…\n pi > model\n╰─",
+                Status::Running,
+            ),
+            (OMP_LIVE_APPROVAL_PANEL, Status::Waiting),
+            (
+                " pi > model\n╰─\nError: Retry budget exhausted after 10 retries",
+                Status::Error,
+            ),
+        ] {
+            let pane = format!("{banner}\n\n{current}\nPLUGIN");
+            let detection =
+                super::super::detect::detect("omp", &pane, &Observation::new("", None, true))
+                    .unwrap();
+            assert_eq!(detection.status, Some(expected), "{current}");
+            assert_eq!(
+                detection.diagnostic,
+                (current == " pi > model\n╰─").then_some("Provider request denied"),
+                "{current}"
+            );
+        }
+        let pane = format!("{banner}\n\n pi > model\n╰─\n{}", "PLUGIN\n".repeat(12));
+        let unowned =
+            super::super::detect::detect("omp", &pane, &Observation::new("", None, false)).unwrap();
+        assert_eq!(unowned.status, Some(Status::Idle));
+        assert_eq!(unowned.diagnostic, None);
+
+        let legacy = super::super::detect::detect(
+            "omp",
+            "Unknown editor\nDismissed when you send your next message.",
+            &Observation::new("", None, false),
+        )
+        .unwrap();
+        assert_eq!(legacy.status, Some(Status::Error));
+        assert_eq!(legacy.diagnostic, None);
+    }
+
+    #[test]
+    fn omp_native_maintenance_outlives_the_turn_meter_and_retained_error() {
+        let error = "--------------------\n AOE failure\n Dismissed when you send your next message.\n--------------------";
+        for widget in [
+            " ⠋ Retrying (1/2) in 1m… (⎋ to cancel)",
+            " ⠋ Compacting context... (q to cancel)",
+            " 󰔟 Any maintenance label (Ctrl+󰘶 Q to cancel)",
+            " ⠋ Any maintenance label ( to cancel)",
+            " ⠋ Any maintenance label\n (Ctrl+⇧Q to\n cancel)",
+            " ⠋ Retrying (1/2) in 1.5s…",
+            " ⠋ Retrying (1/2) in 2h30m…",
+            " ⠋ Auto server compaction…",
+        ] {
+            for slot in ["", " π > model"] {
+                let pane = format!("{error}\n\n{widget}\n{slot}\n╰─\n{}", "PLUGIN\n".repeat(12));
+                assert_eq!(
+                    observed_omp(&pane, "", true),
+                    Status::Running,
+                    "{widget}: {slot}"
+                );
+                assert_eq!(
+                    observed_omp(&pane, "", false),
+                    Status::Idle,
+                    "{widget}: unowned"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omp_native_error_caption_survives_wrapping_clipping_and_footer_rows() {
+        for composer in [
+            " pi > model\n╰─",
+            "╭── pi > model ──╮\n╰────────────────╯",
+            "+-- pi > model --+\n+----------------+",
+            "────────────────────\n❯\n────────────────────\n pi > model",
+            "────────────────────\nAsk anything\n────────────────────\n pi > model",
+            "────────────────────\n❯\n pi > model",
+            "❯ Ask anything\n pi > model",
+            "▐ Ask anything ▌\n pi > model",
+            "▎ Ask anything\n pi > model",
+        ] {
+            for opener in ["--------------------\n AOE failure", "continued failure"] {
+                let pane = format!(
+                    "{opener}\n Dismissed when you\n send your next\n message.\n--------------------\n\n{composer}\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                assert_eq!(
+                    observed_omp(&pane, "π > Task", true),
+                    Status::Error,
+                    "{composer}"
+                );
+                assert_eq!(
+                    observed_omp(&pane, "π > Task", false),
+                    Status::Idle,
+                    "{composer}: unowned"
+                );
+            }
+        }
+        assert_eq!(
+            observed_omp(
+                "Unknown editor\nDismissed when you send your next message.",
+                "",
+                false
+            ),
+            Status::Error
+        );
+    }
+
+    #[test]
+    fn omp_empty_working_messages_keep_the_widget_boundary() {
+        for working in ["  ⎋", "  󱊷", "  Esc", "  Ctrl+X", "  q"] {
+            let pane = format!("Output\n\n{working}\n\n╰─\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C");
+            assert_eq!(observed_omp(&pane, "", true), Status::Running, "{working}");
+        }
+        for widget in ["Unknown widget", "CUSTOM WIDGET"] {
+            let pane = format!("Output\n\n  Esc Earlier activity\n\n{widget}\n\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{widget}");
+        }
+    }
+
+    #[test]
+    fn omp_passive_widget_keys_do_not_supply_working_controls() {
+        for widget in [
+            "I am done.",
+            "- Everything is done.",
+            "Enter the meeting notes",
+        ] {
+            for margin in ["", " "] {
+                let pane =
+                    format!("Output\n\n  Esc Earlier work\n\n{margin}{widget}\n\n╰─\nCAVEMAN");
+                assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{pane}");
+            }
+        }
+    }
+
+    #[test]
+    fn omp_right_aligned_idle_title_hud_is_not_activity() {
+        for name in ["Daily notes", "I am done.", "Enter the meeting notes"] {
+            for width in [80, 120] {
+                let pane = format!(
+                    "\n{name:>width$}\n ⬢ Local ▶──────7%────────32K─\n╰─\n{}",
+                    "PLUGIN\n".repeat(12)
+                );
+                for title in ["", &format!("π: {name}")] {
+                    assert_eq!(
+                        observed_omp(&pane, title, true),
+                        Status::Idle,
+                        "{pane}: {title}"
+                    );
+                }
+                assert_eq!(
+                    observed_omp(&pane, "π ⠋ Task", true),
+                    Status::Running,
+                    "{pane}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omp_box_drafts_cannot_supply_modal_controls() {
+        for composer in [
+            "╭────────────────────╮\n│ Normal draft       │\n│ Enter submit · Esc cancel │\n╰─ Other draft      ─╯",
+            "╭────────────────────╮\n│ Normal draft       │\n│ Enter submit · Esc cancel │\n╰─                  ─╯",
+            "╭────────────────────╮\n│ Enter submit · Esc cancel │\n│ IME draft\n╰────────────────────╯",
+            "╭────────────────────╮\n│ Enter submit · Esc cancel │\n│ \n╰────────────────────╯",
+        ] {
+            for (title, expected) in [("", Status::Idle), ("π ⠋ Task", Status::Running)] {
+                assert_eq!(
+                    observed_omp(&format!("{composer}\nCAVEMAN"), title, true),
+                    expected,
+                    "{composer}: {title}"
+                );
+            }
+        }
+        let dialog = "╭────────────────────╮\n│ >                  │\n│ ⏎ submit  ⎋ cancel │\n│                    │\n╰────────────────────╯\nCAVEMAN";
+        assert_eq!(observed_omp(dialog, "", true), Status::Waiting);
+    }
+
+    #[test]
+    fn omp_title_supplements_missing_screen_evidence_without_inventing_attention() {
+        for (title, expected) in [
+            ("π ⠋ Task", Status::Running),
+            ("π ● Task", Status::Running),
+            ("π / Task", Status::Running),
+            ("π : Task", Status::Running),
+            ("π ⠋", Status::Running),
+            ("π: Task", Status::Idle),
+            ("π ! Task", Status::Idle),
+            ("π > Task", Status::Idle),
+            ("π ⠋not-a-frame", Status::Idle),
+            ("Other application", Status::Idle),
+        ] {
+            assert_eq!(
+                observed_omp("Custom editor\nPLUGIN", title, true),
+                expected,
+                "{title}"
+            );
+        }
+        assert_eq!(
+            observed_omp("Custom editor", "π ⠋ Task", false),
+            Status::Idle
+        );
+        let pane = format!(
+            "Output\n\n  Esc Busy\n ⠋ 1s > model\n╰─\n{}",
+            "PLUGIN\n".repeat(12)
+        );
+        assert_eq!(observed_omp(&pane, "π ⠋ Task", false), Status::Idle);
+    }
+
+    #[test]
+    fn omp_stock_dialogs_outrank_working_titles_even_when_clipped() {
+        for controls in [
+            "⏎ submit  ⎋ cancel",
+            "󰌑 submit  󱊷 cancel",
+            "Enter submit  Esc cancel",
+            "Ctrl+Q/Ctrl+Enter submit  Esc cancel  Ctrl+G external editor",
+            "Up/Down navigate  Enter select  Esc cancel",
+            "Enter select · n note · Up/Down move · Esc cancel · Alt+H hide",
+            "Esc to paste inline",
+        ] {
+            let pane = format!(
+                "Output\n\n  Esc Busy\n╭─ Question ─────╮\n│ > Proceed     │\n│   Stop        │\n│ {controls} │\n╰───────────────╯\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            assert_eq!(
+                observed_omp(&pane, "π ⠋ Task", true),
+                Status::Waiting,
+                "{controls}"
+            );
+        }
+        let clipped = format!("│ continued input │\n│ Ctrl+Q/Ctrl+Enter submit  Esc cancel │\n│                 │\n╰─────────────────╯\n{}", "PLUGIN\n".repeat(12));
+        assert_eq!(observed_omp(&clipped, "π ⠋ Task", true), Status::Waiting);
+    }
+
+    #[test]
+    fn omp_checkbox_questions_preserve_waiting_without_scroll_hints() {
+        for (ascii, cursor, controls) in [
+            (true, ">", "Space toggle · Enter next · Up/Down move · Tab/Left/Right question · Esc cancel · Alt+H hide"),
+            (false, "❯", "␣ toggle · ⏎ next · ↑/↓ move · ⇥/←/→ question · ⎋ cancel · Alt+H hide"),
+            (false, "\u{f054}", "\u{f1050} toggle · \u{f0311} next · ↑/↓ move · \u{f0312}/←/→ question · \u{f12b7} cancel"),
+        ] {
+            let (top, side, bottom) = if ascii {
+                ("+- Ask ------------------+", "|", "+------------------------+")
+            } else {
+                ("╭─ Ask ──────────────────╮", "│", "╰────────────────────────╯")
+            };
+            let pane = format!(
+                "{top}\n{side} first · second · Submit {side}\n{side} {cursor} [ ] Alpha {side}\n{side}   [ ] Beta {side}\n{side} {controls} {side}\n{bottom}\n{}",
+                "PLUGIN\n".repeat(12)
+            );
+            for title in ["", "π ⠋ Task"] {
+                assert_eq!(observed_omp(&pane, title, true), Status::Waiting, "{pane}: {title}");
+            }
+        }
+
+        for pane in [
+            "╭─ Ask ──────────────────╮\n│ [ ] Alpha │\n│ Space toggle · Enter next · Esc cancel │\n╰────────────────────────╯",
+            "╭────────────────────────╮\n│ > [ ] Alpha │\n│ Space toggle · Enter next · Esc cancel │\n╰─ Draft text ────────────╯",
+        ] {
+            for (title, expected) in [("", Status::Idle), ("π ⠋ Task", Status::Running)] {
+                assert_eq!(observed_omp(pane, title, true), expected, "{pane}: {title}");
+            }
+        }
+    }
+
+    #[test]
+    fn omp_paged_questions_wait_without_a_visible_selection() {
+        for (top, side, separator, bottom, controls) in [
+            (
+                "+- Ask --------+",
+                "|",
+                "+--------------+",
+                "+--------------+",
+                "Enter select · n note · Up/Down · Esc cancel · PgUp/PgDn ↕",
+            ),
+            (
+                "+- Ask --------+",
+                "|",
+                "+--------------+",
+                "+--------------+",
+                "Space toggle · Enter next · Tab/Left/Right question · Esc cancel",
+            ),
+            (
+                "╭─ Ask ────────╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "⏎ select · n note · ↑/↓ · ⎋ cancel",
+            ),
+            (
+                "╭─ Ask (9s) ───╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "\u{f1050} toggle · \u{f0311} next · \u{f0312}/←/→ question · \u{f12b7} cancel",
+            ),
+            (
+                "╭─ Ask ────────╮",
+                "│",
+                "├──────────────┤",
+                "╰──────────────╯",
+                "Ctrl+T toggle · Ctrl+J next · k/j question · Ctrl+C cancel",
+            ),
+        ] {
+            for clipped in [false, true] {
+                let header = if clipped {
+                    String::new()
+                } else {
+                    format!("{top}\n")
+                };
+                let pane = format!("{header}{side} preview line 20 {side}\n{side} preview line 21 {side}\n{separator}\n{side} {controls} {side}\n{bottom}\n{}", "PLUGIN\n".repeat(12));
+                for title in ["", "π ⠋ Task"] {
+                    assert_eq!(
+                        observed_omp(&pane, title, true),
+                        Status::Waiting,
+                        "{pane}: {title}"
+                    );
+                }
+            }
+        }
+        for pane in [
+            "╭─ Ask ────────╮\n│ preview │\n├──────────────┤\n│ Enter select │\n╰──────────────╯",
+            "╭──────────────╮\n│ preview │\n│ ├──────────┤ │\n│ Enter select · Esc cancel │\n╰──────────────╯",
+        ] {
+            assert_eq!(observed_omp(pane, "", true), Status::Idle, "{pane}");
+        }
+    }
+
+    #[test]
+    fn omp_session_picker_accepts_bracketed_controls() {
+        for controls in [
+            "Delete/Backspace delete · Enter select · Tab all projects · Esc cancel",
+            "⏎ select · ⇥ current folder · ⎋ cancel",
+            "\u{f0311} select · \u{f0312} all projects · \u{f12b7} cancel",
+            "Ctrl+[ select · Ctrl+C cancel",
+        ] {
+            let pane = format!("╭─ Resume Session ───╮\n│ > Saved task │\n│ just now · 1kB │\n│ [{controls}] │\n╰────────────────────╯\n{}", "PLUGIN\n".repeat(12));
+            for title in ["", "π ⠋ Task"] {
+                assert_eq!(
+                    observed_omp(&pane, title, true),
+                    Status::Waiting,
+                    "{pane}: {title}"
+                );
+            }
+        }
+        for controls in [
+            "[Delete/Backspace delete · Enter select · Esc cancel",
+            "[[Delete/Backspace delete · Enter select · Esc cancel]]",
+        ] {
+            let pane = format!(
+                "╭─ Resume Session ───╮\n│ > Saved task │\n│ {controls} │\n╰────────────────────╯"
+            );
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{pane}");
+        }
+    }
+
+    #[test]
+    fn omp_hidden_ask_stays_pending_until_independent_work_resumes() {
+        for hidden in [
+            "Ask hidden: Continue? · Alt+H/Enter show · Esc cancel",
+            "Ask (60s) hidden: ……",
+            "Ask hidden: Continue? · Finish or clear the current prompt to answer · Alt+J show · Esc cancel",
+        ] {
+            for draft in ["", "\n ⠋ 1s > model\n╰─ Draft"] {
+                let pane = format!("Output\n\n  Esc Busy\n{hidden}{draft}\nPLUGIN");
+                assert_eq!(observed_omp(&pane, "π ⠋ Task", true), Status::Waiting, "{pane}");
+                assert_eq!(observed_omp(&pane, "π: Task", true), Status::Waiting, "{pane}");
+            }
+            let resumed = format!("{hidden}\n\n  Esc New work\n ⠋ 2s > model\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&resumed, "", true), Status::Running);
+            let footer = format!(" pi > model\n╰─\n{hidden}");
+            assert_eq!(observed_omp(&footer, "", true), Status::Idle);
+            let draft = format!(" pi > model\n╰─ {hidden}\nPLUGIN");
+            assert_eq!(observed_omp(&draft, "", true), Status::Idle);
+        }
+    }
+
+    #[test]
+    fn omp_draft_data_and_passive_retry_hints_do_not_report_activity_or_errors() {
+        for draft in [
+            " pi > model\n╰─ Error: Retry budget exhausted after 10 retries\n   Esc Working...\n   F5 to retry",
+            "╭── pi > model ──╮\n│ Error: Retry budget exhausted after 10 retries │\n│ Esc Working... │\n╰─ F5 to retry ─╯",
+            "────────────────────\n❯ Error: Retry budget exhausted after 10 retries\n  Esc Working...\n────────────────────\n pi > model",
+            "────────────────────\n Error: Retry budget exhausted after 10 retries\n Esc Working...\n────────────────────\n pi > model",
+            "❯ Error: Retry budget exhausted after 10 retries\n  Esc Working...\n pi > model",
+            "▐ Error: Retry budget exhausted after 10 retries ▌\n▐ Esc Working... ▌\n pi > model",
+            "▎ Error: Retry budget exhausted after 10 retries\n▎ Esc Working...\n pi > model",
+            "❯ Draft\n  Error: Retry budget exhausted after 10 retries\n  Dismissed when you send your next message.\n  ⠋ 1s Working… [esc]",
+        ] {
+            assert_eq!(observed_omp(&format!("{draft}\nPLUGIN"), "", true), Status::Idle, "{draft}");
+        }
+        for hint in [
+            "F5 to retry",
+            "Ctrl+R to retry",
+            "q to retry",
+            "F5\n to retry",
+        ] {
+            let pane = format!("Output\n\n  {hint}\n╰─\nPLUGIN");
+            assert_eq!(observed_omp(&pane, "", true), Status::Idle, "{hint}");
+        }
+    }
+
+    #[test]
+    fn omp_attachment_cards_do_not_hide_activity_or_turn_preview_data_into_state() {
+        let card = "╭── 📄 #1 ───╮\n│  Esc Worki…│\n│⠋ 1s > not …│\n│Error: Retr…│\n│PASTE 000 x…│\n╰ +143 lines ╯";
+        for (prefix, expected) in [
+            ("Output\n\n  ⎋ Any label\n", Status::Running),
+            ("", Status::Idle),
+        ] {
+            let pane = format!("{prefix}{card}\n╰─ 📄 #1\nPLUGIN_A\nPLUGIN_B\nPLUGIN_C");
+            assert_eq!(observed_omp(&pane, "", true), expected, "{pane}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn omp_configured_rules_keep_original_draft_input_and_authoritative_nonmatches() {
+        const PROFILE: &str = "omp-configured-observation-test";
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("omp".to_owned())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("DEPLOY".to_owned()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        for (draft, expected) in [
+            ("DEPLOY", Status::Waiting),
+            ("different draft", Status::Idle),
+        ] {
+            let pane = format!("Output\n\n  Esc Busy\n ⠋ 1s > model\n╰─ {draft}\nPLUGIN");
+            let detection = DetectionPlan::for_manifest(PROFILE, "omp", "omp")
+                .expect("omp has a manifest")
+                .detect(&pane, &Observation::new("π ⠋ Task", None, true));
+            assert_eq!(detection.status, Some(expected));
+        }
+    }
+
+    #[test]
+    fn hook_only_registry_ignores_unrelated_live_spinner() {
+        for agent in ["kiro", "settl", "kimi"] {
+            let Some(definition) = crate::agents::get_agent(agent) else {
+                continue;
+            };
+            assert_eq!(
+                (definition.detect_status)("✶ Working… (4s · ↓ 88 tokens)"),
+                Status::Idle,
+                "{agent}",
+            );
+        }
+    }
+
+    #[test]
+    fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
+        for (profile, tool, pane, expected) in [
+            ("unknown-tool-without-rules", "unknown_tool", "Processing ⠋", Status::Idle),
+            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m", Status::Running),
+            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;255;255;255m⠋\x1b[0m generating", Status::Running),
+        ] {
+            assert_eq!(detect_status_from_content_in(profile, pane, tool), expected);
+        }
+        let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
+        assert_eq!(detect_claude_status(pane), Status::Running);
     }
 }

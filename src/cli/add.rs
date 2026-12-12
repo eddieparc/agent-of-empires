@@ -1,14 +1,27 @@
 //! `agent-of-empires add` command implementation
 
+use crate::daemon::{
+    CliCreationOptions, CreateSessionBody, CreationTrustRequest, DaemonClient, DaemonClientError,
+    RepoBaseInput, RuntimeHealth, SessionResponse, RUNTIME_PROTOCOL_VERSION,
+};
 use anyhow::{bail, Context, Result};
 use clap::Args;
+use std::future::Future;
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::pin::Pin;
 
-use crate::containers::{self, ContainerRuntimeInterface};
-use crate::session::builder;
-use crate::session::repo_config;
-use crate::session::{civilizations, GroupTree, Instance, SandboxInfo, Storage};
+use crate::session::MAX_INITIAL_PROMPT_BYTES as MAX_PROMPT_BYTES;
+
+fn parse_repo_base(raw: &str) -> Result<(String, String), String> {
+    let (repo, branch) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected <repo>=<branch>, got '{raw}'"))?;
+    if repo.trim().is_empty() || branch.trim().is_empty() {
+        return Err(format!("expected <repo>=<branch>, got '{raw}'"));
+    }
+    Ok((repo.trim().to_string(), branch.trim().to_string()))
+}
 
 #[derive(Args)]
 pub struct AddArgs {
@@ -16,7 +29,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to folder name)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 
@@ -38,9 +52,18 @@ pub struct AddArgs {
     #[arg(long = "tool", conflicts_with = "command")]
     tool: Option<String>,
 
-    /// Parent session (creates sub-session, inherits group)
+    /// Parent session (creates sub-session, inherits group, not worktree or path).
+    /// Without `--worktree` or `--scratch`, opens at `<path>` (default: current
+    /// directory) on its checked-out branch. `--scratch` uses a fresh directory.
     #[arg(short = 'P', long)]
     parent: Option<String>,
+
+    /// Fork an existing session: resume its conversation context in a new,
+    /// independent session that then diverges. Give the source session's id or
+    /// title. Terminal fork; available for agents that support forking
+    /// (claude, codex, opencode, pi, prime-agent, omp).
+    #[arg(long = "fork-from")]
+    fork_from: Option<String>,
 
     /// Launch the session immediately after creating
     #[arg(short = 'l', long)]
@@ -54,12 +77,32 @@ pub struct AddArgs {
     #[arg(short = 'b', long = "new-branch")]
     create_branch: bool,
 
+    /// Use a generated civilization name as the session title and as the
+    /// `{branch}` value of the worktree path template, instead of the branch
+    /// name (use with --worktree). The git branch stays as given. Attaching
+    /// to an existing worktree keeps its directory and only generates the
+    /// title. Cannot be combined with --title, --repo or --project.
+    #[arg(
+        long = "generated-name",
+        requires = "worktree_branch",
+        conflicts_with = "title"
+    )]
+    generated_name: bool,
+
     /// Branch to base the new worktree branch on (use with --new-branch).
     /// Defaults to the repository's default branch. Useful for stacking
     /// work on top of an in-flight PR branch, hot-fixing a release
     /// branch, or branching off a teammate's branch.
     #[arg(long = "base-branch")]
     base_branch: Option<String>,
+
+    /// Base branch for one repo of a multi-repo workspace, as
+    /// `<repo>=<branch>` (repeatable). `<repo>` is the repo's directory name
+    /// or the path you passed to `--repo`. Outranks `--base-branch`, which
+    /// stays the base for every repo this does not name. Example:
+    /// `--base-branch develop --repo-base api=epic/checkout`.
+    #[arg(long = "repo-base", value_parser = parse_repo_base)]
+    repo_bases: Vec<(String, String)>,
 
     /// Additional repositories for multi-repo workspace (use with --worktree)
     #[arg(long = "repo", short = 'r')]
@@ -77,6 +120,22 @@ pub struct AddArgs {
     #[arg(long = "no-submodules")]
     no_submodules: bool,
 
+    /// Create the worktree inside a workspace directory (from
+    /// `worktree.workspace_path_template`) even with no `--repo`/`--project`,
+    /// so more projects can be attached later without moving the session
+    /// (use with --worktree). Overrides `worktree.workspace_by_default`.
+    #[arg(
+        long = "workspace",
+        requires = "worktree_branch",
+        conflicts_with_all = ["no_workspace", "generated_name"]
+    )]
+    workspace: bool,
+
+    /// Create a plain worktree even when `worktree.workspace_by_default` is
+    /// on. Ignored when `--repo`/`--project` make a multi-repo workspace.
+    #[arg(long = "no-workspace")]
+    no_workspace: bool,
+
     /// Run session in a container sandbox
     #[arg(short = 's', long)]
     sandbox: bool,
@@ -84,6 +143,11 @@ pub struct AddArgs {
     /// Custom container image for sandbox (implies --sandbox)
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
+
+    /// Env var for the host `before_start` hook only, never the container
+    /// (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
+    #[arg(long = "hook-env", value_name = "KEY[=VALUE]")]
+    hook_env: Vec<String>,
 
     /// Enable YOLO mode (skip permission prompts)
     #[arg(short = 'y', long)]
@@ -94,6 +158,11 @@ pub struct AddArgs {
     #[arg(long = "trust-hooks")]
     trust_hooks: bool,
 
+    /// Create the session without running its on_create hooks, so a failing
+    /// setup script does not roll the session back. on_launch hooks still run
+    #[arg(long = "skip-on-create")]
+    skip_on_create: bool,
+
     /// Extra arguments to append after the agent binary
     #[arg(long, allow_hyphen_values = true)]
     extra_args: Option<String>,
@@ -103,25 +172,48 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
-    #[cfg(feature = "serve")]
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
 
-    /// Pick a specific ACP agent for the structured view (e.g., aoe-agent,
-    /// claude-code).
-    #[cfg(feature = "serve")]
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
+
+    /// First turn sent to the agent once it is ready. A structured session gets
+    /// it when `aoe serve` starts the worker. A terminal session keeps it until
+    /// the agent starts (`--launch`, or later from the dashboard or TUI) and
+    /// types it into a known agent: one with a ready marker, or one without,
+    /// which gets 5 seconds to start. A shell and a `--cmd-override` command are
+    /// refused here, with nothing created. A terminal session whose agent times
+    /// out or shows a dialog carries `initial_prompt_error`.
+    #[arg(long, conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+
+    /// Read the first turn from a file. Same rules as `--prompt`.
+    #[arg(long = "prompt-file", value_name = "PATH", conflicts_with = "prompt")]
+    prompt_file: Option<PathBuf>,
+
+    /// Pick a specific ACP agent for the structured view (e.g., claude-code,
+    /// codex).
     #[arg(long = "agent")]
     agent: Option<String>,
 
-    /// Override the model used by aoe-agent (e.g., claude-opus-4-7,
+    /// Override the model used by the ACP agent (e.g., claude-opus-4-7,
     /// gpt-5, gemini-2.5-pro). Forwarded to the agent at session start.
-    #[cfg(feature = "serve")]
     #[arg(long = "model")]
     model: Option<String>,
+
+    /// Reasoning effort for the ACP agent (e.g., low, medium, high). Checked
+    /// against the agent's known thought-level choices when cached. Structured
+    /// view only.
+    #[arg(long = "effort")]
+    effort: Option<String>,
 
     /// Create the session in a fresh scratch directory under
     /// `<app_dir>/scratch/<id>/` instead of a project path. The directory is
@@ -133,1256 +225,1279 @@ pub struct AddArgs {
             "worktree_branch",
             "create_branch",
             "base_branch",
+            "repo_bases",
             "extra_repos",
             "projects",
             "no_submodules",
+            "workspace",
         ]
     )]
     scratch: bool,
 }
 
-#[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
-    // Fail fast before any filesystem side effects: --interactive must
-    // have a real terminal to read the name from, otherwise the prompt
-    // would block on EOF or a PTY harness would hang.
-    if args.interactive && !std::io::stdin().is_terminal() {
-        bail!("--interactive requires a terminal; pass --title for non-interactive naming");
-    }
-
-    // Scratch sessions have no project path; the scratch directory is
-    // provisioned below once we know the instance id. Reject an
-    // explicitly-passed path loudly so `aoe add /some/repo --scratch` does
-    // not silently drop the path arg.
-    if args.scratch && args.path.is_some() {
-        bail!(
-            "Cannot specify a project path with --scratch\nTip: drop the path argument, the session runs in a fresh scratch directory"
-        );
-    }
-
-    let mut path = if args.scratch {
-        // Placeholder; the real path is set after `Instance::new` runs and
-        // `scratch::provision_scratch_dir` returns a fresh scratch dir.
-        PathBuf::new()
-    } else {
-        let raw = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-        if raw.as_os_str() == "." {
-            std::env::current_dir()?
-        } else {
-            if !raw.exists() {
-                bail!("Path does not exist: {}", raw.display());
+/// The `--prompt` / `--prompt-file` text, validated before anything is created.
+/// Kept as typed: only blankness is judged on the trimmed text.
+fn resolve_initial_prompt(args: &AddArgs) -> Result<Option<String>> {
+    let text = match (&args.prompt, &args.prompt_file) {
+        (Some(text), _) => text.clone(),
+        (None, Some(path)) => {
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("Failed to read prompt file: {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("Prompt file is not a regular file: {}", path.display());
             }
-            raw.canonicalize()
-                .with_context(|| format!("Failed to resolve path: {}", raw.display()))?
+            if meta.len() > MAX_PROMPT_BYTES as u64 {
+                bail!(prompt_too_large());
+            }
+            std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read prompt file: {}", path.display()))?
         }
+        (None, None) => return Ok(None),
     };
-
-    if !args.scratch && !path.is_dir() {
-        bail!("Path is not a directory: {}", path.display());
+    if text.len() > MAX_PROMPT_BYTES {
+        bail!(prompt_too_large());
     }
-
-    if (!args.extra_repos.is_empty() || !args.projects.is_empty()) && args.worktree_branch.is_none()
-    {
-        bail!("--repo/--project requires --worktree to specify a branch\nTip: aoe add /path --project repoB -w branch-name");
+    if text.trim().is_empty() {
+        bail!("The initial prompt cannot be empty");
     }
-
-    let resolved_project_paths: Vec<PathBuf> = if args.projects.is_empty() {
-        Vec::new()
-    } else {
-        crate::session::projects::resolve_names(profile, &args.projects)?
-            .into_iter()
-            .map(|p| PathBuf::from(p.path))
-            .collect()
-    };
-    let mut all_extra_repos: Vec<PathBuf> = Vec::new();
-    all_extra_repos.extend(args.extra_repos.iter().cloned());
-    all_extra_repos.extend(resolved_project_paths);
-
-    // Scratch sessions have no project repo, so repo-scoped config
-    // overrides have nothing to anchor on. Resolving the repo-aware
-    // variant against the launch directory would silently pick up
-    // `.agent-of-empires/config.toml` from whatever folder the user
-    // happened to run `aoe add --scratch` in, which breaks the
-    // project-less contract. Fall back to the profile-only resolver.
-    let config = if args.scratch {
-        crate::session::profile_config::resolve_config_or_warn(profile)
-    } else {
-        repo_config::resolve_config_with_repo_or_warn(profile, &path)
-    };
-
-    // Preserve the original project path for hook trust checking.
-    // `path` gets reassigned to the worktree/workspace directory below,
-    // but hooks are defined in the original repo's `.agent-of-empires/config.toml`.
-    let original_project_path = path.clone();
-
-    let mut worktree_info_opt = None;
-    let mut workspace_info_opt = None;
-
-    // Phase 1 (unlocked): pre-flight read of the current persisted state to
-    // resolve `--parent`, generate a non-colliding title, and make best-effort
-    // duplicate / parent decisions before any side effects. Final duplicate
-    // enforcement happens under the flock in phase 3.
-    //
-    // The title is resolved here, before worktree creation, so a tied worktree
-    // session (`session.tie_workdir_to_name`) can seed its directory leaf from
-    // the title and start out aligned (#1927). The path-dependent duplicate
-    // check still runs later, once `path` points at the worktree.
-    let storage = Storage::new_unwatched(profile)?;
-    let (instances, _groups) = storage.load_with_groups()?;
-    let final_title = resolve_session_title(&args, &instances)?;
-
-    if let Some(branch_raw) = &args.worktree_branch {
-        use crate::git::GitWorktree;
-        use crate::session::WorktreeInfo;
-        use chrono::Utc;
-
-        let branch = branch_raw.trim();
-        let init_submodules = config.worktree.init_submodules && !args.no_submodules;
-
-        if !all_extra_repos.is_empty() {
-            let session_base = args.base_branch.as_deref();
-            let global_default = config.worktree.default_base_branch.as_deref();
-            let project_bases = builder::project_base_branches(profile);
-            let resolve_extra = |path: &std::path::Path| {
-                let project = project_bases
-                    .get(&crate::session::projects::canonical_key(
-                        &path.to_string_lossy(),
-                    ))
-                    .map(String::as_str);
-                builder::resolve_base_branch(session_base, project, global_default)
-            };
-
-            // The launch repo never consults the per-project layer: explicit
-            // session base, then the global/profile default.
-            let primary = builder::WorkspaceRepoSpec {
-                base_branch: builder::resolve_base_branch(session_base, None, global_default),
-                path: path.clone(),
-            };
-            let extra_repos: Vec<builder::WorkspaceRepoSpec> = all_extra_repos
-                .iter()
-                .map(|p| builder::WorkspaceRepoSpec {
-                    base_branch: resolve_extra(p),
-                    path: p.clone(),
-                })
-                .collect();
-
-            let ws_result = builder::create_workspace(
-                &primary,
-                &extra_repos,
-                branch,
-                args.create_branch,
-                &config.worktree.workspace_path_template,
-                init_submodules,
-            )?;
-
-            for repo in &ws_result.workspace_info.repos {
-                println!(
-                    "  Created worktree: {} -> {}",
-                    repo.name, repo.worktree_path
-                );
-            }
-
-            path = ws_result.workspace_path;
-            workspace_info_opt = Some(ws_result.workspace_info);
-
-            for w in &ws_result.warnings {
-                eprintln!("⚠ {}", w);
-            }
-
-            println!("✓ Workspace created successfully");
-        } else {
-            // Single worktree mode (existing logic)
-            if !GitWorktree::is_git_repo(&path) {
-                bail!("Path is not in a git repository\nTip: Navigate to a git repository first");
-            }
-
-            let main_repo_path = GitWorktree::find_main_repo(&path)?;
-            let git_wt =
-                GitWorktree::new(main_repo_path.clone())?.with_init_submodules(init_submodules);
-
-            // Attach mode: when `-b` is not passed, mirror the TUI's "Attach
-            // to existing branch" behavior. If a worktree already exists
-            // for this branch, point the session at it instead of bailing.
-            // This closes the CLI half of #969 / matches builder.rs.
-            let attach_existing = !args.create_branch;
-            let existing_match = if attach_existing {
-                git_wt.list_worktrees().ok().and_then(|wts| {
-                    wts.into_iter()
-                        .find(|wt| wt.branch.as_deref() == Some(branch))
-                })
-            } else {
-                None
-            };
-
-            if let Some(existing) = existing_match {
-                println!(
-                    "Attaching to existing worktree: {}",
-                    existing.path.display()
-                );
-                path = existing.path;
-                worktree_info_opt = Some(WorktreeInfo {
-                    branch: branch.to_string(),
-                    main_repo_path: main_repo_path.to_string_lossy().to_string(),
-                    managed_by_aoe: false,
-                    created_at: Utc::now(),
-                    base_branch: None,
-                });
-            } else {
-                let session_id = uuid::Uuid::new_v4().to_string();
-                let session_id_short = &session_id[..8];
-
-                // Choose appropriate template based on repo type (bare vs regular)
-                // Use main_repo_path (not path) to correctly detect bare repos when running from a worktree
-                let template = if GitWorktree::is_bare_repo(&main_repo_path) {
-                    &config.worktree.bare_repo_path_template
-                } else {
-                    &config.worktree.path_template
-                };
-                // Tied sessions name the directory after the title, not the
-                // branch, so the two cannot drift. The branch still creates the
-                // worktree below; only the path leaf changes. (#1927)
-                let leaf_seed_owned;
-                let leaf_seed = if config.session.tie_workdir_to_name {
-                    leaf_seed_owned =
-                        crate::session::worktree_edit::worktree_leaf_from_title(&final_title);
-                    leaf_seed_owned.as_str()
-                } else {
-                    branch
-                };
-                let worktree_path = git_wt.compute_path(leaf_seed, template, session_id_short)?;
-
-                if worktree_path.exists() {
-                    bail!(
-                        "Worktree already exists at {}\nTip: Use 'aoe add {}' to add the existing worktree",
-                        worktree_path.display(),
-                        worktree_path.display()
-                    );
-                }
-
-                println!("Creating worktree at: {}", worktree_path.display());
-                // Single-repo sessions only have the launch repo, so fall back
-                // from the explicit session base to the global/profile default.
-                let base = if args.create_branch {
-                    builder::resolve_base_branch(
-                        args.base_branch.as_deref(),
-                        None,
-                        config.worktree.default_base_branch.as_deref(),
-                    )
-                } else {
-                    None
-                };
-                let warnings = git_wt.create_worktree(
-                    branch,
-                    &worktree_path,
-                    args.create_branch,
-                    base.as_deref(),
-                )?;
-
-                path = worktree_path;
-
-                worktree_info_opt = Some(WorktreeInfo {
-                    branch: branch.to_string(),
-                    main_repo_path: main_repo_path.to_string_lossy().to_string(),
-                    managed_by_aoe: true,
-                    created_at: Utc::now(),
-                    base_branch: base,
-                });
-
-                for w in &warnings {
-                    eprintln!("⚠ {}", w);
-                }
-
-                println!("✓ Worktree created successfully");
-            }
-        }
-    }
-
-    // Resolve parent session if specified
-    let mut group_path = args.group.clone();
-    let parent_id = if let Some(parent_ref) = &args.parent {
-        let parent = super::resolve_session(parent_ref, &instances)?;
-        if parent.is_sub_session() {
-            bail!("Cannot create sub-session of a sub-session (single level only)");
-        }
-        group_path = Some(parent.group_path.clone());
-        Some(parent.id.clone())
-    } else {
-        None
-    };
-
-    // The title was resolved before worktree creation (so a tied session could
-    // seed its directory leaf from it); run the path-dependent duplicate check
-    // now that `path` points at the final worktree/workspace directory.
-    if is_duplicate_session(&instances, &final_title, path.to_str().unwrap_or("")) {
-        println!(
-            "Session already exists with same title and path: {}",
-            final_title
-        );
-        cleanup_partial_session(
-            &path,
-            worktree_info_opt.as_ref(),
-            workspace_info_opt.as_ref(),
-            args.create_branch,
-            None,
-        );
-        return Ok(());
-    }
-
-    let mut instance = Instance::new(&final_title, path.to_str().unwrap_or(""));
-    instance.source_profile = profile.to_string();
-
-    // Scratch sessions: provision a fresh scratch directory keyed on the
-    // freshly-generated instance id. The session layer owns the location
-    // (`<app_dir>/scratch/<id>/`) and the deletion guard.
-    if args.scratch {
-        let dir = crate::session::scratch::provision_scratch_dir(&instance.id)?;
-        path = dir;
-        instance.project_path = path.to_string_lossy().to_string();
-        instance.scratch = true;
-    }
-
-    if let Some(group) = &group_path {
-        instance.group_path = group.trim().to_string();
-    }
-
-    if let Some(parent) = parent_id {
-        instance.parent_session_id = Some(parent);
-    }
-
-    if let Some(tool) = &args.tool {
-        let selection = resolve_named_tool(tool, &config)?;
-        if selection.is_custom() && args.cmd_override.is_some() {
-            bail!("--cmd-override cannot be used with configured custom agent --tool selections");
-        }
-        instance.tool = selection.name().to_string();
-    } else if let Some(cmd) = &args.command {
-        let tool_name = detect_tool(cmd)?;
-        // Verify the binary that will actually launch is on PATH before
-        // creating the session. A configured session.agent_command_override
-        // (or custom_agents) entry replaces the built-in binary, so check the
-        // resolved command, not the built-in name, otherwise `--cmd opencode`
-        // falsely bails when only the override binary (e.g.
-        // opencode-plannotator) is installed. See #1910.
-        match override_launch_binary(&tool_name, &config.session) {
-            Some(bin) => {
-                // Use the same detection as tmux (login-shell PATH fallback
-                // included) so an override binary visible only after shell
-                // init isn't rejected here while the non-override path accepts
-                // it. See #1910.
-                if !crate::tmux::is_binary_on_path(&bin) {
-                    bail!(
-                        "'{}' (from session.agent_command_override) is not installed or not on $PATH.\n\
-                         See all supported agents: aoe agents",
-                        bin
-                    );
-                }
-            }
-            None => {
-                if let Some(agent_def) = crate::agents::get_agent(&tool_name) {
-                    if !crate::tmux::is_agent_available(agent_def) {
-                        bail!(
-                            "'{}' is not installed or not on $PATH.\n\
-                             Install with: {}\n\
-                             See all supported agents: aoe agents",
-                            agent_def.binary,
-                            agent_def.install_hint
-                        );
-                    }
-                }
-            }
-        }
-        instance.tool = tool_name;
-        // Only store a custom command when the user passed extra args
-        // (e.g. "claude --resume xyz"). A bare tool name/alias should resolve
-        // through the agent definition so the correct binary is used.
-        if cmd.trim().contains(' ') {
-            instance.command = cmd.clone();
-        }
-    } else {
-        // Use default_tool from resolved config, then first available tool, then "claude".
-        // Check custom_agents first (exact match) before resolve_tool_name (substring match),
-        // so names like "lenovo-claude" resolve as the custom agent, not built-in "claude".
-        let available_tools = crate::tmux::AvailableTools::detect();
-        let tools_list = available_tools.available_list();
-        instance.tool = config
-            .session
-            .default_tool
-            .as_deref()
-            .and_then(|name| {
-                if config.session.custom_agents.contains_key(name) {
-                    Some(name)
-                } else {
-                    crate::agents::resolve_tool_name(name)
-                }
-            })
-            .or_else(|| tools_list.first().map(|s| s.as_str()))
-            .unwrap_or("claude")
-            .to_string();
-    }
-
-    // Set detect_as for status detection (resolved once, avoids config load in poll loop)
-    instance.detect_as = config
-        .session
-        .agent_detect_as
-        .get(&instance.tool)
-        .cloned()
-        .unwrap_or_default();
-
-    // Apply set_default_command for agents that need it (e.g., opencode, codex)
-    if instance.command.is_empty() {
-        instance.command = crate::agents::get_agent(&instance.tool)
-            .filter(|a| a.set_default_command)
-            .map(|a| a.binary.to_string())
-            .unwrap_or_default();
-    }
-
-    if let Some(worktree_info) = worktree_info_opt {
-        instance.worktree_info = Some(worktree_info);
-    }
-
-    if let Some(workspace_info) = workspace_info_opt {
-        instance.workspace_info = Some(workspace_info);
-    }
-
-    instance.yolo_mode = args.yolo || config.session.yolo_mode_default;
-
-    // Apply extra_args and command override: CLI flags take priority, then config defaults
-    if let Some(ref extra) = args.extra_args {
-        instance.extra_args = extra.clone();
-    } else if let Some(extra) = config.session.agent_extra_args.get(&instance.tool) {
-        if !extra.is_empty() {
-            instance.extra_args = extra.clone();
-        }
-    }
-
-    if let Some(ref cmd) = args.cmd_override {
-        instance.command = cmd.clone();
-    } else {
-        let resolved = config.session.resolve_tool_command(&instance.tool);
-        if !resolved.is_empty() {
-            instance.command = resolved;
-        }
-    }
-
-    // View selection. The terminal view (raw tmux/PTY) is the default so the
-    // CLI matches the TUI; the web wizard is the surface that defaults to
-    // structured. `--structured-view` (or `--agent`, which names a specific
-    // ACP agent) opts into the structured rendering; a non-ACP tool always
-    // runs in the terminal view.
-    #[cfg(feature = "serve")]
-    {
-        // `--agent` is an explicit structured-view choice: the user named a
-        // specific ACP agent, so a missing adapter is a hard error rather
-        // than a silent downgrade.
-        let user_picked_agent = args.agent.is_some();
-        let user_wants_structured = args.structured_view || user_picked_agent;
-        instance.agent_name = args.agent.clone();
-        instance.agent_model = args.model.clone();
-
-        let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let agent_name = pick_acp_agent_name(
-            &registry,
-            &config.session,
-            &instance.tool,
-            instance.agent_name.as_deref(),
-        );
-        // Capability is judged against the explicit `--agent` (or, with none,
-        // the tool itself), NOT `pick_acp_agent_name`'s aoe-agent fallback:
-        // otherwise every tool would look ACP-capable via the bundled default
-        // and `--structured-view` could never be rejected for a non-ACP tool
-        // (it would silently substitute aoe-agent). Mirrors the server create
-        // path in `src/server/api/sessions.rs`.
-        let capability_key = instance
-            .agent_name
-            .as_deref()
-            .unwrap_or(instance.tool.as_str());
-        let acp_capable = registry.get(capability_key).is_some()
-            || config.session.agent_acp_cmd.contains_key(capability_key)
-            || config.session.agent_acp_cmd.contains_key(&instance.tool);
-
-        if user_picked_agent && !acp_capable {
-            bail!(
-                "agent `{agent_name}` is not ACP-capable: it has no registry entry and no \
-                 `[session.agent_acp_cmd]` command.\n\
-                 Run `aoe acp doctor` to see configured agents, or omit --agent for a \
-                 terminal-view session."
-            );
-        }
-
-        if args.structured_view && !acp_capable {
-            bail!(
-                "tool `{}` is not ACP-capable, so --structured-view has no effect.\n\
-                 Run `aoe acp doctor` to see configured agents, or drop --structured-view \
-                 for a terminal-view session.",
-                instance.tool
-            );
-        }
-
-        instance.view = if user_wants_structured && acp_capable {
-            crate::session::View::Structured
-        } else {
-            crate::session::View::Terminal
-        };
-
-        // Precondition: the structured view needs the resolved ACP adapter
-        // binary on PATH. A missing adapter would otherwise surface as a
-        // silent 404 on the first prompt. When the user explicitly named
-        // an agent (--agent) we bail; otherwise (the default path) we fall
-        // back to the terminal view with a warning so `aoe add` still
-        // succeeds on a machine without the adapter installed.
-        if instance.is_structured() {
-            let (mut spec, spec_from_registry) = match registry.get(&agent_name) {
-                Some(spec) => (spec.clone(), true),
-                None => match config.session.agent_acp_cmd.get(&agent_name) {
-                    Some(cmd) => (
-                        crate::acp::AgentSpec::from_acp_cmd(&agent_name, cmd)
-                            .map_err(|e| anyhow::anyhow!(e))?,
-                        false,
-                    ),
-                    None => match config.session.agent_acp_cmd.get(&instance.tool) {
-                        Some(cmd) => (
-                            crate::acp::AgentSpec::from_acp_cmd(&instance.tool, cmd)
-                                .map_err(|e| anyhow::anyhow!(e))?,
-                            false,
-                        ),
-                        None => unreachable!("acp_capable implies a resolvable spec"),
-                    },
-                },
-            };
-            // Overlay session.agent_command_override the same way the agent
-            // spawn path does, so the precondition checks the binary that
-            // will actually launch (e.g. opencode-plannotator), not the
-            // bare registry binary. See #1910.
-            if let Some(ovr) = crate::server::acp_reconciler::command_override_for_spawn(
-                &instance.tool,
-                &instance.command,
-            ) {
-                crate::acp::supervisor::apply_agent_command_override(
-                    &agent_name,
-                    spec_from_registry,
-                    &ovr,
-                    &mut spec,
-                )?;
-            }
-            if !crate::cli::acp::command_present(&spec.command) {
-                let hint = crate::acp::install_hints::install_hint_for(&spec.command)
-                    .unwrap_or("install via your package manager and re-run");
-                if user_picked_agent {
-                    bail!(
-                        "ACP adapter `{}` is not installed or not on $PATH.\n\
-                         Install: {}\n\
-                         Or run: aoe acp doctor --fix\n\
-                         Or use the bundled fallback: rerun with `--agent aoe-agent`\n\
-                         Or use the terminal view: drop --agent / --structured-view.",
-                        spec.command,
-                        hint
-                    );
-                }
-                eprintln!(
-                    "warning: ACP adapter `{}` is not installed; this session will use the \
-                     terminal view. Install it ({}) or run `aoe acp doctor --fix`, then \
-                     switch the session to the structured view.",
-                    spec.command, hint
-                );
-                instance.view = crate::session::View::Terminal;
-            }
-        }
-    }
-
-    // Handle sandbox setup
-    let use_sandbox = args.sandbox || args.sandbox_image.is_some();
-
-    let runtime = containers::get_container_runtime();
-    if use_sandbox || config.sandbox.enabled_by_default {
-        if !runtime.is_available() {
-            if use_sandbox {
-                bail!(
-                    "Container runtime is not installed or not accessible.\n\
-                     Install a supported runtime to use sandbox mode.\n\
-                     Tip: Use 'aoe add' without --sandbox to run directly on host"
-                );
-            }
-        } else {
-            // Surface env-resolution warnings before container creation so
-            // typos and missing host vars don't silently produce empty
-            // values inside the sandbox. Same source the TUI path uses.
-            for w in crate::session::validate_env_entries(&config.sandbox.environment) {
-                eprintln!("⚠ {}", w);
-            }
-
-            let container_name = containers::DockerContainer::generate_name(&instance.id);
-            let image = resolve_sandbox_image(
-                args.sandbox_image.as_deref(),
-                &config.sandbox.default_image,
-                runtime.default_sandbox_image(),
-            );
-            instance.sandbox_info = Some(SandboxInfo {
-                enabled: true,
-                container_id: None,
-                image,
-                container_name,
-                extra_env: None,
-                custom_instruction: config.sandbox.custom_instruction.clone(),
-                before_start_env: Vec::new(),
-            });
-        }
-    }
-
-    // Check for repository hooks.
-    // Use the original project path for trust checking (not the worktree/workspace
-    // path, which won't contain `.agent-of-empires/config.toml`).
-    let hook_result: Result<()> = (|| {
-        let resolved_hooks: Option<crate::session::HooksConfig> = if args.scratch {
-            // Scratch sessions never have a `.agent-of-empires/config.toml`
-            // anchored on `original_project_path` (the path is either
-            // empty or the scratch dir itself). Skip the repo hook
-            // trust prompt entirely and fall back to profile-level
-            // hooks so the project-less contract stays intact.
-            repo_config::resolve_global_profile_hooks(profile)
-        } else {
-            // Repo trust now covers two surfaces: lifecycle hooks and project
-            // MCP servers (#1985). Hooks run here at create time; project MCP is
-            // forwarded later by the daemon, but its trust is recorded through
-            // the same single approval so an untrusted repo's `.mcp.json` is
-            // never forwarded. Hooks are resolved independently of MCP so an
-            // unapproved (or absent) MCP file never suppresses trusted hooks.
-            use repo_config::TrustSurface;
-            match repo_config::check_repo_trust(&original_project_path) {
-                Ok(trust) => {
-                    let repo_hooks: Option<crate::session::HooksConfig> = match &trust.hooks {
-                        TrustSurface::Trusted(h) => Some(h.clone()),
-                        TrustSurface::NeedsTrust { config, .. } => Some(config.clone()),
-                        TrustSurface::Absent => None,
-                    };
-                    let hooks_hash_write = match &trust.hooks {
-                        TrustSurface::NeedsTrust { hash, .. } => Some(hash.clone()),
-                        _ => None,
-                    };
-                    let mcp_hash_write = match &trust.mcp {
-                        TrustSurface::NeedsTrust { hash, .. } => Some(hash.clone()),
-                        _ => None,
-                    };
-                    let mcp_servers = match &trust.mcp {
-                        TrustSurface::Trusted(s) | TrustSurface::NeedsTrust { config: s, .. } => {
-                            Some(s.clone())
-                        }
-                        TrustSurface::Absent => None,
-                    };
-
-                    let approved = if !trust.needs_prompt() || args.trust_hooks {
-                        true
-                    } else {
-                        if let Some(ref hooks) = repo_hooks {
-                            println!(
-                                "\nHooks for this session (repo overrides global config per type):"
-                            );
-                            let merged = repo_config::merge_hooks_for_display(profile, hooks);
-                            for group in repo_config::hook_display_groups(&merged, hooks, true) {
-                                println!("  {}:{}", group.name, group.source_label());
-                                for cmd in &group.commands {
-                                    println!("    {}", cmd);
-                                }
-                            }
-                        }
-                        if let Some(ref servers) = mcp_servers {
-                            println!("\nProject MCP servers from .mcp.json (values redacted):");
-                            for server in servers {
-                                println!("  {}", server.redacted_summary());
-                            }
-                        }
-                        print!("\nTrust this repo (hooks and project MCP shown above)? [y/N] ");
-                        use std::io::Write;
-                        std::io::stdout().flush()?;
-                        let mut input = String::new();
-                        std::io::stdin().read_line(&mut input)?;
-                        input.trim().eq_ignore_ascii_case("y")
-                    };
-
-                    if approved {
-                        if hooks_hash_write.is_some() || mcp_hash_write.is_some() {
-                            repo_config::trust_repo(
-                                &original_project_path,
-                                hooks_hash_write.as_deref(),
-                                mcp_hash_write.as_deref(),
-                            )?;
-                            if hooks_hash_write.is_some() {
-                                println!("✓ Repository hooks trusted");
-                            }
-                            if mcp_hash_write.is_some() {
-                                println!("✓ Project MCP servers trusted");
-                            }
-                        }
-                        match repo_hooks {
-                            Some(h) => repo_config::merge_hooks_with_config(profile, h),
-                            None => repo_config::resolve_global_profile_hooks(profile),
-                        }
-                    } else {
-                        println!(
-                            "Skipped (session created without trusting repo hooks or project MCP)"
-                        );
-                        // Already-trusted hooks still run; only newly-prompted
-                        // surfaces are declined.
-                        match &trust.hooks {
-                            TrustSurface::Trusted(h) => {
-                                repo_config::merge_hooks_with_config(profile, h.clone())
-                            }
-                            TrustSurface::NeedsTrust { .. } => None,
-                            TrustSurface::Absent => {
-                                repo_config::resolve_global_profile_hooks(profile)
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "cli.add", "Failed to check repo trust: {}", e);
-                    repo_config::resolve_global_profile_hooks(profile)
-                }
-            }
-        };
-
-        if let Some(hooks) = resolved_hooks {
-            if !hooks.on_create.is_empty() {
-                // Show the final merged hook list (repo hooks override global/profile
-                // per type) so the user can see exactly what runs, especially when
-                // `--trust-hooks` skipped the interactive approval prompt (#596).
-                println!("Running on_create hooks:");
-                for cmd in &hooks.on_create {
-                    println!("  {}", cmd);
-                }
-                let hook_env = repo_config::lifecycle_env_vars(&instance);
-                if instance.sandbox_info.is_some() {
-                    instance.get_container_for_instance()?;
-                    let workdir = instance.container_workdir();
-                    if let Some(ref sandbox) = instance.sandbox_info {
-                        repo_config::execute_hooks_in_container(
-                            &hooks.on_create,
-                            &sandbox.container_name,
-                            &workdir,
-                            &hook_env,
-                        )?;
-                    }
-                } else {
-                    repo_config::execute_hooks(&hooks.on_create, &path, &hook_env)?;
-                }
-                println!("✓ on_create hooks completed");
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = hook_result {
-        cleanup_partial_session(
-            &path,
-            instance.worktree_info.as_ref(),
-            instance.workspace_info.as_ref(),
-            args.create_branch,
-            if instance.scratch {
-                Some(std::path::Path::new(&instance.project_path))
-            } else {
-                None
-            },
-        );
-        return Err(e);
-    }
-
-    let persist_result = storage.update(|all_instances, groups| {
-        if is_duplicate_session(
-            all_instances,
-            &instance.title,
-            instance.project_path.as_str(),
-        ) {
-            return Ok(false);
-        }
-        all_instances.push(instance.clone());
-        if !instance.group_path.is_empty() {
-            let mut group_tree = GroupTree::new_with_groups(all_instances, groups);
-            group_tree.create_group(&instance.group_path);
-            *groups = group_tree.get_all_groups();
-        }
-        Ok(true)
-    });
-    match persist_result {
-        Ok(true) => {}
-        Ok(false) => {
-            println!(
-                "Session already exists with same title and path: {}",
-                instance.title
-            );
-            cleanup_partial_session(
-                &path,
-                instance.worktree_info.as_ref(),
-                instance.workspace_info.as_ref(),
-                args.create_branch,
-                if instance.scratch {
-                    Some(std::path::Path::new(&instance.project_path))
-                } else {
-                    None
-                },
-            );
-            return Ok(());
-        }
-        Err(e) => {
-            cleanup_partial_session(
-                &path,
-                instance.worktree_info.as_ref(),
-                instance.workspace_info.as_ref(),
-                args.create_branch,
-                if instance.scratch {
-                    Some(std::path::Path::new(&instance.project_path))
-                } else {
-                    None
-                },
-            );
-            return Err(e);
-        }
-    }
-
-    println!("✓ Added session: {}", final_title);
-    println!("  Profile: {}", storage.profile());
-    println!("  Path:    {}", path.display());
-    println!("  Group:   {}", instance.group_path);
-    println!("  ID:      {}", instance.id);
-    if let Some(cmd) = &args.command {
-        println!("  Cmd:     {}", cmd);
-    }
-    if let Some(parent) = &args.parent {
-        println!("  Parent:  {}", parent);
-    }
-    if instance.sandbox_info.is_some() {
-        println!("  Sandbox: enabled");
-    }
-    if instance.scratch {
-        println!("  Scratch:  yes");
-    }
-    if instance.yolo_mode {
-        println!("  YOLO:    enabled");
-    }
-    if let Some(ws) = &instance.workspace_info {
-        println!("  Workspace: {} repos", ws.repos.len());
-        for repo in &ws.repos {
-            println!("    - {} ({})", repo.name, repo.worktree_path);
-        }
-    }
-
-    #[cfg(feature = "serve")]
-    let is_acp = instance.is_structured();
-    #[cfg(not(feature = "serve"))]
-    let is_acp = false;
-
-    if is_acp {
-        // Acp sessions aren't backed by tmux: their ACP worker is
-        // owned by `aoe serve`'s supervisor, which the
-        // status_poll_loop reconciler auto-spawns within ~2s of the
-        // session appearing on disk. `--launch` and the
-        // `aoe session start` next-step would both no-op (or now
-        // bail), so route the user to the dashboard instead.
-        println!();
-        println!("Next steps:");
-        println!("  aoe serve                   # Start the dashboard (worker auto-spawns)");
-        println!("  Open the printed URL and select '{}'.", final_title);
-        if args.launch {
-            println!();
-            println!(
-                "(--launch is a no-op for structured view sessions; \
-                 lifecycle is managed by `aoe serve`.)"
-            );
-        }
-    } else if args.launch {
-        // Persist Status::Error + last_error on launch failure rather than
-        // cleanup_partial_session: row is committed; surface as broken.
-        let id = instance.id.clone();
-        match instance.start_with_size(crate::terminal::get_size()) {
-            Ok(()) => {
-                let landed = storage.update(|all_instances, _groups| {
-                    if let Some(stored) = all_instances.iter_mut().find(|i| i.id == id) {
-                        stored.merge_post_start(&instance);
-                        Ok(true)
-                    } else {
-                        tracing::warn!(
-                            target: "session.cli",
-                            session_id = %id,
-                            "session row removed by peer between insert and launch-merge; tmux session is now orphan"
-                        );
-                        Ok(false)
-                    }
-                })?;
-                if !landed {
-                    anyhow::bail!(
-                        "Session {} was removed by another process before launch could land; tmux session is now orphan",
-                        instance.title
-                    );
-                }
-
-                let tmux_session = crate::tmux::Session::new(&instance.id, &instance.title)?;
-                tmux_session.attach()?;
-            }
-            Err(e) => {
-                if let Err(rollback_err) = storage.update(|all_instances, _groups| {
-                    if let Some(stored) = all_instances.iter_mut().find(|i| i.id == id) {
-                        stored.status = crate::session::Status::Error;
-                    }
-                    Ok(())
-                }) {
-                    tracing::error!(
-                        target: "session.store",
-                        "Failed to persist Status::Error rollback for {}: {}; row may show stale Starting status",
-                        id,
-                        rollback_err
-                    );
-                }
-                eprintln!(
-                    "Warning: launch failed: {}. Retry with: aoe session start {}",
-                    e, final_title
-                );
-                return Err(e);
-            }
-        }
-    } else {
-        println!();
-        println!("Next steps:");
-        println!("  aoe session start {}   # Start the session", final_title);
-        println!("  aoe                         # Open TUI and press Enter to attach");
-    }
-
-    Ok(())
+    Ok(Some(text))
 }
 
-/// Prompt for a session title on stderr, mirroring the TUI `n` flow's
-/// "auto-generates if empty" field. Empty input or EOF keeps
-/// `default_title`; a non-empty line is trimmed and used. Only reached in
-/// `--interactive` mode, which already verified stdin is a terminal.
-/// Resolve the session title string (no path-dependent duplicate check).
+/// The refusal for a terminal first turn the daemon could never type: it needs a
+/// known agent's input box, so a shell and a command override are turned away
+/// here instead of failing at launch.
+const PROMPT_UNDELIVERABLE: &str =
+    "--prompt needs an agent whose input box AoE can see, so this terminal session would never \
+     type it: a shell and a command override (flag or config) are refused here rather than after \
+     launch.\n\
+     Pass --structured-view (or --agent) to send the prompt as the session's first turn.";
+
+/// Whether a terminal session for these arguments runs a known agent's own
+/// program. Mirrors `wait_for_terminal_agent`, which refuses a shell and a
+/// wrapper; an agent without a ready marker is typed into after a default wait.
 ///
-/// `--title` wins; otherwise the default is the worktree branch name, or a
-/// random civilization name for non-worktree sessions. `--interactive` prompts
-/// with that default prefilled. Resolved before worktree creation so a tied
-/// session can derive its directory leaf from the title (#1927); the duplicate
-/// check runs later once the worktree path is known.
-fn resolve_session_title(args: &AddArgs, instances: &[Instance]) -> Result<String> {
-    if let Some(title) = &args.title {
-        return Ok(title.trim().to_string());
-    }
-    let default_title = if let Some(ref branch) = args.worktree_branch {
-        branch.trim().to_string()
-    } else {
-        let existing_titles: Vec<&str> = instances.iter().map(|i| i.title.as_str()).collect();
-        civilizations::generate_random_title(&existing_titles)
+/// The plugin registry and config are the local ones: a daemon that serves
+/// another profile, or the only install of a plugin, can still refuse the
+/// delivery it owns.
+fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
+    let Some(tool) = args
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        // No --tool: the row runs a shell.
+        return false;
     };
-    if args.interactive {
-        prompt_session_title(&default_title)
-    } else {
-        Ok(default_title)
-    }
-}
-
-fn prompt_session_title(default_title: &str) -> Result<String> {
-    use std::io::Write;
-
-    eprint!("Session name [{}]: ", default_title);
-    std::io::stderr().flush()?;
-
-    let mut input = String::new();
-    let read = std::io::stdin().read_line(&mut input)?;
-    if read == 0 {
-        return Ok(default_title.to_string());
-    }
-
-    let trimmed = input.trim();
-    Ok(if trimmed.is_empty() {
-        default_title.to_string()
-    } else {
-        trimmed.to_string()
-    })
-}
-
-fn cleanup_partial_session(
-    path: &std::path::Path,
-    worktree_info: Option<&crate::session::WorktreeInfo>,
-    workspace_info: Option<&crate::session::WorkspaceInfo>,
-    created_branch: bool,
-    scratch_dir: Option<&std::path::Path>,
-) {
-    if let Some(wt) = worktree_info {
-        if wt.managed_by_aoe {
-            if let Ok(git_wt) = crate::git::GitWorktree::new(PathBuf::from(&wt.main_repo_path)) {
-                let _ = git_wt.remove_worktree(path, false);
-                if created_branch {
-                    let _ = git_wt.delete_branch(&wt.branch);
-                }
-            }
-        }
-    }
-    if let Some(ws) = workspace_info {
-        for repo in &ws.repos {
-            if repo.managed_by_aoe {
-                if let Ok(git_wt) =
-                    crate::git::GitWorktree::new(PathBuf::from(&repo.main_repo_path))
-                {
-                    let _ =
-                        git_wt.remove_worktree(std::path::Path::new(&repo.worktree_path), false);
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&ws.workspace_dir);
-    }
-    // Remove the scratch directory provisioned earlier in this run.
-    // Guarded by `is_scratch_path` (same check the deletion path uses),
-    // so a tampered or unexpected `project_path` is a no-op.
-    if let Some(scratch) = scratch_dir {
-        if crate::session::scratch::is_scratch_path(scratch) {
-            let _ = std::fs::remove_dir_all(scratch);
-        }
-    }
-}
-
-pub fn is_duplicate_session(instances: &[Instance], title: &str, path: &str) -> bool {
-    let normalized_path = path.trim_end_matches('/');
-    instances.iter().any(|inst| {
-        let existing_path = inst.project_path.trim_end_matches('/');
-        existing_path == normalized_path && inst.title == title
-    })
-}
-
-/// Sync mirror of `Supervisor::pick_agent_for_tool` so add-time
-/// precondition checks can resolve the agent without spinning up the
-/// async supervisor. Precedence: explicit override → tool-keyed
-/// registry entry → custom agent with `agent_acp_cmd` → legacy
-/// (`claude` → `claude`, else `aoe-agent`).
-#[cfg(feature = "serve")]
-fn pick_acp_agent_name(
-    registry: &crate::acp::agent_registry::AgentRegistry,
-    session: &crate::session::config::SessionConfig,
-    tool: &str,
-    explicit_override: Option<&str>,
-) -> String {
-    if let Some(name) = explicit_override {
-        if !name.is_empty() {
-            return name.to_string();
-        }
-    }
-    if registry.get(tool).is_some() {
-        return tool.to_string();
-    }
-    if session.agent_acp_cmd.contains_key(tool) {
-        return tool.to_string();
-    }
-    if tool == "claude" {
-        "claude".into()
-    } else {
-        "aoe-agent".into()
-    }
-}
-
-fn detect_tool(cmd: &str) -> Result<String> {
-    crate::agents::resolve_tool_name(cmd)
-        .map(|name| name.to_string())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Unknown tool in command: {}\n\
-                 Supported tools: {}\n\
-                 Tip: Command must contain one of the supported tool names",
-                cmd,
-                crate::agents::agent_names().join(", ")
-            )
-        })
-}
-
-/// The binary `aoe add` must verify is on PATH for a `--cmd <tool>`
-/// selection when `session.agent_command_override` (or `custom_agents`)
-/// remaps the built-in to a different command. Returns the resolved
-/// command's first word, or `None` when no override applies (the caller
-/// then falls back to the built-in agent's own detection). See #1910.
-///
-/// Parsed with `shell_words` so a quoted path (e.g.
-/// `"/opt/My Wrapper/opencode" --mode plan`) yields the real binary, matching
-/// how `apply_agent_command_override` splits the command at spawn time.
-fn override_launch_binary(
-    tool: &str,
-    session: &crate::session::config::SessionConfig,
-) -> Option<String> {
-    let command = session.resolve_tool_command(tool);
-    shell_words::split(&command).ok()?.into_iter().next()
-}
-
-enum NamedToolSelection {
-    Custom(String),
-    BuiltIn(String),
-}
-
-impl NamedToolSelection {
-    fn name(&self) -> &str {
-        match self {
-            Self::Custom(name) | Self::BuiltIn(name) => name,
-        }
-    }
-
-    fn is_custom(&self) -> bool {
-        matches!(self, Self::Custom(_))
-    }
-}
-
-fn resolve_named_tool(tool: &str, config: &crate::session::Config) -> Result<NamedToolSelection> {
-    let name = tool.trim();
-    if name.is_empty() {
-        bail!("--tool requires a non-empty agent name");
-    }
-
-    if let Some(command) = config.session.custom_agents.get(name) {
-        if command.trim().is_empty() {
-            bail!("custom agent '{name}' has an empty configured command");
-        }
-        if let Some(detect_as) = config
-            .session
-            .agent_detect_as
-            .get(name)
-            .map(|target| target.trim())
-            .filter(|target| !target.is_empty())
-        {
-            if crate::agents::get_agent(detect_as).is_none() {
-                bail!(
-                    "custom agent '{name}' maps agent_detect_as to unknown agent '{detect_as}'. Known agents: {}",
-                    crate::agents::agent_names().join(", ")
-                );
-            }
-        }
-        return Ok(NamedToolSelection::Custom(name.to_string()));
-    }
-
-    if let Some(tool_name) = crate::agents::resolve_tool_name(name) {
-        if let Some(agent_def) = crate::agents::get_agent(tool_name) {
-            if !crate::tmux::is_agent_available(agent_def) {
-                bail!(
-                    "'{}' is not installed or not on $PATH.\n\
-                     Install with: {}\n\
-                     See all supported agents: aoe agents",
-                    agent_def.binary,
-                    agent_def.install_hint
-                );
-            }
-        }
-        return Ok(NamedToolSelection::BuiltIn(tool_name.to_string()));
-    }
-
-    let mut safe_names: Vec<String> = crate::agents::agent_names()
-        .into_iter()
-        .map(str::to_string)
+    let config = crate::session::config::repo_config::resolve_config_with_repo(
+        profile,
+        args.path.as_deref().unwrap_or(std::path::Path::new(".")),
+    )
+    .ok();
+    let custom_names: Vec<&str> = config
+        .iter()
+        .flat_map(|config| config.session.custom_agents.iter())
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str())
         .collect();
-    safe_names.extend(
-        config
-            .session
-            .custom_agents
-            .keys()
-            .filter(|name| !name.is_empty())
-            .cloned(),
-    );
-    safe_names.sort();
-    safe_names.dedup();
+    // An override replaces that program, so the markers describe a different
+    // one; the drain refuses it for the same reason.
+    let launched = args
+        .cmd_override
+        .clone()
+        .filter(|command| !command.trim().is_empty())
+        .or_else(|| {
+            config.as_ref().and_then(|config| {
+                let resolved = config.session.resolve_tool_command(tool);
+                (!resolved.is_empty()).then_some(resolved)
+            })
+        });
+    // A retained native session keeps its binary as a valid override while a
+    // plugin takes the agent over, with the markers of that binary.
+    let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
+    if let (Some(launched), Some(native)) = (&launched, native) {
+        if launched == native.binary {
+            return true;
+        }
+    }
+    // The program the agent is built to run. A plugin agent stands in for the
+    // built-in table, so its declaration is the only place its command can come from.
+    let own: String = match crate::agents::get_agent(tool) {
+        Some(agent) => agent.binary.to_string(),
+        None => match crate::plugin::agent_integration::declared_launch(tool, custom_names) {
+            Some((own, _markers)) => own,
+            None => return false,
+        },
+    };
+    launched.is_none_or(|launched| launched == own)
+}
 
-    bail!(
-        "Unknown tool: {name}\nSupported built-in and configured custom agents: {}",
-        safe_names.join(", ")
+fn prompt_too_large() -> String {
+    format!(
+        "The initial prompt is larger than {} KiB",
+        MAX_PROMPT_BYTES / 1024
     )
 }
 
-/// Resolve the sandbox image for a new session.
-///
-/// Precedence: the explicit `--sandbox-image` flag, then the merged
-/// `[sandbox] default_image` from `config` (which `resolve_config_with_repo_or_warn`
-/// already layers repo over profile/global, see #1651), then the runtime's
-/// hardcoded default. The merged value already carries the global config, so
-/// there is no need to reload it from disk for the empty-fallback case.
-fn resolve_sandbox_image(
-    flag: Option<&str>,
-    merged_default: &str,
-    hardcoded_default: &str,
-) -> String {
-    if let Some(flag) = flag {
-        return flag.trim().to_string();
+#[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
+pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
+    use crate::acp::client::{require_daemon, HttpClient};
+    if args.interactive && !std::io::stdin().is_terminal() {
+        bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
-    let merged = merged_default.trim();
-    if merged.is_empty() {
-        hardcoded_default.to_string()
+    let initial_prompt = resolve_initial_prompt(&args)?;
+    if args
+        .tool
+        .as_deref()
+        .is_some_and(|tool| tool.trim().is_empty())
+    {
+        bail!("--tool requires a non-empty agent name");
+    }
+    if initial_prompt.is_some()
+        && !(args.structured_view || args.agent.is_some())
+        && !terminal_prompt_is_deliverable(profile, &args)
+    {
+        bail!(PROMPT_UNDELIVERABLE);
+    }
+    if args.scratch && args.path.is_some() {
+        bail!("Cannot specify a project path with --scratch");
+    }
+    let sandbox = args.sandbox || args.sandbox_image.is_some();
+    if !args.hook_env.is_empty() && !sandbox {
+        bail!("--hook-env requires --sandbox");
+    }
+    let branch = args
+        .worktree_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    if (!args.extra_repos.is_empty()
+        || !args.projects.is_empty()
+        || !args.repo_bases.is_empty()
+        || args.generated_name)
+        && branch.is_none()
+    {
+        bail!("--repo/--project/--repo-base/--generated-name requires --worktree with a non-empty branch name");
+    }
+    if args.generated_name && (!args.extra_repos.is_empty() || !args.projects.is_empty()) {
+        bail!("--generated-name does not apply to multi-repo workspaces");
+    }
+    if args.workspace && branch.is_none() {
+        bail!("--workspace requires --worktree with a non-empty branch name");
+    }
+    let endpoint = require_daemon().await?;
+    let local = endpoint.unix_path().is_some();
+    let http = HttpClient::new(endpoint)?;
+    let profile = super::send::resolve_profile(&http, profile).await?;
+    let client = http.daemon_client().await?;
+    let info = client.runtime_info().await?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
+        "Daemon runtime unavailable or incompatible; run `aoe serve --restart`"
+    );
+    anyhow::ensure!(
+        !info.read_only && !info.cityhall_mode,
+        "Daemon does not permit CLI creation"
+    );
+    anyhow::ensure!(
+        info.cli_creation,
+        "Daemon does not support CLI creation; run `aoe serve --restart`"
+    );
+    let epoch = info.epoch.clone();
+    let rows = client
+        .list_sessions(Some(crate::session::SessionScope::All))
+        .await?
+        .sessions;
+    let mut path = if args.scratch || args.fork_from.is_some() {
+        String::new()
     } else {
-        merged.to_string()
+        host_path(args.path.as_deref(), local)?
+    };
+    if let Some(source) = args.fork_from.as_deref() {
+        path = select_source(&rows, &profile, source)?.project_path.clone();
     }
+    let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
+    let review = client
+        .review_creation_trust(
+            &CreationTrustRequest {
+                path: path.clone(),
+                profile: Some(profile.clone()),
+                scratch: args.scratch,
+                generated_worktree_branch: (args.generated_name && args.interactive)
+                    .then(|| branch.unwrap_or_default().to_owned()),
+                create_new_branch: args.create_branch,
+            },
+            &epoch,
+        )
+        .await
+        .map_err(|error| with_missing_path(error.into(), &path))?;
+    if args.interactive && title.is_none() {
+        let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+        let default = if args.generated_name {
+            review
+                .suggested_title
+                .clone()
+                .context("Daemon omitted generated worktree title")?
+        } else {
+            branch
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::session::civilizations::generate_random_title(&titles))
+        };
+        title = Some(prompt_title(&default)?);
+    }
+    let trust = if !review.hooks_need_trust && !review.mcp_need_trust || args.trust_hooks {
+        true
+    } else if std::io::stdin().is_terminal() {
+        for group in crate::session::config::repo_config::hook_display_groups(
+            &review.merged_hooks,
+            &review.repo_hooks,
+            true,
+        ) {
+            eprintln!("{}:{}", group.name, group.source_label());
+            for command in group.commands {
+                eprintln!("  {command}");
+            }
+        }
+        for server in &review.mcp_summaries {
+            eprintln!("  {server}");
+        }
+        prompt_trust()?
+    } else {
+        false
+    };
+    let key = uuid::Uuid::new_v4().to_string();
+    let body = CreateSessionBody {
+        title,
+        title_typed: args.title.is_some() || args.interactive,
+        size: crate::terminal::get_size().and_then(|(cols, rows)| {
+            Some(crate::daemon::TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        }),
+        path,
+        tool: args.tool.unwrap_or_default(),
+        group: args.group.as_deref().unwrap_or_default().trim().to_owned(),
+        yolo_mode: args.yolo,
+        worktree_enabled: branch.is_some(),
+        worktree_branch: branch.map(str::to_owned),
+        workspace: false,
+        create_new_branch: args.create_branch,
+        base_branch: args.base_branch,
+        sandbox,
+        sandbox_image: args.sandbox_image,
+        pull_latest_image: false,
+        extra_args: args.extra_args.unwrap_or_default(),
+        extra_env: Vec::new(),
+        hook_env: explicit_hook_env(&args.hook_env),
+        initial_prompt,
+        issue_text: None,
+        extra_repo_paths: args
+            .extra_repos
+            .iter()
+            .map(|path| host_path(Some(path), local))
+            .collect::<Result<_>>()?,
+        repo_bases: args
+            .repo_bases
+            .into_iter()
+            .map(|(repo, base_branch)| {
+                let raw = std::path::Path::new(&repo);
+                let repo = if args.extra_repos.iter().any(|path| path == raw)
+                    || args.path.as_deref() == Some(raw)
+                {
+                    host_path(Some(raw), local)?
+                } else {
+                    repo
+                };
+                Ok(RepoBaseInput { repo, base_branch })
+            })
+            .collect::<Result<_>>()?,
+        command_override: args.cmd_override.unwrap_or_default(),
+        custom_instruction: None,
+        suggestion: None,
+        profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
+        view: if args.structured_view || args.agent.is_some() {
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
+        } else {
+            None
+        },
+        agent_name: args.agent,
+        agent_model: args.model,
+        agent_effort: args.effort,
+        scratch: args.scratch,
+        trust_hooks: Some(trust),
+        trust_review: Some(review.fingerprint),
+        skip_on_create: args.skip_on_create,
+        import_acp_session_id: None,
+        fork_from: None,
+        fork_session_id: None,
+        callback_url: None,
+        idempotency_key: Some(key.clone()),
+        retry_origin: None,
+        // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
+        parent_session_id: None,
+        mcp_access: None,
+        cli: Some(CliCreationOptions {
+            parent: args.parent,
+            projects: args.projects,
+            command: args.command,
+            fork_source: args.fork_from,
+            generated_name: args.generated_name,
+            no_submodules: args.no_submodules,
+            workspace: match (args.workspace, args.no_workspace) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+            worktree_path_id: review.worktree_path_id,
+        }),
+    };
+    let signal = tokio::signal::ctrl_c();
+    tokio::pin!(signal);
+    let row = create_and_observe(&client, &body, &epoch, &key, signal.as_mut())
+        .await
+        .map_err(with_skip_hint)
+        .map_err(|error| {
+            let existing = body.worktree_branch.as_deref();
+            with_create_branch_hint(error, existing.filter(|_| !body.create_new_branch))
+        })?;
+    for warning in &row.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    println!("✓ Added session: {}", row.title);
+    println!("  Profile: {}", row.profile);
+    println!("  Path:    {}", row.project_path);
+    println!("  Group:   {}", row.group_path);
+    println!("  ID:      {}", row.id);
+    if let Some(command) = body
+        .cli
+        .as_ref()
+        .and_then(|options| options.command.as_deref())
+    {
+        println!("  Cmd:     {command}");
+    }
+    if let Some(parent) = &row.parent_session_id {
+        println!("  Parent:  {parent}");
+    }
+    if row.is_sandboxed {
+        println!("  Sandbox: enabled");
+    }
+    if row.scratch {
+        println!("  Scratch:  yes");
+    }
+    if row.yolo_mode {
+        println!("  YOLO:    enabled");
+    }
+    if row.created_without_setup {
+        println!("  Setup:   skipped (on_create hooks did not run)");
+    }
+    if !row.workspace_repos.is_empty() {
+        println!("  Workspace: {} repos", row.workspace_repos.len());
+        for repo in &row.workspace_repos {
+            println!("    - {} ({})", repo.name, repo.worktree_path);
+        }
+    }
+    let launch = if args.launch && row.view == crate::session::View::Terminal {
+        let request = crate::daemon::StartSessionBody {
+            size: crate::terminal::get_size().and_then(|(cols, rows)| {
+                Some(crate::daemon::TerminalSize {
+                    cols: std::num::NonZeroU16::new(cols)?,
+                    rows: std::num::NonZeroU16::new(rows)?,
+                })
+            }),
+        };
+        Some(await_launch(
+            async { Ok(client.ensure_agent(&row.id, &request, &epoch).await?) },
+            signal.as_mut(),
+        ).await.with_context(|| format!(
+            "Session {} was created, but launch was not confirmed; inspect it before retrying", row.id
+        ))?)
+    } else {
+        None
+    };
+    if args.launch && row.view == crate::session::View::Terminal {
+        if local && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            let mut connection =
+                crate::daemon::RuntimeConnection::connect(&require_daemon().await?, Some(&profile))
+                    .await?;
+            anyhow::ensure!(
+                connection.native_interaction_allowed() && connection.info().epoch == epoch,
+                "Daemon changed before attachment; session was created, attach explicitly"
+            );
+            let receipt = launch.context("Daemon launch receipt unavailable")?;
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while connection.snapshot().cursor.revision < receipt.cursor.revision {
+                    connection.next_snapshot().await?;
+                }
+                Ok::<_, crate::daemon::RuntimeConnectionError>(())
+            })
+            .await??;
+            anyhow::ensure!(
+                connection.native_interaction_allowed()
+                    && connection.snapshot().cursor.epoch == receipt.cursor.epoch
+                    && connection
+                        .snapshot()
+                        .contents
+                        .sessions
+                        .iter()
+                        .any(|current| current.id == row.id
+                            && current.lifecycle_generation
+                                == receipt.outcome.lifecycle_generation
+                            && current.agent_pane.tmux_session.as_deref()
+                                == Some(receipt.outcome.tmux_session.as_str())),
+                "Session changed before attachment; attach explicitly"
+            );
+            crate::tmux::Session::from_name(&receipt.outcome.tmux_session).attach()?;
+        } else {
+            println!("(session started without local attachment; use the Daemon host or dashboard to view it)");
+        }
+    } else if row.view == crate::session::View::Structured {
+        println!("Structured session lifecycle is managed by the Daemon.");
+    } else if local {
+        println!(
+            "Start with: aoe -p {} session start {}",
+            shell_words::quote(&profile),
+            shell_words::quote(&row.id)
+        );
+    } else {
+        println!(
+            "On the Daemon host, start with: aoe -p {} session start {}",
+            shell_words::quote(&profile),
+            shell_words::quote(&row.id)
+        );
+        println!("Or use the Daemon dashboard to start the session.");
+    }
+    Ok(())
+}
+
+fn host_path(path: Option<&std::path::Path>, local: bool) -> Result<String> {
+    if !local {
+        let path = path
+            .and_then(std::path::Path::to_str)
+            .context("A remote Daemon requires an explicit absolute host path (or --scratch)")?;
+        anyhow::ensure!(
+            path.starts_with('/'),
+            "Remote project and repository paths must be absolute paths on the Daemon host"
+        );
+        return Ok(path.to_owned());
+    }
+    let path = match path {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("Project path must be UTF-8"))
+}
+
+fn select_source<'a>(
+    rows: &'a [SessionResponse],
+    profile: &str,
+    selector: &str,
+) -> Result<&'a SessionResponse> {
+    let rows: Vec<_> = rows.iter().filter(|row| row.profile == profile).collect();
+    Ok(*super::resolve_session(selector, &rows)?)
+}
+
+fn prompt_title(default: &str) -> Result<String> {
+    use std::io::Write;
+    eprint!("Session name [{default}]: ");
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    Ok(if input.trim().is_empty() {
+        default.to_owned()
+    } else {
+        input.trim().to_owned()
+    })
+}
+
+fn prompt_trust() -> Result<bool> {
+    use std::io::Write;
+    eprint!("Trust this repo (hooks and project MCP shown above)? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+fn explicit_hook_env(entries: &[String]) -> Vec<String> {
+    for warning in crate::session::validate_env_entries(entries) {
+        eprintln!(
+            "warning: {}",
+            warning.replace("empty in the container", "skipped by the host hook")
+        );
+    }
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (key, value) = match entry.split_once('=') {
+                Some((key, value)) => (key, crate::session::environment::resolve_env_value(value)),
+                None => (entry.as_str(), std::env::var(entry).ok()),
+            };
+            value.map(|value| {
+                let escape = if value.starts_with('$') { "$" } else { "" };
+                format!("{key}={escape}{value}")
+            })
+        })
+        .collect()
+}
+
+async fn await_launch<T>(
+    launch: impl Future<Output = Result<T>>,
+    signal: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+) -> Result<T> {
+    // A queued interrupt must prevent submitting the next lifecycle mutation.
+    tokio::select! {
+        biased;
+        result = signal => {
+            result.context("Failed to listen for launch interruption")?;
+            bail!("Launch interrupted");
+        }
+        result = launch => result,
+    }
+}
+
+async fn create_and_observe(
+    client: &DaemonClient,
+    body: &CreateSessionBody,
+    epoch: &str,
+    key: &str,
+    mut signal: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+) -> Result<SessionResponse> {
+    let create = client.create_session(body, epoch, crate::daemon::PromptOrigin::Cli);
+    tokio::pin!(create);
+    let (state, changes) = tokio::sync::watch::channel((false, false));
+    let observation = observe_creation(client, body, epoch, key, changes);
+    tokio::pin!(observation);
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(30 * 60));
+    tokio::pin!(deadline);
+    let mut pending = true;
+    let mut cancel = false;
+    loop {
+        tokio::select! {
+            result = &mut create, if pending => {
+                pending = false;
+                match result {
+                    Ok(receipt) if !cancel => return Ok(receipt.outcome),
+                    Ok(_) => bail!("Creation finished before cancellation; inspect request {key} before taking further action"),
+                    Err(error) if definitive(&error) => return Err(error.into()),
+                    Err(error) => eprintln!("Creation reply unavailable ({error}); reconciling request {key}, never resubmitting"),
+                }
+                state.send_replace((cancel, true));
+                deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
+            result = &mut observation => return result,
+            result = &mut signal, if !cancel => {
+                result.context("Failed to listen for cancellation")?;
+                cancel = true;
+                state.send_replace((true, !pending));
+                eprintln!("Cancelling creation {key}; waiting for the Daemon");
+            }
+            _ = &mut deadline => bail!("Creation outcome unknown for request {key}; check the Daemon session list before creating again"),
+        }
+    }
+}
+
+async fn observe_creation(
+    client: &DaemonClient,
+    body: &CreateSessionBody,
+    epoch: &str,
+    key: &str,
+    changes: tokio::sync::watch::Receiver<(bool, bool)>,
+) -> Result<SessionResponse> {
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cancel_sent = false;
+    let mut previous = String::new();
+    let mut previous_output = Vec::<String>::new();
+    loop {
+        poll.tick().await;
+        if let Ok(progress) = client.creation_progress(key).await {
+            let message = progress.hook.as_deref().unwrap_or(&progress.stage);
+            if message != previous {
+                eprintln!("{message}");
+                previous = message.to_owned();
+            }
+            let overlap = (0..=previous_output.len().min(progress.output.len()))
+                .rev()
+                .find(|&length| {
+                    previous_output[previous_output.len() - length..] == progress.output[..length]
+                })
+                .unwrap_or(0);
+            for line in &progress.output[overlap..] {
+                eprintln!("{line}");
+            }
+            previous_output = progress.output;
+        }
+        let (cancel, reconcile) = *changes.borrow();
+        if !cancel && !reconcile {
+            continue;
+        }
+        let snapshot = client.runtime_snapshot(epoch).await
+            .with_context(|| format!("Creation outcome unknown for request {key}; do not create again without checking the Daemon"))?;
+        anyhow::ensure!(
+            snapshot.contents.health == RuntimeHealth::Healthy,
+            "Creation outcome unknown for request {key}; Daemon state is not healthy"
+        );
+        if let Some(row) = snapshot.contents.sessions.into_iter().find(|row| {
+            row.idempotency_key.as_deref() == Some(key)
+                && Some(row.profile.as_str()) == body.profile.as_deref()
+        }) {
+            if row.status.eq_ignore_ascii_case("creating") {
+                if cancel && !cancel_sent {
+                    client.cancel_creation(&row.id, epoch).await
+                        .context("Creation cancellation was not confirmed; inspect the Daemon before taking further action")?;
+                    cancel_sent = true;
+                }
+            } else if creation_is_final(&row) {
+                if cancel {
+                    bail!(
+                        "Creation settled before cancellation; inspect session {}",
+                        row.id
+                    );
+                }
+                return Ok(row);
+            }
+        }
+    }
+}
+
+fn creation_is_final(row: &SessionResponse) -> bool {
+    row.lifecycle_reservation.is_none()
+        && match row.view {
+            crate::session::View::Terminal => row.status.eq_ignore_ascii_case("stopped"),
+            crate::session::View::Structured => ["running", "waiting", "idle", "stopped"]
+                .iter()
+                .any(|status| row.status.eq_ignore_ascii_case(status)),
+        }
+}
+
+/// Names the way past a failed on_create hook, which rolled the creation back.
+fn with_skip_hint(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<DaemonClientError>() {
+        Some(DaemonClientError::Status {
+            code: Some(crate::daemon::ApiErrorCode::CreateHookFailed),
+            ..
+        }) => anyhow::anyhow!(
+            "{error:#}\nRerun with --skip-on-create to keep the session without running on_create."
+        ),
+        _ => error,
+    }
+}
+
+fn error_code(error: &anyhow::Error) -> Option<crate::daemon::ApiErrorCode> {
+    match error.downcast_ref::<DaemonClientError>() {
+        Some(DaemonClientError::Status { code, .. }) => *code,
+        _ => None,
+    }
+}
+
+/// Names the path the CLI sent, which a refusal without a readable body cannot.
+fn with_missing_path(error: anyhow::Error, path: &str) -> anyhow::Error {
+    match error_code(&error) {
+        Some(crate::daemon::ApiErrorCode::WorkingDirMissing) => {
+            anyhow::anyhow!("Path does not exist where the Daemon runs: {path}")
+        }
+        _ => error,
+    }
+}
+
+/// `-w <branch>` without `-b` checks out an existing branch; name the flag that creates one.
+fn with_create_branch_hint(error: anyhow::Error, existing_branch: Option<&str>) -> anyhow::Error {
+    match (existing_branch, error_code(&error)) {
+        (Some(branch), Some(crate::daemon::ApiErrorCode::BranchNotFound)) => {
+            anyhow::anyhow!("{error:#}\nPass -b to create branch '{branch}'.")
+        }
+        _ => error,
+    }
+}
+
+fn definitive(error: &DaemonClientError) -> bool {
+    matches!(error, DaemonClientError::Status { status, code, .. }
+        if status.is_client_error() && *status != reqwest::StatusCode::REQUEST_TIMEOUT
+            && *code != Some(crate::daemon::ApiErrorCode::CreateOutcomeUnknown))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{override_launch_binary, resolve_sandbox_image};
-    use crate::session::config::SessionConfig;
+    use super::*;
 
-    const HARDCODED: &str = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
+    /// Both hints key off the Daemon's error code, never its message text.
+    #[test]
+    fn typed_refusals_name_the_path_and_the_create_flag() {
+        use crate::daemon::ApiErrorCode;
+        let status = |code: Option<ApiErrorCode>| {
+            anyhow::Error::from(DaemonClientError::Status {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                code,
+                body: String::new(),
+                truncated: false,
+            })
+        };
+        let missing = with_missing_path(status(Some(ApiErrorCode::WorkingDirMissing)), "/nope");
+        assert!(missing.to_string().ends_with(": /nope"), "{missing}");
+        let hinted =
+            with_create_branch_hint(status(Some(ApiErrorCode::BranchNotFound)), Some("feat/x"));
+        assert!(
+            hinted
+                .to_string()
+                .ends_with("Pass -b to create branch 'feat/x'."),
+            "{hinted}"
+        );
+        for (code, branch) in [
+            (Some(ApiErrorCode::BranchNotFound), None),
+            (None, Some("feat/x")),
+        ] {
+            let error = with_create_branch_hint(status(code), branch).to_string();
+            assert!(!error.contains("-b"), "{error}");
+        }
+        let other = with_missing_path(status(None), "/nope").to_string();
+        assert!(!other.contains("/nope"), "{other}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn post_commit_write_failure_reconciles_without_recreating() {
+        use crate::server::test_support as support;
+        use std::os::unix::fs::PermissionsExt;
+        for fail_write in [true, false] {
+            let home = tempfile::TempDir::new_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            support::seed_instances_on_disk_for_test("test", Vec::new());
+            let state = support::build_test_app_state_with_policy(
+                Vec::new(),
+                vec!["localhost".into()],
+                Vec::new(),
+                None,
+            );
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let router =
+                support::build_router_for_test(state.clone()).layer(axum::middleware::from_fn({
+                    let creates = creates.clone();
+                    let state = state.clone();
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let creates = creates.clone();
+                        let state = state.clone();
+                        async move {
+                            let is_create = request.method() == axum::http::Method::POST
+                                && request.uri().path() == "/api/sessions";
+                            if is_create {
+                                creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let response = next.run(request).await;
+                            if is_create {
+                                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                                assert_eq!(
+                                    response.headers()["aoe-error-code"],
+                                    "create_outcome_unknown"
+                                );
+                                if !fail_write {
+                                    *state.canonical_health.write().await =
+                                        crate::daemon::RuntimeHealth::Healthy;
+                                    state.runtime.publish(&state).await.unwrap();
+                                }
+                            }
+                            response
+                        }
+                    }
+                }));
+            let socket = home.path().join("daemon.sock");
+            let server = support::serve_owner_router_for_test(&socket, router).await;
+            let client = crate::daemon::local_unix_client(&socket).unwrap();
+            let epoch = client.runtime_info().await.unwrap().epoch;
+            let key = "cli-post-commit-write-failure";
+            let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+                "path": home.path(), "tool": "", "profile": "test",
+                "title": "post-commit", "view": "terminal",
+                "cli": {}, "idempotency_key": key,
+            }))
+            .unwrap();
+            let mut commits = state.session_service.arm_creation_commit();
+            let request = tokio::spawn(async move {
+                let signal = std::future::pending::<std::io::Result<()>>();
+                tokio::pin!(signal);
+                create_and_observe(&client, &body, &epoch, key, signal.as_mut()).await
+            });
+            let (id, release) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), commits.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let storage = crate::session::Storage::open_unwatched("test").unwrap();
+            let failure = fail_write.then(|| storage.fail_writes_for_test());
+            let metadata = if fail_write {
+                None
+            } else {
+                Some(state.canonical_metadata.write().await)
+            };
+            release.send(()).unwrap();
+            let finalized = if fail_write {
+                Ok(())
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if storage.load().unwrap().iter().any(|row| {
+                            row.id == id
+                                && row.idempotency_key.as_deref() == Some(key)
+                                && row.status == crate::session::Status::Stopped
+                                && row.lifecycle_reservation.is_none()
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            };
+            if !fail_write {
+                *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                    code: crate::daemon::ReloadFailureCode::Metadata,
+                    profiles: Vec::new(),
+                };
+            }
+            drop(metadata);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), request).await;
+            drop(failure);
+            state.shutdown.cancel();
+            server.abort();
+            let _ = server.await;
+            finalized.unwrap();
+            let result = result.unwrap().unwrap();
+            if fail_write {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("Creation outcome unknown"),
+                    "post-commit failure must reconcile instead of reporting rejection: {error:#}"
+                );
+            } else {
+                let created = result.expect("durably finalized creation must reconcile");
+                assert_eq!(created.id, id);
+            }
+            let rows = storage.load().unwrap();
+            let matching: Vec<_> = rows
+                .iter()
+                .filter(|row| row.idempotency_key.as_deref() == Some(key))
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(creates.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(matching[0].id, id);
+            assert_eq!(
+                matching[0].status,
+                if fail_write {
+                    crate::session::Status::Creating
+                } else {
+                    crate::session::Status::Stopped
+                }
+            );
+            assert_eq!(matching[0].lifecycle_reservation.is_some(), fail_write);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_interruption_does_not_submit_launch() {
+        let submitted = std::cell::Cell::new(false);
+        let (interrupt, received) = tokio::sync::oneshot::channel();
+        let signal = async move {
+            received.await.unwrap();
+            Ok(())
+        };
+        tokio::pin!(signal);
+        assert!(futures_util::poll!(signal.as_mut()).is_pending());
+        interrupt.send(()).unwrap();
+        let result = await_launch(
+            async {
+                submitted.set(true);
+                Ok(())
+            },
+            signal.as_mut(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!submitted.get());
+    }
+
+    fn parse_add(argv: &[&str]) -> Result<super::AddArgs, clap::Error> {
+        use clap::Parser;
+        match crate::cli::Cli::try_parse_from(argv)?.command {
+            Some(crate::cli::Commands::Add(args)) => Ok(*args),
+            _ => panic!("expected an add invocation"),
+        }
+    }
 
     #[test]
-    fn override_launch_binary_uses_command_override() {
-        let mut session = SessionConfig::default();
-        session
-            .agent_command_override
-            .insert("opencode".to_string(), "opencode-plannotator".to_string());
-        // The gate must verify the override binary, not the built-in
-        // `opencode`, so `--cmd opencode` works when only the wrapper is
-        // installed. See #1910.
+    fn initial_prompt_flags_are_exclusive_and_validated_as_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.md");
+        let file_arg = file.to_str().unwrap();
+        assert!(parse_add(&["aoe", "add", "--prompt", "a", "--prompt-file", file_arg]).is_err());
+
+        std::fs::write(&file, "  line one\nline two\n").unwrap();
+        for (argv, expected) in [
+            (vec!["aoe", "add"], Ok(None)),
+            (vec!["aoe", "add", "--prompt", "  go "], Ok(Some("  go "))),
+            (
+                vec!["aoe", "add", "--prompt-file", file_arg],
+                Ok(Some("  line one\nline two\n")),
+            ),
+            (
+                vec!["aoe", "add", "--prompt", "  \n"],
+                Err("cannot be empty"),
+            ),
+            (
+                vec!["aoe", "add", "--prompt-file", "/nonexistent/aoe-prompt"],
+                Err("Failed to read prompt file"),
+            ),
+            (
+                vec!["aoe", "add", "--prompt-file", dir.path().to_str().unwrap()],
+                Err("not a regular file"),
+            ),
+        ] {
+            let got = super::resolve_initial_prompt(&parse_add(&argv).unwrap());
+            match expected {
+                Ok(text) => assert_eq!(got.unwrap().as_deref(), text, "{argv:?}"),
+                Err(msg) => assert!(got.unwrap_err().to_string().contains(msg), "{argv:?}"),
+            }
+        }
+    }
+
+    /// A terminal first turn needs a known agent's input box, so the cases the
+    /// delivery step could never type are refused before anything is created.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prompt_a_terminal_session_cannot_deliver_is_refused_up_front() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        for argv in [
+            // No --tool: a plain shell row.
+            vec!["aoe", "add", path, "--prompt", "go"],
+            // A shell named as the tool.
+            vec!["aoe", "add", path, "--tool", "bash", "--prompt", "go"],
+            // A command override under an agent that does have one.
+            vec![
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                "my-agent",
+                "--prompt",
+                "go",
+            ],
+        ] {
+            let err = super::run("default", parse_add(&argv).unwrap())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--prompt needs an agent"), "{argv:?}: {err}");
+        }
+        let (rows, _) = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load_with_groups()
+            .unwrap();
+        assert!(rows.is_empty(), "a refused prompt stored a row");
+    }
+
+    /// The refusal is only for what cannot be delivered: a marker-carrying agent
+    /// with its own binary, and the structured view, both pass.
+    #[test]
+    #[serial_test::serial]
+    fn only_the_undeliverable_terminal_cases_are_refused() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        for (argv, deliverable) in [
+            (
+                vec!["aoe", "add", path, "--tool", "claude", "--prompt", "go"],
+                true,
+            ),
+            (
+                vec!["aoe", "add", path, "--prompt", "go", "--structured-view"],
+                true,
+            ),
+            (
+                vec![
+                    "aoe",
+                    "add",
+                    path,
+                    "--prompt",
+                    "go",
+                    "--agent",
+                    "claude-code",
+                ],
+                true,
+            ),
+            // An agent with no ready marker is typed into after a default wait.
+            (
+                vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
+                true,
+            ),
+            (vec!["aoe", "add", path, "--prompt", "go"], false),
+        ] {
+            let args = parse_add(&argv).unwrap();
+            let structured = args.structured_view || args.agent.is_some();
+            let accepted = structured || super::terminal_prompt_is_deliverable("default", &args);
+            assert_eq!(accepted, deliverable, "{argv:?}");
+        }
+    }
+
+    /// A configured override or custom agent replaces the program the markers
+    /// came from, so the preflight refuses what the drain would refuse.
+    #[test]
+    #[serial_test::serial]
+    fn a_configured_program_replacing_the_agent_is_refused() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        let args =
+            || parse_add(&["aoe", "add", path, "--tool", "claude", "--prompt", "go"]).unwrap();
+        assert!(super::terminal_prompt_is_deliverable("default", &args()));
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("claude".to_string(), "my-agent --flag".to_string());
+        })
+        .unwrap();
+        assert!(!super::terminal_prompt_is_deliverable("default", &args()));
+
+        // The override naming the agent's own binary is not a replacement.
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("claude".to_string(), "claude".to_string());
+        })
+        .unwrap();
+        assert!(super::terminal_prompt_is_deliverable("default", &args()));
+    }
+
+    /// A retained native session keeps its binary as a valid override while a plugin
+    /// takes the agent over; any other override stays refused.
+    #[test]
+    #[serial_test::serial]
+    fn native_binary_override_stays_deliverable_after_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        // Both are the agent's own program; the takeover declaration carries no ready
+        // marker, so that launch relies on the default wait.
+        for (command, deliverable) in [("claude", true), ("claude-next", true)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_prompt_is_refused_the_same_way_inline_and_from_a_file() {
+        let big = "x".repeat(super::MAX_PROMPT_BYTES + 1);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.md");
+        std::fs::write(&file, &big).unwrap();
+        for argv in [
+            vec!["aoe", "add", "--prompt-file", file.to_str().unwrap()],
+            vec!["aoe", "add", "--prompt", big.as_str()],
+        ] {
+            let err = super::resolve_initial_prompt(&parse_add(&argv).unwrap()).unwrap_err();
+            assert!(
+                err.to_string().contains("larger than 64 KiB"),
+                "{argv:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_flags_parse_only_with_a_worktree() {
+        use clap::Parser;
+        for argv in [
+            &["aoe", "add", ".", "--workspace"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "-w",
+                "b",
+                "--workspace",
+                "--no-workspace",
+            ][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "-w",
+                "b",
+                "--workspace",
+                "--generated-name",
+            ][..],
+            &["aoe", "add", "--scratch", "--workspace"][..],
+        ] {
+            assert!(crate::cli::Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
+        );
+    }
+
+    /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
+    /// structured one.
+    #[test]
+    fn terminal_view_conflicts_with_the_structured_flags() {
+        assert!(
+            parse_add(&["aoe", "add", ".", "--terminal-view"])
+                .unwrap()
+                .terminal_view
+        );
+        for argv in [
+            &["aoe", "add", ".", "--terminal-view", "--structured-view"][..],
+            &[
+                "aoe",
+                "add",
+                ".",
+                "--terminal-view",
+                "--agent",
+                "claude-code",
+            ][..],
+        ] {
+            assert!(parse_add(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn reconciliation_excludes_launch_and_rollback_in_progress() {
+        use crate::session::{Instance, LifecycleOperation, View};
+        let mut instance = Instance::new("pending", "/tmp");
+        instance
+            .try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )
+            .unwrap();
+        for view in [View::Terminal, View::Structured] {
+            for status in [
+                "creating", "starting", "deleting", "error", "unknown", "", "stopped", "running",
+                "waiting", "idle",
+            ] {
+                for reserved in [false, true] {
+                    let row: SessionResponse = serde_json::from_value(serde_json::json!({
+                        "id": "pending", "view": view, "status": status,
+                        "lifecycle_reservation": if reserved { instance.lifecycle_reservation.clone() } else { None },
+                    })).unwrap();
+                    let expected = !reserved
+                        && (status == "stopped"
+                            || view == View::Structured
+                                && matches!(status, "running" | "waiting" | "idle"));
+                    assert_eq!(
+                        creation_is_final(&row),
+                        expected,
+                        "{view:?} {status} {reserved}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncertain_create_is_not_reported_as_rejected() {
+        use crate::daemon::ApiErrorCode;
+        use reqwest::StatusCode;
+        for (status, code, rejected) in [
+            (StatusCode::BAD_REQUEST, None, true),
+            (StatusCode::REQUEST_TIMEOUT, None, false),
+            (StatusCode::INTERNAL_SERVER_ERROR, None, false),
+            (
+                StatusCode::CONFLICT,
+                Some(ApiErrorCode::CreateOutcomeUnknown),
+                false,
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some(ApiErrorCode::CreationCancelled),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                definitive(&DaemonClientError::Status {
+                    status,
+                    code,
+                    body: String::new(),
+                    truncated: false,
+                }),
+                rejected
+            );
+        }
+        assert!(!definitive(&DaemonClientError::Timeout));
+        assert!(!definitive(&DaemonClientError::Transport));
+    }
+
+    #[test]
+    fn explicit_hook_values_survive_daemon_dollar_expansion() {
+        let entries = [
+            "EMPTY=",
+            "DOLLAR=$$literal",
+            "DOUBLE=$$$literal",
+            "TEXT=literal",
+        ];
+        let encoded = explicit_hook_env(&entries.map(str::to_owned));
+        let decoded: Vec<_> = encoded
+            .iter()
+            .map(|entry| {
+                let (key, value) = entry.split_once('=').unwrap();
+                (
+                    key,
+                    crate::session::environment::resolve_env_value(value).unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("opencode-plannotator")
+            decoded,
+            [
+                ("EMPTY", String::new()),
+                ("DOLLAR", "$literal".to_owned()),
+                ("DOUBLE", "$$literal".to_owned()),
+                ("TEXT", "literal".to_owned()),
+            ]
         );
-    }
-
-    #[test]
-    fn override_launch_binary_takes_first_word_of_multiword_override() {
-        let mut session = SessionConfig::default();
-        session
-            .agent_command_override
-            .insert("opencode".to_string(), "ocp run sp".to_string());
-        assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("ocp")
-        );
-    }
-
-    #[test]
-    fn override_launch_binary_honors_quoted_path() {
-        let mut session = SessionConfig::default();
-        session.agent_command_override.insert(
-            "opencode".to_string(),
-            "\"/opt/My Wrapper/opencode\" --mode plan".to_string(),
-        );
-        // shell_words keeps the quoted path intact instead of splitting on
-        // the space, so preflight checks the real binary.
-        assert_eq!(
-            override_launch_binary("opencode", &session).as_deref(),
-            Some("/opt/My Wrapper/opencode")
-        );
-    }
-
-    #[test]
-    fn override_launch_binary_none_without_override() {
-        let session = SessionConfig::default();
-        assert_eq!(override_launch_binary("opencode", &session), None);
-    }
-
-    #[test]
-    fn flag_overrides_everything() {
-        let image = resolve_sandbox_image(Some(" custom:flag "), "repo:merged", HARDCODED);
-        assert_eq!(image, "custom:flag");
-    }
-
-    #[test]
-    fn merged_default_used_when_no_flag() {
-        let image = resolve_sandbox_image(None, "ghcr.io/example/custom:latest", HARDCODED);
-        assert_eq!(image, "ghcr.io/example/custom:latest");
-    }
-
-    #[test]
-    fn whitespace_merged_falls_back_to_hardcoded() {
-        let image = resolve_sandbox_image(None, "   ", HARDCODED);
-        assert_eq!(image, HARDCODED);
-    }
-
-    #[test]
-    fn empty_merged_falls_back_to_hardcoded() {
-        let image = resolve_sandbox_image(None, "", HARDCODED);
-        assert_eq!(image, HARDCODED);
     }
 }

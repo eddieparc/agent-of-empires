@@ -1,31 +1,44 @@
-// User story (ported from live acp-stories/auth-sign-out): a logged-in
-// user can sign out via the topbar overflow menu, and the LoginPage
-// re-appears afterward.
-//
-// The "Sign out" entry only renders when `loginRequired` is true on
-// the TopBar (TopBar.tsx:52). The live spec drove a real passphrase
-// login; here `/api/login/status` is stubbed to report an already
-// authenticated passphrase session, and `POST /api/logout` is stubbed
-// so App.tsx's handleLogout resolves and flips `loginAuthenticated`
-// back to false, which is what re-renders the LoginPage.
+// Signing out from the topbar overflow menu brings the LoginPage back. The
+// entry renders only when `loginRequired` is true, so /api/login/status reports
+// an authenticated passphrase session and POST /api/logout is stubbed for
+// App.tsx's handleLogout.
 
 import { test, expect } from "./helpers/mockedTest";
 
-test("topbar overflow menu signs the user out and returns to LoginPage", async ({ page }) => {
-  await page.route("**/api/login/status", (r) =>
+test("topbar overflow menu signs the user out and clears the persisted ACP cache", async ({ page }) => {
+  await page.route("**/api/login/status*", (r) =>
     r.fulfill({
       json: { required: true, authenticated: true, elevated: true, elevated_until_secs: 600 },
     }),
   );
   await page.route("**/api/logout", (r) => r.fulfill({ json: { ok: true } }));
-  await page.route("**/api/sessions", (r) => r.fulfill({ json: { sessions: [], workspace_ordering: [] } }));
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
+    r.fulfill({
+      headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+      json: { sessions: [], workspace_ordering: [] },
+    }),
+  );
 
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
 
+  const acpKeys = [
+    "aoe:acp-state:v1:sign-out-session",
+    "aoe:acp-pending:v1:sign-out-session:queued",
+    "aoe:acp-pending-done:v1:sign-out-session:confirmed",
+  ];
+  await page.evaluate((keys) => {
+    const entry = JSON.stringify({ savedAt: Date.now() });
+    for (const key of keys) localStorage.setItem(key, entry);
+  }, acpKeys);
+  const storedAcpKeys = () =>
+    page.evaluate((keys) => keys.filter((key) => localStorage.getItem(key) !== null), acpKeys);
+
   await page.getByRole("button", { name: "More options" }).click();
+  expect(await storedAcpKeys()).toEqual(acpKeys);
   await page.getByRole("menuitem", { name: "Sign out" }).click();
 
   await expect(page.locator("input#passphrase")).toBeVisible();
+  expect(await storedAcpKeys()).toEqual([]);
 });

@@ -1,73 +1,66 @@
 import { isServerDown } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
+import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
-/** Dispatched on `window` when the auth token is rejected or missing. App.tsx
- *  listens for this to show the token entry page instead of just a toast. */
+const LIFECYCLE_NETWORK_TOAST_SUPPRESS_MS = 2_000;
+
+/** The token was rejected or is missing; App shows the token entry page. */
 export const TOKEN_EXPIRED_EVENT = "aoe:token-expired";
 
-/** Dispatched on `window` when the token is valid but the passphrase login
- *  session is missing or expired. App.tsx listens to show the LoginPage
- *  instead of the TokenEntryPage, so a valid token isn't wrongly cleared. */
+/** The token is valid but the login session is missing; App shows LoginPage without clearing the token. */
 export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
 
-/** Dispatched on `window` when an authenticated request hits a sensitive
- *  route whose login session is not currently elevated (the server
- *  returns `403 elevation_required`). Structured view/terminal hooks listen for
- *  this to pop an inline passphrase prompt. See #1131. */
+/** A sensitive route needs a fresh passphrase (`403 elevation_required`). */
 export const ELEVATION_REQUIRED_EVENT = "aoe:elevation-required";
 
-/** Classify a 401 body as `login_required` or `unauthorized`. Clones the
- *  response so downstream readers (fetchJson, etc.) can still parse the
- *  body. Non-401 returns null. */
+/** Classify a 401 body without consuming it. Non-401 returns null. */
 export async function classifyAuthError(res: Response): Promise<"login_required" | "unauthorized" | null> {
   if (res.status !== 401) return null;
   try {
     const data = (await res.clone().json()) as { error?: unknown };
     if (data && data.error === "login_required") return "login_required";
   } catch {
-    // Body wasn't JSON or already consumed; fall through to unauthorized.
+    // Not JSON or already consumed: unauthorized.
   }
   return "unauthorized";
 }
 
-/** Login attempt endpoints surface their own errors via LoginPage /
- *  ElevationPrompt local state. A 401 `unauthorized` from these paths
- *  means the passphrase the user just typed was wrong, not that the
- *  bearer token went stale. Firing the global `TOKEN_EXPIRED_EVENT`
- *  here would replace LoginPage with TokenEntryPage, leaving the user
- *  stuck on a token-entry screen in `--auth=passphrase` mode where no
- *  token URL exists. `login_required` from /api/login/elevate (session
- *  missing or expired during elevation) is *not* exempt: it still
- *  needs to surface as the global LoginPage swap. */
+/** A 401 from a login attempt means a wrong passphrase, not a stale token, so it must not fire `TOKEN_EXPIRED_EVENT`. */
 export function isLoginAttemptPath(path: string): boolean {
-  return path === "/api/login" || path === "/api/login/elevate";
+  return (
+    path === "/api/login" ||
+    path === "/api/login/elevate" ||
+    path === "/api/login/passkey/start" ||
+    path === "/api/login/passkey/finish"
+  );
 }
 
-/**
- * Install a global fetch wrapper that:
- * 1. Injects `Authorization: Bearer <token>` when we have a stored token.
- *    The PWA needs this because iOS `start_url` strips the `?token=` query
- *    param on home-screen relaunch, and cookies can be lost across the
- *    Safari→standalone context switch.
- * 2. Reads `X-Aoe-Token` from same-origin responses and updates localStorage,
- *    so PWA clients stay in sync when the server rotates the token (the
- *    cookie flow gets this via `Set-Cookie`).
- * 3. Clears the stored token on 401 from `/api/*` so the PWA doesn't keep
- *    re-sending a dead token and wedging the user into a silent loop.
- * 4. Surfaces 5xx responses and network failures as user-visible toasts.
- *    4xx is intentionally silent because many endpoints treat client errors
- *    as part of normal validation (e.g. the wizard filesystem browser 400s
- *    on invalid paths while typing).
- *
- * Safe to call multiple times; only the first call installs the wrapper.
- */
+/** GETs whose failure Home, /suggestions and the plugin views show inline; the sidebar group just hides. */
+// `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
+const SELF_REPORTED = new Set(["/api/sessions", "/api/suggestions", "/api/plugins/discover"]);
+
+const ACP_PROMPT_PATH = /^\/api\/sessions\/[^/]+\/acp\/prompt$/;
+
+/** The retryable `worker_not_ready` 503 of a prompt POST to a resuming worker. Reads a clone. */
+async function isTransientWorkerNotReady(res: Response, path: string): Promise<boolean> {
+  if (res.status !== 503 || !ACP_PROMPT_PATH.test(path)) return false;
+  try {
+    const body = await res.clone().text();
+    return body.startsWith("worker_not_ready");
+  } catch {
+    return false;
+  }
+}
+
+/** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
   if ((window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched) {
     return;
   }
   (window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched = true;
+  installPageLifecycleTracking();
 
   const original = window.fetch.bind(window);
 
@@ -76,72 +69,73 @@ export function installFetchErrorToasts(): void {
     const path = toPath(rawUrl);
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
 
-    // Generate a per-request id and inject as X-Request-Id so the backend
-    // `http.request` middleware echoes the same id on its span. With it,
-    // a network entry seen in devtools can be grep-correlated against the
-    // backend log via `request_id=...`.
-    let patchedInit = attachAuthHeader(sameOrigin, init);
+    // `init.headers` replaces a Request's own headers, as in fetch.
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    // Snapshot now: the caller may mutate a pending Request's headers.
+    const sent = new Headers(baseHeaders);
+    // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
+    // A caller's own Authorization is not the stored token, so it neither clears nor rotates it.
+    const ownAuth = sent.has("Authorization");
+    const sentToken = sameOrigin && !ownAuth ? getToken() : null;
+    // X-Request-Id correlates a devtools entry with the backend `http.request` span.
+    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
       try {
-        const requestId =
-          typeof crypto !== "undefined" && "randomUUID" in crypto
-            ? crypto.randomUUID()
-            : Math.random().toString(36).slice(2);
-        const h = new Headers(patchedInit?.headers ?? init?.headers);
+        const requestId = newRandomId();
+        const h = new Headers(patchedInit?.headers ?? baseHeaders);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
         }
         patchedInit = { ...(patchedInit ?? init ?? {}), headers: h };
       } catch {
-        // Fall through without a request id; the middleware generates one.
+        // Without a request id the middleware generates one.
       }
     }
 
     try {
       const res = await original(input, patchedInit);
       if (sameOrigin) {
+        // The header names the token current when the response was built, so a slow
+        // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
-        if (rotated) saveToken(rotated);
+        if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
-          // Session missing or expired (including mid-elevation):
-          // always pop LoginPage. The token is still valid.
           handleLoginRequired();
-        } else if (authError === "unauthorized" && !isLoginAttemptPath(path)) {
-          // Generic 401 on a non-login path means the token is dead.
-          // Login attempt paths surface their own wrong-passphrase error
-          // through LoginPage / ElevationPrompt local state.
+        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
+          // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
         }
       }
       if (res.status === 403 && isApi) {
-        // `elevation_required` signals a sensitive route called without
-        // a current 15-min passphrase confirmation. The structured view/terminal
-        // surfaces listen for this and pop the inline prompt.
         try {
           const data = (await res.clone().json()) as { error?: unknown };
           if (data && data.error === "elevation_required") {
             window.dispatchEvent(new CustomEvent(ELEVATION_REQUIRED_EVENT));
           }
         } catch {
-          // body not JSON; ignore.
+          // Body not JSON; ignore.
         }
       }
-      if (isApi && res.status >= 500 && !isServerDown()) {
+      if (toastFailures && res.status >= 500 && !isServerDown()) {
+        // The structured view treats this 503 as "queued, will retry", so don't toast it.
+        if (await isTransientWorkerNotReady(res, path)) {
+          return res;
+        }
         reportError(`Server error ${res.status} from ${path}`);
       }
       return res;
     } catch (err) {
-      // Ignore aborts (triggered by deliberate cleanup).
       if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
         throw err;
       }
-      // When the server is known to be down, suppress per-request toasts.
-      // The DisconnectBanner handles the user-facing notification instead.
-      if (isApi && !isServerDown()) {
+      // The DisconnectBanner covers a known-down server and a device with no network.
+      if (toastFailures && !isServerDown() && navigator.onLine !== false && !isPageLifecycleNetworkGlitch()) {
         reportError(`Network error contacting ${path}. Check your connection.`);
       }
       throw err;
@@ -149,15 +143,7 @@ export function installFetchErrorToasts(): void {
   };
 }
 
-// 401 with no `login_required` body: this is the true
-// unauthenticated state. A bound device authenticates purely via
-// its `aoe_session` cookie + device binding; the server does not
-// consult the token on regular requests. This branch fires only
-// when the session is gone (server restart, 30-day idle, explicit
-// logout, or a fresh browser profile). Clear any cached token
-// (the SPA may have a stale one in localStorage) and route the
-// user back through the bootstrap flow. Dedupe so a burst of
-// concurrent 401s produces one event. See #1167.
+// A plain 401 means the session is gone (bound devices auth by cookie), so clear any stale token. Deduped.
 let tokenExpiredDispatched = false;
 function handleTokenAuthFailure(): void {
   clearToken();
@@ -166,9 +152,7 @@ function handleTokenAuthFailure(): void {
   window.dispatchEvent(new CustomEvent(TOKEN_EXPIRED_EVENT));
 }
 
-// On 401 `login_required` the token is fine; only the second factor is
-// missing. Don't clear the token. Dedupe so a burst of concurrent 401s
-// produces one event.
+// The token is fine; only the second factor is missing. Deduped.
 let loginRequiredDispatched = false;
 function handleLoginRequired(): void {
   if (loginRequiredDispatched) return;
@@ -176,31 +160,50 @@ function handleLoginRequired(): void {
   window.dispatchEvent(new CustomEvent(LOGIN_REQUIRED_EVENT));
 }
 
-/** Reset the dedup flags so a new 401 after re-authentication will be
- *  caught again. Called when the user submits a new token or completes
- *  the passphrase login. */
+let lastPageLifecycleChangeAt = 0;
+let lifecycleTrackingInstalled = false;
+
+function installPageLifecycleTracking(): void {
+  if (lifecycleTrackingInstalled) return;
+  lifecycleTrackingInstalled = true;
+  const mark = () => {
+    lastPageLifecycleChangeAt = Date.now();
+  };
+  document.addEventListener("visibilitychange", mark);
+  window.addEventListener("pagehide", mark);
+  window.addEventListener("pageshow", mark);
+  window.addEventListener("blur", mark);
+  window.addEventListener("focus", mark);
+}
+
+function isPageLifecycleNetworkGlitch(): boolean {
+  if (document.visibilityState === "hidden") return true;
+  return lastPageLifecycleChangeAt > 0 && Date.now() - lastPageLifecycleChangeAt < LIFECYCLE_NETWORK_TOAST_SUPPRESS_MS;
+}
+
+/** Re-arm the dedupe after re-authentication. */
 export function resetTokenExpired(): void {
   tokenExpiredDispatched = false;
   loginRequiredDispatched = false;
 }
 
-// Inject Authorization + device-binding headers without clobbering
-// anything the caller set. Skips cross-origin URLs so we never leak
-// either credential off-site.
-function attachAuthHeader(sameOrigin: boolean, init: RequestInit | undefined): RequestInit | undefined {
+// Skips cross-origin URLs so credentials never leak off-site.
+function attachAuthHeader(
+  sameOrigin: boolean,
+  token: string | null,
+  init: RequestInit | undefined,
+  baseHeaders: HeadersInit | undefined,
+): RequestInit | undefined {
   if (!sameOrigin) return init;
-  const token = getToken();
   let bindingSecret: string | null = null;
   try {
     bindingSecret = getOrCreateDeviceBindingSecret();
   } catch {
-    // Storage / crypto unavailable; login page will surface the error.
-    // Leave the header off so the server's bad-request branch fires
-    // instead of a silently broken auth state.
+    // Storage or crypto unavailable; leave the header off so the server reports it.
   }
   if (!token && !bindingSecret) return init;
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(baseHeaders);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
@@ -219,8 +222,6 @@ function isSameOrigin(url: string): boolean {
   }
 }
 
-/** Normalize any fetch input to a pathname so `/api/` checks work regardless
- *  of whether the caller passed a string, URL, or Request. */
 function toPath(url: string): string {
   if (url.startsWith("/")) return url;
   try {

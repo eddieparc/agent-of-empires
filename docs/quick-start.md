@@ -1,118 +1,76 @@
 # Quick Start
 
+Assemble the [building blocks](index.md#the-building-blocks) one at a time: a session, then a worktree, a sandbox, suggestions and the dashboard. Each step works without the next.
+
 ## Launch the TUI
 
 ```bash
 aoe
 ```
 
-This opens the dashboard. You'll see an empty session list on first run.
+`aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, or a Daemon left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
+
+The first `aoe` opens a welcome screen that asks one thing: whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and opens its [New Session form](guides/web/dashboard.md#first-run-onboarding) there. Answering or skipping on either surface ends first run on both.
 
 | Key | Action |
 |-----|--------|
 | `n` | New session |
-| `b` | New session from saved project |
-| `Enter` | Attach to session |
-| `d` | Delete session |
-| `t` | Toggle Agent/Terminal view |
-| `D` | Open diff view |
+| `b` | New session from a saved project |
+| `p` | Manage saved projects (on a project header, pins it instead) |
+| `Enter` | [Live mode](guides/live-mode.md): type to the agent with the list still visible |
+| `Tab` | Attach to the session's tmux pane |
+| `d` | Delete a session |
+| `t` | Toggle Agent / Terminal view |
+| `T` | Attach to the session's paired terminal |
+| `\|` | Split the preview: agent above its paired terminal |
+| `D` | Open the [diff view](guides/diff-view.md) |
+| `S` | Open [suggested sessions](guides/suggested-sessions.md) |
 | `/` | Search sessions |
-| `?` | Show help (full keymap) |
+| `?` | Full keymap |
 | `q` | Quit |
-| `Ctrl+b d` | Detach from tmux session |
+| `Ctrl+b d` | Detach from the tmux session |
 
-Press `?` in the TUI for the full keymap.
+These are the defaults. Setting **Open a Session with** to Tmux in Settings swaps `Enter` and `Tab`.
 
-## Create Your First Session
+## Your first session
 
-**From the TUI:** Press `n` to open the new session dialog. Fill in the path to your project (or leave it as `.` for the current directory) and press `Enter`.
+Press `n`, or run `aoe add /path/to/project`. The path starts on the current directory when it is in a git repo, otherwise on the last project you launched, and empty on a first run outside a repo: type or paste a folder, press `Ctrl+P` for recent projects (`Tab` there browses directories), or `Ctrl+T` for a scratch folder. A terminal session stays **Stopped** until you pass `--launch` or select it and press `Enter`. `Ctrl+b d` detaches back to the TUI (`Ctrl+b L` when aoe itself runs inside tmux), and `t` toggles to a paired shell for builds and git commands. To create sessions on another machine's Daemon, see `--daemon-url` in the [CLI reference](cli/reference.md).
 
-**From the CLI:**
+A **project** is a saved path for starting sessions without retyping it: `aoe project add /path/to/repo`, or `p` then `a`, and `b` starts from it. A **group** is a label for sorting existing sessions, set from the rename dialog or with `aoe group move`. See [Multi-repo workspaces](guides/multi-repo-workspaces.md#the-project-registry) and the [sidebar groupings](guides/web/dashboard.md#sidebar-grouping-and-sort). In the TUI, `g` opens Group By and `o` the sort; `w` jumps to the next session that needs you.
 
-```bash
-aoe add /path/to/project
-```
-
-The session appears in the dashboard with status **Idle**.
-
-## Attach to a Session
-
-Select a session and press `Enter` to attach. You're now inside a tmux session running your AI agent (Claude Code by default).
-
-To return to the TUI, press **`Ctrl+b d`** (the standard tmux detach shortcut).
-
-## Use the Terminal View
-
-Press `t` to toggle between Structured View and Terminal View. Each agent session has a paired shell terminal where you can run builds, tests, and git commands without interrupting the agent.
-
-## Review Changes with Diff View
-
-Press `D` to open the diff view. This shows changes between your working directory and the base branch. Navigate files with `j`/`k`, press `e` to edit, and `Esc` to close.
-
-## Create a Worktree Session
-
-To work on a new branch with its own directory:
+## Worktrees
 
 ```bash
-# CLI
 aoe add . -w feat/my-feature -b
-
-# TUI: press n, enter a title, enable Worktree
-# Optional: press Ctrl+P on Worktree and fill in Name
 ```
 
-This creates a new git branch, a worktree directory, and a session pointing at it. When you delete the session, AoE offers to clean up the worktree too.
+Each session gets its own branch and directory. In the TUI, enable Worktree under **More options** in the `n` dialog. Omit `-b` to attach to an existing branch. Deleting the session offers to remove worktrees AoE created. See [Worktrees](guides/worktrees.md).
 
-## Attach to Existing Work
-
-**Attach to an existing branch or worktree.** Omit `-b` and AoE re-uses the worktree for that branch, or checks the branch out into a new worktree if none exists:
+## Sandboxes, agents and the structured view
 
 ```bash
-aoe add . -w feat/my-feature
+aoe add --sandbox .              # run the agent in a container
+aoe add -c opencode .            # use a different agent
+aoe add --structured-view .      # turns and approvals instead of a terminal
 ```
 
-In the TUI, press `Ctrl+P` on the Worktree field and toggle **Attach to existing branch** (same toggle in the web wizard). Removing the session only cleans up worktrees AoE created; attached ones are left alone. See [Worktrees Reference](guides/worktrees.md) for the full matrix.
+See the [container sandbox guide](guides/sandbox.md), the [structured view](structured-view.md), and [Session resume](guides/session-resume.md) for picking up an earlier conversation.
 
-**Resume a Claude Code conversation.** After attaching, run `/resume` in the Claude pane and pick a conversation. AoE captures the session ID and persists it so the next launch reattaches automatically. See [Session Resume](guides/session-resume.md), including `aoe session set-session-id` to set the Claude UUID explicitly.
+## Suggested sessions
 
-## Create a Sandboxed Session
+Ask any agent to "suggest up to three sessions worth starting next", or install a plugin such as GitHub's, and AoE lists the work it proposes. Start one with a single key, or turn on auto start for a plugin's suggestions. See [Suggested sessions](guides/suggested-sessions.md).
 
-To run an agent inside a Docker container:
+## The web dashboard
 
 ```bash
-aoe add --sandbox .
+aoe serve                  # localhost only
+aoe serve --remote         # reachable from your phone over HTTPS
 ```
 
-In the TUI, toggle the sandbox checkbox when creating a session. The agent runs in an isolated container with your project mounted at `/workspace` and authentication credentials shared via persistent Docker volumes.
+`aoe serve` opens the dashboard in your browser, with the same sessions, live terminals and controls; with `--remote`, open the printed URL on your other device. See the [web dashboard guide](guides/web-dashboard.md).
 
-Requires Docker to be installed.
+## Next steps
 
-## Choose a Different Agent
-
-By default, AoE uses Claude Code. To use a different tool:
-
-```bash
-aoe add -c opencode .   # or any other supported agent
-```
-
-In the TUI, select the tool from the dropdown in the new session dialog.
-
-## Use the Web Dashboard
-
-Prefer a browser? Run `aoe serve` to start the web dashboard:
-
-```bash
-aoe serve                         # localhost only
-aoe serve --host 0.0.0.0          # accessible from other devices (use with VPN)
-aoe serve --daemon                # run in background
-```
-
-Open the printed URL in any browser (phone, tablet, or another computer) for the same session list, live terminal streaming, and session controls. Install it as a PWA for an app-like experience. See the [Web Dashboard Guide](guides/web-dashboard.md) for details.
-
-## Next Steps
-
-- [Web Dashboard](guides/web-dashboard.md): access sessions from any browser
-- [Workflow Guide](guides/workflow.md): recommended setup with bare repos and parallel agents
-- [Docker Sandbox](guides/sandbox.md): container configuration and custom images
-- [Repo Config & Hooks](guides/repo-config.md): per-project settings
-- [CLI Reference](cli/reference.md): every command and flag
+- [Repo config & hooks](guides/repo-config.md): per-project settings
+- [Configuration reference](guides/configuration.md): every setting
+- [CLI reference](cli/reference.md): every command and flag

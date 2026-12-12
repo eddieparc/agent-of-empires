@@ -1,34 +1,28 @@
-// Sidebar "N queued" badge data source. Mirrors useHasDraftForSessions
-// (acpDrafts.ts) but returns the SUM of queued-prompt counts across
-// the given session ids, so a workspace row reflects pending follow-ups
-// for any of its sessions. Backed by the acp-state storage pub/sub;
-// re-renders the caller only when the relevant counts change.
-
 import { useMemo, useSyncExternalStore } from "react";
 
-import { getQueuedCount, subscribeAcpState } from "../lib/acpStateStorage";
+import { getLiveQueueCount, subscribeLiveQueueCounts } from "../lib/acpStateStorage";
+import type { SessionResponse } from "../lib/types";
 
-// Returns the total number of queued structured view follow-up prompts across the
-// given session ids. Re-renders the caller only when one of THESE ids'
-// counts changes, not on every acp-state write anywhere in the app.
-export function useQueuedCountForSessions(sessionIds: readonly string[]): number {
-  // Stable join key so getSnapshot returns the same primitive across
-  // renders unless the relevant counts actually change; otherwise
-  // useSyncExternalStore would tear under React 18's strict checks.
-  const ids = sessionIds.join("|");
+/** Each session's queued count: this browser's while it holds the live queue, otherwise the Daemon's. */
+export function useQueuedCounts(sessions: readonly SessionResponse[]): number[] {
+  // Primitive keys keep the subscription and snapshot stable across renders.
+  const ids = sessions.map((s) => s.id).join("|");
+  const served = sessions.map((s) => s.queued_count ?? 0).join("|");
   const subscribe = useMemo(() => {
-    const filter = new Set(ids ? ids.split("|").filter(Boolean) : []);
-    return (cb: () => void) => subscribeAcpState(cb, filter);
+    const filter = new Set(ids.split("|").filter(Boolean));
+    return (cb: () => void) => subscribeLiveQueueCounts(cb, filter);
   }, [ids]);
-  return useSyncExternalStore(
+  const snapshot = useSyncExternalStore(
     subscribe,
     () => {
-      let total = 0;
-      for (const id of ids ? ids.split("|") : []) {
-        if (id) total += getQueuedCount(id);
-      }
-      return total;
+      if (!ids) return "";
+      const fallback = served.split("|");
+      return ids
+        .split("|")
+        .map((id, i) => getLiveQueueCount(id) ?? Number(fallback[i]))
+        .join("|");
     },
-    () => 0,
+    () => served,
   );
+  return useMemo(() => (snapshot ? snapshot.split("|").map(Number) : []), [snapshot]);
 }

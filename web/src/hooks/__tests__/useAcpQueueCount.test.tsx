@@ -1,164 +1,68 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 
-import { useQueuedCountForSessions } from "../useAcpQueueCount";
-import { STORAGE_KEY_PREFIX, clearQueueCount, setQueueCount } from "../../lib/acpStateStorage";
+import { useQueuedCounts } from "../useAcpQueueCount";
+import { STORAGE_KEY_PREFIX, getLiveQueueCount, setLiveQueueCount } from "../../lib/acpStateStorage";
+import type { SessionResponse } from "../../lib/types";
 
-function entryKey(id: string): string {
-  return `${STORAGE_KEY_PREFIX}${id}`;
-}
+const row = (id: string, queued_count?: number) => ({ id, queued_count }) as SessionResponse;
 
-// Write a persisted acp-state entry shaped like useAcpSession's
-// persistState output, with `queuedPrompts` of the given length.
-function writeEntry(id: string, queued: number, savedAt = Date.now()): void {
-  const queuedPrompts = Array.from({ length: queued }, (_, i) => ({
-    id: `${id}-${i}`,
-    text: `q${i}`,
-    queuedAt: new Date(savedAt).toISOString(),
-  }));
-  localStorage.setItem(
-    entryKey(id),
-    JSON.stringify({
-      savedAt,
-      state: { lastSeq: 0, activity: [], queuedPrompts },
-    }),
-  );
-}
-
-beforeEach(() => {
-  localStorage.clear();
-  // Reset the module-level in-memory count cache between cases so a
-  // prior test's writes don't leak into the next.
-  clearQueueCount();
-});
+const render = (initial: SessionResponse[]) =>
+  renderHook(({ sessions }) => useQueuedCounts(sessions), { initialProps: { sessions: initial } });
 
 afterEach(() => {
   localStorage.clear();
-  clearQueueCount();
+  for (const id of ["a", "b"]) setLiveQueueCount(id, null);
 });
 
-describe("useQueuedCountForSessions", () => {
-  it("returns 0 when no session has queued prompts", () => {
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(0);
-  });
-
-  it("lazily reads the count from a persisted localStorage entry", () => {
-    writeEntry("a", 3);
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(3);
-  });
-
-  it("sums queued counts across the workspace's sessions", () => {
-    writeEntry("a", 2);
-    writeEntry("b", 1);
-    const { result } = renderHook(() => useQueuedCountForSessions(["a", "b"]));
-    expect(result.current).toBe(3);
-  });
-
-  // Story: queued prompts drain (Stopped pops the head) or the queue is
-  // cleared; the badge updates to the remaining count and disappears at 0.
-  it("updates same-tab as the queue grows and drains via persistState", () => {
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(0);
-
-    act(() => setQueueCount("a", 2));
-    expect(result.current).toBe(2);
-
-    act(() => setQueueCount("a", 1));
-    expect(result.current).toBe(1);
-
-    act(() => setQueueCount("a", 0));
-    expect(result.current).toBe(0);
-  });
-
-  // Story: one tab enqueues a prompt; another tab's sidebar updates via
-  // the `storage` event without polling.
-  it("updates cross-tab via a storage event without a local write", () => {
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(0);
-
-    const newValue = JSON.stringify({
+describe("useQueuedCounts", () => {
+  it("takes the Daemon's count for a session this browser never opened, whatever is persisted", () => {
+    const stale = {
       savedAt: Date.now(),
-      state: {
-        lastSeq: 0,
-        activity: [],
-        queuedPrompts: [
-          { id: "a-0", text: "q0", queuedAt: "t" },
-          { id: "a-1", text: "q1", queuedAt: "t" },
-        ],
-      },
+      state: { lastSeq: 0, activity: [], queuedPrompts: [{ id: "x" }, { id: "y" }] },
+    };
+    localStorage.setItem(`${STORAGE_KEY_PREFIX}a`, JSON.stringify(stale));
+    const { result } = render([row("a", 1), row("b")]);
+    expect(result.current).toEqual([1, 0]);
+  });
+
+  it("takes this browser's count while it holds the live queue, and the Daemon's again once it doesn't", () => {
+    const { result } = render([row("a", 1), row("b", 3)]);
+    // Live, with an optimistic row the Daemon hasn't confirmed yet.
+    act(() => setLiveQueueCount("a", 2));
+    expect(result.current).toEqual([2, 3]);
+    // The connection closes: nothing stays stuck at the live value.
+    act(() => setLiveQueueCount("a", null));
+    expect(result.current).toEqual([1, 3]);
+    // A reconnect that lists the queue again is live again.
+    act(() => setLiveQueueCount("a", 0));
+    expect(result.current).toEqual([0, 3]);
+  });
+
+  it("follows a new Daemon count from the next poll", () => {
+    const { result, rerender } = render([row("a", 1)]);
+    rerender({ sessions: [row("a", 4)] });
+    expect(result.current).toEqual([4]);
+  });
+
+  it("re-renders only for its own sessions and stops listening on unmount", () => {
+    let renders = 0;
+    const { unmount } = renderHook(() => {
+      renders += 1;
+      return useQueuedCounts([row("a", 1)]);
     });
-    act(() => {
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key: entryKey("a"),
-          newValue,
-          storageArea: localStorage,
-        }),
-      );
-    });
-    expect(result.current).toBe(2);
-  });
-
-  it("does not react to a storage event for an unsubscribed session", () => {
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    act(() => {
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key: entryKey("b"),
-          newValue: JSON.stringify({
-            savedAt: Date.now(),
-            state: {
-              lastSeq: 0,
-              activity: [],
-              queuedPrompts: [{ id: "b-0", text: "x", queuedAt: "t" }],
-            },
-          }),
-          storageArea: localStorage,
-        }),
-      );
-    });
-    expect(result.current).toBe(0);
-  });
-
-  it("treats a TTL-expired entry as 0", () => {
-    const eightDaysAgo = Date.now() - 8 * 24 * 60 * 60 * 1000;
-    writeEntry("a", 5, eightDaysAgo);
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(0);
-  });
-
-  it("treats a corrupt entry as 0", () => {
-    localStorage.setItem(entryKey("a"), "{not json");
-    const { result } = renderHook(() => useQueuedCountForSessions(["a"]));
-    expect(result.current).toBe(0);
-  });
-
-  it("removes its storage listener on unmount", () => {
-    const { unmount, result } = renderHook(() => useQueuedCountForSessions(["a"]));
+    const before = renders;
+    act(() => setLiveQueueCount("b", 5));
+    expect(renders).toBe(before);
     unmount();
-    // After unmount the listener is gone, so a cross-tab event must not
-    // throw or leave a dangling subscriber. The hook value is frozen at
-    // its last render.
-    act(() => {
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key: entryKey("a"),
-          newValue: JSON.stringify({
-            savedAt: Date.now(),
-            state: {
-              lastSeq: 0,
-              activity: [],
-              queuedPrompts: [{ id: "a-0", text: "x", queuedAt: "t" }],
-            },
-          }),
-          storageArea: localStorage,
-        }),
-      );
-    });
-    expect(result.current).toBe(0);
+    act(() => setLiveQueueCount("a", 2));
+    expect(getLiveQueueCount("a")).toBe(2);
+    expect(renders).toBe(before);
+  });
+
+  it("is empty for a row with no sessions", () => {
+    expect(render([]).result.current).toEqual([]);
   });
 });
